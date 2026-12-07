@@ -144,7 +144,7 @@ if [[ "${PRESERVE_ENV,,}" != "y" ]]; then
 
   echo "==> Generating Argon2id password hash & AES-256-GCM encryption key..."
   ENCRYPTION_KEY="$(openssl rand -base64 32)"
-  ADMIN_PASSWORD_HASH="$(printf '%s\n' "${ADMIN_PW}" | docker compose run --rm -T --no-deps gateway hash-password)"
+  ADMIN_PASSWORD_HASH="$(printf '%s\n' "${ADMIN_PW}" | docker run --rm -i ghcr.io/khushveer007/ai-relay-gateway-rust:latest hash-password)"
   unset ADMIN_PW ADMIN_PW_CONFIRM
 
   umask 077
@@ -155,8 +155,8 @@ ALLOW_PUBLIC_BIND=true
 GATEWAY_DOMAIN=${GATEWAY_DOMAIN}
 DATABASE_PATH=/data/gateway.db
 DB_MAX_CONNECTIONS=16
-ENCRYPTION_KEY=${ENCRYPTION_KEY}
-ADMIN_PASSWORD_HASH=${ADMIN_PASSWORD_HASH}
+ENCRYPTION_KEY='${ENCRYPTION_KEY}'
+ADMIN_PASSWORD_HASH='${ADMIN_PASSWORD_HASH}'
 SESSION_TTL_SECS=604800
 COOKIE_SECURE=${COOKIE_SECURE}
 TRUST_PROXY_HEADERS=true
