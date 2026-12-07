@@ -1,0 +1,1263 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::http::{HeaderValue, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use bytes::Bytes;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use ai_relay_gateway::background::spawn_background_services;
+use ai_relay_gateway::build_router;
+use ai_relay_gateway::config::AppConfig;
+use ai_relay_gateway::crypto::{
+    decrypt_secret, encrypt_secret, generate_gateway_key, hash_password, key_hint, sha256_hex,
+};
+use ai_relay_gateway::db::{
+    backup_sqlite_to, cleanup_rolled_logs, export_config_bundle, import_from_legacy_sqlite,
+    init_pool, restore_config_bundle, rollup_completed_days, rotate_encryption_key,
+};
+use ai_relay_gateway::state::AppState;
+
+struct TestHarness {
+    _dir: TempDir,
+    state: AppState,
+    app: Router,
+    admin_password: String,
+}
+
+impl TestHarness {
+    async fn new(allow_private_upstreams: bool) -> Self {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("test.db");
+        let admin_password = "super-secure-admin-password".to_string();
+        let pw_hash = hash_password(&admin_password).unwrap();
+        let mut cfg =
+            AppConfig::for_test(db_path, "test-encryption-key-material-32bytes!", pw_hash);
+        cfg.allow_private_upstreams = allow_private_upstreams;
+        let pool = init_pool(&cfg.database_path, 8).await.unwrap();
+        let (state, log_rx) = AppState::new(cfg, pool).await.unwrap();
+        let _workers = spawn_background_services(state.clone(), log_rx);
+        let app = build_router(state.clone());
+        Self {
+            _dir: dir,
+            state,
+            app,
+            admin_password,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_provider(
+        &self,
+        name: &str,
+        base_url: &str,
+        formats: &[&str],
+        strategy: &str,
+        keys: &[&str],
+        model_map: BTreeMap<&str, &str>,
+        timeout_ms: i64,
+        max_concurrency: i64,
+    ) -> i64 {
+        let res = sqlx::query(
+            "INSERT INTO providers (name, base_url, formats, key_strategy, model_map, models, timeout_ms, max_concurrency, enabled)
+             VALUES (?, ?, ?, ?, ?, '[\"gpt-4o\",\"claude-3-7-sonnet-20250219\"]', ?, ?, 1)",
+        )
+        .bind(name)
+        .bind(base_url)
+        .bind(serde_json::to_string(formats).unwrap())
+        .bind(strategy)
+        .bind(serde_json::to_string(&model_map).unwrap())
+        .bind(timeout_ms)
+        .bind(max_concurrency)
+        .execute(&self.state.db)
+        .await
+        .unwrap();
+        let pid = res.last_insert_rowid();
+
+        for (i, k) in keys.iter().enumerate() {
+            let enc = encrypt_secret(k, self.state.config.encryption_key.as_str()).unwrap();
+            sqlx::query(
+                "INSERT INTO provider_keys (provider_id, alias, key_enc, key_hint, priority, max_concurrency)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(pid)
+            .bind(format!("k{}", i + 1))
+            .bind(enc)
+            .bind(key_hint(k))
+            .bind(i as i64)
+            .bind(if max_concurrency > 0 { Some(max_concurrency) } else { None })
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        }
+        self.state.reload_config().await.unwrap();
+        pid
+    }
+
+    async fn attach_to_default_route(&self, provider_ids: &[i64]) {
+        let def_id: i64 = sqlx::query_scalar("SELECT id FROM routes WHERE is_default = 1 LIMIT 1")
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM route_providers WHERE route_id = ?")
+            .bind(def_id)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        for (pos, pid) in provider_ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO route_providers (route_id, provider_id, position) VALUES (?, ?, ?)",
+            )
+            .bind(def_id)
+            .bind(pid)
+            .bind(pos as i64)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        }
+        self.state.reload_config().await.unwrap();
+    }
+
+    async fn add_route(
+        &self,
+        name: &str,
+        patterns: &[&str],
+        position: i64,
+        provider_ids: &[i64],
+    ) -> i64 {
+        let res = sqlx::query(
+            "INSERT INTO routes (name, model_patterns, is_default, position) VALUES (?, ?, 0, ?)",
+        )
+        .bind(name)
+        .bind(serde_json::to_string(patterns).unwrap())
+        .bind(position)
+        .execute(&self.state.db)
+        .await
+        .unwrap();
+        let rid = res.last_insert_rowid();
+        for (pos, pid) in provider_ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO route_providers (route_id, provider_id, position) VALUES (?, ?, ?)",
+            )
+            .bind(rid)
+            .bind(pid)
+            .bind(pos as i64)
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        }
+        self.state.reload_config().await.unwrap();
+        rid
+    }
+
+    async fn add_gateway_key(&self, name: &str, route_id: Option<i64>) -> String {
+        let raw = generate_gateway_key();
+        sqlx::query(
+            "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, enabled) VALUES (?, ?, ?, ?, 1)",
+        )
+        .bind(name)
+        .bind(sha256_hex(&raw))
+        .bind(&raw[..12])
+        .bind(route_id)
+        .execute(&self.state.db)
+        .await
+        .unwrap();
+        self.state.reload_config().await.unwrap();
+        raw
+    }
+}
+
+async fn spawn_mock_server(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn test_routing_precedence_and_unknown_field_preservation() {
+    let h = TestHarness::new(true).await;
+
+    let make_echo = |tag: &'static str| {
+        Router::new().route(
+            "/v1/{*rest}",
+            post(move |body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                Json(json!({
+                    "id": "chatcmpl-test",
+                    "provider_tag": tag,
+                    "echo_model": parsed["model"],
+                    "echo_reasoning": parsed["reasoning"],
+                    "echo_custom": parsed["custom_nested"],
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                }))
+            }),
+        )
+    };
+
+    let url_def = spawn_mock_server(make_echo("default-prov")).await;
+    let url_claude = spawn_mock_server(make_echo("claude-prov")).await;
+    let url_pinned = spawn_mock_server(make_echo("pinned-prov")).await;
+
+    let p_def = h
+        .add_provider(
+            "def",
+            &url_def,
+            &["openai-chat", "anthropic"],
+            "sequential",
+            &["sk-def"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    let p_claude = h
+        .add_provider(
+            "claude",
+            &url_claude,
+            &["openai-chat", "anthropic"],
+            "sequential",
+            &["sk-cl"],
+            BTreeMap::from([("claude-3-7-*", "claude-3-7-sonnet-20250219")]),
+            10_000,
+            0,
+        )
+        .await;
+    let p_pinned = h
+        .add_provider(
+            "pinned",
+            &url_pinned,
+            &["openai-chat", "anthropic"],
+            "sequential",
+            &["sk-pin"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+
+    h.attach_to_default_route(&[p_def]).await;
+    h.add_route("claude-route", &["claude-*"], 10, &[p_claude])
+        .await;
+    let pinned_rid = h.add_route("vip-route", &[], 20, &[p_pinned]).await;
+
+    let auto_gk = h.add_gateway_key("auto", None).await;
+    let pinned_gk = h.add_gateway_key("vip", Some(pinned_rid)).await;
+
+    // 1. Model pattern route + model mapping + unknown field preservation
+    let payload = json!({
+        "messages": [{"role": "user", "content": "Mention \"model\":\"fake\" inside text"}],
+        "model": "claude-3-7-latest",
+        "reasoning": {"effort": "high"},
+        "custom_nested": {"keep_me": [1, 2, 3]}
+    });
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {auto_gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(body["provider_tag"], "claude-prov");
+    assert_eq!(body["echo_model"], "claude-3-7-sonnet-20250219");
+    assert_eq!(body["echo_reasoning"]["effort"], "high");
+    assert_eq!(body["echo_custom"]["keep_me"][2], 3);
+
+    // 2. Pinned gateway key overrides model pattern route
+    let res2 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {pinned_gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res2.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(body2["provider_tag"], "pinned-prov");
+
+    // 3. Unmatched model falls back to default route
+    let res3 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {auto_gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-4o", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body3: Value =
+        serde_json::from_slice(&axum::body::to_bytes(res3.into_body(), 65536).await.unwrap())
+            .unwrap();
+    assert_eq!(body3["provider_tag"], "default-prov");
+}
+
+#[tokio::test]
+async fn test_key_rotation_failover_and_client_error_no_retry() {
+    let h = TestHarness::new(true).await;
+    let p1_hits = Arc::new(AtomicUsize::new(0));
+    let p1_hits_clone = Arc::clone(&p1_hits);
+
+    let p1_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: axum::http::HeaderMap| {
+            let hits = Arc::clone(&p1_hits_clone);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth.contains("sk-exhausted") {
+                    (
+                        StatusCode::PAYMENT_REQUIRED,
+                        Json(json!({"error": {"message": "insufficient_quota"}})),
+                    )
+                        .into_response()
+                } else if auth.contains("sk-ratelimit") {
+                    let mut res = (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {"message": "slow down"}})),
+                    )
+                        .into_response();
+                    res.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static("120"));
+                    res
+                } else if auth.contains("sk-badreq") {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "invalid temperature value"}})),
+                    )
+                        .into_response()
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+                }
+            }
+        }),
+    );
+
+    let p2_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "id": "ok-from-p2",
+                "choices": [{"message": {"content": "hello"}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+            }))
+        }),
+    );
+
+    let url1 = spawn_mock_server(p1_router).await;
+    let url2 = spawn_mock_server(p2_router).await;
+
+    let p1 = h
+        .add_provider(
+            "p1",
+            &url1,
+            &["openai-chat"],
+            "sequential",
+            &["sk-exhausted", "sk-ratelimit"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let p2 = h
+        .add_provider(
+            "p2",
+            &url2,
+            &["openai-chat"],
+            "sequential",
+            &["sk-good"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[p1, p2]).await;
+
+    let gk = h.add_gateway_key("k1", None).await;
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-4o", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "p2");
+    assert_eq!(res.headers().get("x-gateway-attempts").unwrap(), "3");
+    assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+
+    // Wait briefly for async key patch persistence
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM provider_keys WHERE provider_id = ? ORDER BY priority",
+    )
+    .bind(p1)
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(statuses, vec!["exhausted", "rate_limited"]);
+
+    // Now test that CLIENT_ERROR (400) is NEVER retried
+    let p_bad = h
+        .add_provider(
+            "p-bad",
+            &url1,
+            &["openai-chat"],
+            "sequential",
+            &["sk-badreq", "sk-unused"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[p_bad, p2]).await;
+    let res_bad = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-4o", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(res_bad.headers().get("x-gateway-attempts").unwrap(), "1");
+}
+
+#[tokio::test]
+async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
+    let h = TestHarness::new(true).await;
+
+    // Provider 1 returns HTTP 200 SSE with embedded error event
+    let p1_router = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let body = "event: error\ndata: {\"error\":{\"message\":\"您的额度不足\"}}\n\n";
+            Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }),
+    );
+
+    // Provider 2 streams valid fragmented UTF-8 SSE chunks with Anthropic usage
+    let p2_router = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(Bytes::from_static(b": keepalive\n\n")),
+                Ok(Bytes::from_static(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":42}}}\n\n",
+                )),
+                // Split multi-byte UTF-8 "你好" across chunks
+                Ok(Bytes::copy_from_slice(&b"event: content_block_delta\ndata: {\"delta\":{\"text\":\""[..])),
+                Ok(Bytes::copy_from_slice(&"你好".as_bytes()[..2])),
+                Ok(Bytes::copy_from_slice(&"你好".as_bytes()[2..])),
+                Ok(Bytes::from_static(b"\"}}\n\n")),
+                Ok(Bytes::from_static(
+                    b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":17}}\n\n",
+                )),
+            ];
+            Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap()
+        }),
+    );
+
+    let url1 = spawn_mock_server(p1_router).await;
+    let url2 = spawn_mock_server(p2_router).await;
+
+    let p1 = h
+        .add_provider(
+            "sse-err",
+            &url1,
+            &["anthropic"],
+            "sequential",
+            &["sk-1"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let p2 = h
+        .add_provider(
+            "sse-ok",
+            &url2,
+            &["anthropic"],
+            "sequential",
+            &["sk-2"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[p1, p2]).await;
+
+    let gk = h.add_gateway_key("claude-code", None).await;
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("x-api-key", &gk)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "claude-3-7-sonnet-20250219", "stream": true, "messages": []})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "sse-ok");
+    assert_eq!(res.headers().get("x-accel-buffering").unwrap(), "no");
+    let raw = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(text.contains("你好"));
+
+    // Wait for batched log writer flush
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (in_tok, out_tok, failovers): (Option<i64>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT input_tokens, output_tokens, failovers FROM request_logs ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(in_tok, Some(42));
+    assert_eq!(out_tok, Some(17));
+    assert_eq!(failovers, 1);
+
+    // Test client disconnect cancels slow upstream and releases concurrency permit
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let cancelled_clone = Arc::clone(&cancelled);
+    let slow_router = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let flag = Arc::clone(&cancelled_clone);
+            async move {
+                struct DropGuard(Arc<AtomicUsize>);
+                impl Drop for DropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let s = async_stream::stream! {
+                    let _guard = DropGuard(flag);
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"hello\":1}\n\n"));
+                    for _ in 0..50 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        yield Ok(Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
+                    }
+                };
+                Response::builder()
+                    .status(200)
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap()
+            }
+        }),
+    );
+    let url_slow = spawn_mock_server(slow_router).await;
+    let p_slow = h
+        .add_provider(
+            "slow",
+            &url_slow,
+            &["anthropic"],
+            "sequential",
+            &["sk-slow"],
+            BTreeMap::new(),
+            5_000,
+            1,
+        )
+        .await;
+    h.attach_to_default_route(&[p_slow]).await;
+
+    let res_slow = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("x-api-key", &gk)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "claude-3-7-sonnet-20250219", "stream": true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_slow.status(), StatusCode::OK);
+    // Drop client response body immediately
+    drop(res_slow);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let slow_keys = h
+        .state
+        .runtime
+        .config
+        .load()
+        .keys_by_provider
+        .get(&p_slow)
+        .unwrap()
+        .clone();
+    let rt = h.state.runtime.key_runtime(&slow_keys[0]);
+    assert_eq!(rt.in_flight.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn test_concurrent_requests_timeout_and_additional_endpoints() {
+    let h = TestHarness::new(true).await;
+
+    let fast_router = Router::new()
+        .route(
+            "/v1/messages/count_tokens",
+            post(|| async { Json(json!({"input_tokens": 123})) }),
+        )
+        .route(
+            "/v1/responses",
+            post(|| async {
+                Json(json!({
+                    "id": "resp_1",
+                    "output": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 20}
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+            }),
+        );
+
+    let stall_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Json(json!({"choices": []}))
+        }),
+    );
+
+    let url_fast = spawn_mock_server(fast_router).await;
+    let url_stall = spawn_mock_server(stall_router).await;
+
+    // Stall provider with 1s timeout followed by fast provider with 2 keys and max_concurrency = 2
+    let p_stall = h
+        .add_provider(
+            "stall",
+            &url_stall,
+            &["openai-chat"],
+            "sequential",
+            &["sk-st"],
+            BTreeMap::new(),
+            1_000,
+            0,
+        )
+        .await;
+    let p_fast = h
+        .add_provider(
+            "fast",
+            &url_fast,
+            &["openai-chat", "anthropic", "openai-responses"],
+            "round_robin",
+            &["sk-f1", "sk-f2"],
+            BTreeMap::new(),
+            5_000,
+            4,
+        )
+        .await;
+    h.attach_to_default_route(&[p_stall, p_fast]).await;
+    let gk = h.add_gateway_key("multi", None).await;
+
+    // Timeout failover check
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"model": "gpt-4o"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "fast");
+
+    // /v1/models, /v1/messages/count_tokens, and /v1/responses
+    h.attach_to_default_route(&[p_fast]).await;
+    let models_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/models")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_res.status(), StatusCode::OK);
+    let models_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(models_res.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(models_json["object"], "list");
+    assert!(models_json["data"].as_array().unwrap().len() >= 2);
+
+    let ct_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages/count_tokens")
+                .header("x-api-key", &gk)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "claude-3-7-sonnet-20250219", "messages": []}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_res.status(), StatusCode::OK);
+
+    let resp_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-4o", "input": "hi"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_res.status(), StatusCode::OK);
+
+    // 8 concurrent requests against round-robin pool
+    let mut joins = Vec::new();
+    for _ in 0..8 {
+        let app = h.app.clone();
+        let token = gk.clone();
+        joins.push(tokio::spawn(async move {
+            let r = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header(AUTHORIZATION, format!("Bearer {token}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"model": "gpt-4o"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            r.status()
+        }));
+    }
+    for j in joins {
+        assert_eq!(j.await.unwrap(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn test_admin_auth_csrf_ssrf_and_persistence() {
+    // allow_private_upstreams = false to verify SSRF protection!
+    let h = TestHarness::new(false).await;
+
+    // 1. Unauthenticated blocked
+    let unauth = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong password rejected
+    let bad_login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": "wrong"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Valid login issues HttpOnly SameSite=Strict cookie + CSRF token
+    let login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": h.admin_password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let login_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(login.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+
+    // 4. Mutation without CSRF fails with 403
+    let no_csrf = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie_pair)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "x", "base_url": "https://api.openai.com"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 5. SSRF URL rejected with 400
+    let ssrf = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "evil", "base_url": "http://169.254.169.254/latest/meta-data"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ssrf.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Valid provider creation + rule tester + audit logs
+    let created = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "openai-prod",
+                        "base_url": "https://api.openai.com/v1",
+                        "keys": "sk-live-secret-1234567890"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let test_rule = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/rules/test")
+                .header(COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"status": 200, "body": "{\"error\":{\"message\":\"insufficient_quota\"}}"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_rule.status(), StatusCode::OK);
+    let tr_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(test_rule.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tr_json["action"], "EXHAUSTED");
+
+    // 7. Backup, restore, key rotation, and restart persistence
+    let backup_file = h._dir.path().join("backup.sqlite");
+    backup_sqlite_to(&h.state.db, &backup_file).await.unwrap();
+    assert!(backup_file.exists());
+
+    let bundle = export_config_bundle(&h.state.db).await.unwrap();
+    assert_eq!(bundle.providers.len(), 1);
+    restore_config_bundle(&h.state.db, &bundle, false)
+        .await
+        .unwrap();
+
+    let rotated = rotate_encryption_key(
+        &h.state.db,
+        h.state.config.encryption_key.as_str(),
+        "brand-new-rotated-encryption-key-32b!",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rotated, 1);
+
+    // Simulate restart by opening fresh pool against the same DB path
+    let db_path = h.state.config.database_path.clone();
+    let pool2 = init_pool(&db_path, 4).await.unwrap();
+    let enc: String = sqlx::query_scalar("SELECT key_enc FROM provider_keys LIMIT 1")
+        .fetch_one(&pool2)
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_secret(&enc, "brand-new-rotated-encryption-key-32b!")
+            .unwrap()
+            .as_str(),
+        "sk-live-secret-1234567890"
+    );
+    assert!(decrypt_secret(&enc, h.state.config.encryption_key.as_str()).is_err());
+
+    // 8. Health & readiness probes
+    let hz = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hz.status(), StatusCode::OK);
+    let rz = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rz.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_malformed_upstream_embedded_200_error_and_spa_assets() {
+    let h = TestHarness::new(true).await;
+
+    // Provider 1 returns HTTP 200 with embedded JSON error
+    let p1_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "error": { "message": "credit balance is too low" }
+            }))
+        }),
+    );
+    // Provider 2 returns empty HTTP 200 SSE stream (malformed)
+    let p2_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::empty())
+                .unwrap()
+        }),
+    );
+    // Provider 3 returns healthy completion
+    let p3_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{"message": {"role": "assistant", "content": "recovered"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+            }))
+        }),
+    );
+
+    let url1 = spawn_mock_server(p1_router).await;
+    let url2 = spawn_mock_server(p2_router).await;
+    let url3 = spawn_mock_server(p3_router).await;
+
+    let p1 = h
+        .add_provider(
+            "json-err-200",
+            &url1,
+            &["openai-chat"],
+            "sequential",
+            &["sk-1"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let p2 = h
+        .add_provider(
+            "empty-sse",
+            &url2,
+            &["openai-chat"],
+            "sequential",
+            &["sk-2"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let p3 = h
+        .add_provider(
+            "healthy",
+            &url3,
+            &["openai-chat"],
+            "sequential",
+            &["sk-3"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[p1, p2, p3]).await;
+
+    let gk = h.add_gateway_key("k-malformed", None).await;
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"model": "gpt-4o"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "healthy");
+    assert_eq!(res.headers().get("x-gateway-attempts").unwrap(), "3");
+
+    // Verify embedded React dashboard HTML is served at `/`
+    let spa = h
+        .app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(spa.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("<div id=\"root\">"));
+    assert!(html.contains("/assets/"));
+}
+
+#[tokio::test]
+async fn test_cost_rollup_retention_and_legacy_d1_import() {
+    let h = TestHarness::new(true).await;
+    let day_ms: i64 = 86_400_000;
+    let old_ts = 20 * day_ms + 3_600_000; // completed historical UTC day
+
+    sqlx::query(
+        "INSERT INTO request_logs (ts, format, path, model, upstream_model, provider_id, gateway_key_id, status, latency_ms, cost_nano_usd, cache_tokens, cache_write_tokens, cache_read_savings_nano_usd)
+         VALUES (?, 'anthropic', '/v1/messages', 'claude-sonnet-4', 'claude-sonnet-4', 1, 1, 200, 120, 5000000, 100, 50, 200000)",
+    )
+    .bind(old_ts)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    // Direct delete before rollup is blocked by SQLite trigger
+    let blocked = sqlx::query("DELETE FROM request_logs")
+        .execute(&h.state.db)
+        .await;
+    assert!(blocked.is_err());
+
+    // Roll up completed days, then clean up old rolled logs
+    let ref_time = 50 * day_ms;
+    rollup_completed_days(&h.state.db, ref_time).await.unwrap();
+    let deleted = cleanup_rolled_logs(&h.state.db, ref_time).await.unwrap();
+    assert_eq!(deleted, 1);
+
+    let rolled_cost: i64 =
+        sqlx::query_scalar("SELECT cost_nano_usd FROM daily_cost_rollup LIMIT 1")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rolled_cost, 5_000_000);
+
+    // Create a mock legacy Cloudflare D1 SQLite database and import it with key re-encryption
+    let legacy_path = h._dir.path().join("legacy-d1.sqlite");
+    let legacy_pool = init_pool(&legacy_path, 2).await.unwrap();
+    let legacy_secret = "old-cloudflare-d1-encryption-key-1234";
+    let legacy_enc = encrypt_secret("sk-from-cloudflare-d1", legacy_secret)
+        .unwrap()
+        .strip_prefix("v1:")
+        .unwrap()
+        .to_string();
+
+    let pid = sqlx::query(
+        "INSERT INTO providers (name, base_url, formats, key_strategy) VALUES ('cf-relay', 'https://relay.example.com', '[\"anthropic\"]', 'round_robin')",
+    )
+    .execute(&legacy_pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query(
+        "INSERT INTO provider_keys (provider_id, alias, key_enc, key_hint, priority) VALUES (?, 'cf-key-1', ?, 'sk-fro…d1', 0)",
+    )
+    .bind(pid)
+    .bind(&legacy_enc)
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+    legacy_pool.close().await;
+
+    let (provs, keys, routes) = import_from_legacy_sqlite(
+        &h.state.db,
+        &legacy_path,
+        Some(legacy_secret),
+        h.state.config.encryption_key.as_str(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(provs, 1);
+    assert_eq!(keys, 1);
+    assert!(routes >= 1);
+
+    let imported_enc: String = sqlx::query_scalar("SELECT key_enc FROM provider_keys LIMIT 1")
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypt_secret(&imported_enc, h.state.config.encryption_key.as_str())
+            .unwrap()
+            .as_str(),
+        "sk-from-cloudflare-d1"
+    );
+}

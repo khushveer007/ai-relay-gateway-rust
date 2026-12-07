@@ -1,0 +1,56 @@
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/khushveer007/ai-relay-gateway-rust:latest
+    container_name: ai-relay-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      GATEWAY_HOST: "0.0.0.0"
+      GATEWAY_PORT: "8080"
+      ALLOW_PUBLIC_BIND: "true"
+      DATABASE_PATH: "/data/gateway.db"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      TRUST_PROXY_HEADERS: "true"
+    ports:
+      # Bind only to loopback on the host when running behind Caddy
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
+    volumes:
+      - gateway_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: ai-relay-caddy
+    restart: unless-stopped
+    profiles: ["https"]
+    depends_on:
+      gateway:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      GATEWAY_DOMAIN: "${GATEWAY_DOMAIN:-localhost}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  gateway_data:
+  caddy_data:
+  caddy_config:

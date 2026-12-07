@@ -1,0 +1,33 @@
+[Unit]
+Description=AI Relay Gateway (Rust)
+Documentation=https://github.com/khushveer007/ai-relay-gateway-rust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gateway
+Group=gateway
+WorkingDirectory=/var/lib/ai-relay-gateway
+EnvironmentFile=/etc/ai-relay-gateway/gateway.env
+ExecStart=/usr/local/bin/ai-relay-gateway serve
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=35s
+LimitNOFILE=65536
+
+# Systemd Sandboxing & Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/ai-relay-gateway
+
+[Install]
+WantedBy=multi-user.target

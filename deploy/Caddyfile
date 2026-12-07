@@ -1,0 +1,25 @@
+# Caddy reverse proxy configuration for AI Relay Gateway
+# Automatically provisions & renews Let's Encrypt TLS certificates when GATEWAY_DOMAIN is a real domain.
+# Uses flush_interval -1 so Server-Sent Events (SSE) streams are NEVER buffered.
+
+{$GATEWAY_DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy {$GATEWAY_UPSTREAM:gateway:8080} {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		transport http {
+			keepalive 90s
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}
