@@ -83,7 +83,15 @@ Measured with Criterion on release builds (`cargo bench --bench gateway_bench`):
 
 ## 🚀 Quick Start
 
-### Option 1: Interactive Linux VPS Installer (Recommended for VPS / Oracle Cloud ARM64)
+### Option 1: One-Command Ubuntu Server Deploy (Easiest — No Domain Needed!)
+
+Run this single command on a fresh Ubuntu 22.04/24.04 VPS (AMD64 or Oracle Cloud ARM64). It installs Docker if needed, builds the gateway, sets up secrets, configures free automatic HTTPS via `sslip.io` (or your own domain, or direct IP), and starts everything:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/khushveer007/ai-relay-gateway-rust/main/scripts/deploy-ubuntu.sh | sudo bash
+```
+
+### Option 2: Native Binary + `systemd` Installer (No Docker)
 
 Installs the native binary, generates `ENCRYPTION_KEY` and an Argon2id `ADMIN_PASSWORD_HASH`, locks down secrets (`0640 root:gateway`), applies SQLite migrations, installs a hardened `systemd` unit, optionally configures Caddy HTTPS, and verifies `/readyz`:
 
@@ -93,7 +101,7 @@ cd ai-relay-gateway-rust
 sudo ./scripts/install.sh
 ```
 
-### Option 2: Docker Compose (with Optional Automatic HTTPS)
+### Option 3: Manual Docker Compose (with Optional Automatic HTTPS)
 
 ```bash
 git clone https://github.com/khushveer007/ai-relay-gateway-rust.git
@@ -111,7 +119,7 @@ docker compose up -d
 docker compose --profile https up -d
 ```
 
-### Option 3: Build & Run from Source
+### Option 4: Build & Run from Source
 
 ```bash
 # 1. Build embedded React dashboard
