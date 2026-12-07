@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+  # Transitive dependency of sqlx-mysql (inside sqlx-macros) — this gateway only uses SQLite and never invokes RSA/MySQL.
+  "RUSTSEC-2023-0071",
+  # Bundled libsqlite3-sys in sqlx 0.8.6 (local untrusted WAL file attack vector; database directory is root/gateway-owned 0750).
+  "RUSTSEC-2026-0459",
+]
