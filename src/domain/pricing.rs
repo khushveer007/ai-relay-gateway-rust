@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const MAX_RATE_PICO: i64 = 1_000_000_000;
 
@@ -428,6 +429,343 @@ pub fn price_usage(
     result
 }
 
+/// Popular flagship model families included when `include_popular` is enabled so fresh gateways
+/// have accurate cost capture immediately even before discovering models.
+const POPULAR_MODELS: &[&str] = &[
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
+    "claude-opus-4-5",
+    "claude-sonnet-4-5",
+    "claude-opus-4",
+    "claude-sonnet-4",
+    "claude-3-7-sonnet-20250219",
+    "claude-3-5-sonnet-20241022",
+    "claude-3-5-haiku-20241022",
+    "gpt-5",
+    "gpt-5-mini",
+    "gpt-5-nano",
+    "gpt-4.1",
+    "gpt-4.1-mini",
+    "gpt-4.1-nano",
+    "gpt-4o",
+    "gpt-4o-mini",
+    "o4-mini",
+    "o3",
+    "o3-mini",
+    "o1",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "deepseek-chat",
+    "deepseek-reasoner",
+    "grok-3",
+    "grok-3-mini",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogPriceEntry {
+    pub model: String,
+    pub base: RateFields,
+    pub tier: PriceTier,
+}
+
+/// Convert a decimal USD-per-token value (from number or string) into integer picoUSD/token.
+pub fn quantize_usd_per_token(val: &Value) -> Option<i64> {
+    let raw = if let Some(n) = val.as_f64() {
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        n
+    } else {
+        let s = val.as_str()?;
+        let parsed: f64 = s.trim().parse().ok()?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            return None;
+        }
+        parsed
+    };
+    let pico = (raw * 1_000_000_000_000.0).round();
+    if !pico.is_finite() || pico < 0.0 || pico > MAX_RATE_PICO as f64 {
+        return None;
+    }
+    Some(pico as i64)
+}
+
+fn litellm_tier_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost|cache_creation_input_token_cost)_above_(\d+)k_tokens$")
+            .expect("valid litellm tier regex")
+    })
+}
+
+fn project_litellm_entry(model: &str, obj: &serde_json::Map<String, Value>) -> CatalogPriceEntry {
+    let base = RateFields {
+        input: obj
+            .get("input_cost_per_token")
+            .and_then(quantize_usd_per_token),
+        output: obj
+            .get("output_cost_per_token")
+            .and_then(quantize_usd_per_token),
+        cache_read: obj
+            .get("cache_read_input_token_cost")
+            .and_then(quantize_usd_per_token),
+        cache_write: obj
+            .get("cache_creation_input_token_cost")
+            .and_then(quantize_usd_per_token),
+    };
+
+    let mut by_threshold: BTreeMap<i64, RateFields> = BTreeMap::new();
+    for (k, v) in obj {
+        if let Some(caps) = litellm_tier_re().captures(k) {
+            let field_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let thresh_k: i64 = caps
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            if thresh_k <= 0 {
+                continue;
+            }
+            let threshold = thresh_k.saturating_mul(1000);
+            let amount = quantize_usd_per_token(v);
+            let rates = by_threshold.entry(threshold).or_default();
+            match field_name {
+                "input_cost_per_token" => rates.input = amount,
+                "output_cost_per_token" => rates.output = amount,
+                "cache_read_input_token_cost" => rates.cache_read = amount,
+                "cache_creation_input_token_cost" => rates.cache_write = amount,
+                _ => {}
+            }
+        }
+    }
+
+    let tier = if by_threshold.is_empty() {
+        PriceTier::default()
+    } else if by_threshold.len() == 1 {
+        let (&threshold, rates) = by_threshold.iter().next().unwrap();
+        if rates.input.is_some() && rates.output.is_some() {
+            PriceTier {
+                state: TierState::Supported,
+                threshold_tokens: Some(threshold),
+                rates: rates.clone(),
+            }
+        } else {
+            PriceTier {
+                state: TierState::Unsupported,
+                threshold_tokens: Some(threshold),
+                rates: RateFields::default(),
+            }
+        }
+    } else {
+        let (&threshold, _) = by_threshold.iter().next().unwrap();
+        PriceTier {
+            state: TierState::Unsupported,
+            threshold_tokens: Some(threshold),
+            rates: RateFields::default(),
+        }
+    };
+
+    CatalogPriceEntry {
+        model: model.to_string(),
+        base,
+        tier,
+    }
+}
+
+/// Select relevant entries from LiteLLM's `model_prices_and_context_window.json`.
+pub fn parse_litellm_catalog(
+    catalog: &Value,
+    observed_models: &[String],
+    include_popular: bool,
+    max_entries: usize,
+) -> (Vec<CatalogPriceEntry>, usize) {
+    let Some(map) = catalog.as_object() else {
+        return (Vec::new(), 0);
+    };
+    let total_catalog = map.len();
+
+    let mut families: HashMap<String, Vec<String>> = HashMap::new();
+    for model in map.keys() {
+        if model == "sample_spec" || !valid_model_name(model) {
+            continue;
+        }
+        if let Some(family) = model_price_candidates(model).pop() {
+            families.entry(family).or_default().push(model.clone());
+        }
+    }
+    for group in families.values_mut() {
+        group.sort();
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    for m in observed_models {
+        if valid_model_name(m) && seen_targets.insert(m.clone()) {
+            targets.push(m.clone());
+        }
+    }
+    if include_popular {
+        for &m in POPULAR_MODELS {
+            if seen_targets.insert(m.to_string()) {
+                targets.push(m.to_string());
+            }
+        }
+    }
+
+    let mut picked: BTreeMap<String, CatalogPriceEntry> = BTreeMap::new();
+    let try_pick = |name: &str, picked: &mut BTreeMap<String, CatalogPriceEntry>| -> bool {
+        if picked.contains_key(name) {
+            return true;
+        }
+        if picked.len() >= max_entries || name == "sample_spec" || !valid_model_name(name) {
+            return false;
+        }
+        let Some(obj) = map.get(name).and_then(|v| v.as_object()) else {
+            return false;
+        };
+        let entry = project_litellm_entry(name, obj);
+        if !entry.base.has_any() {
+            return false;
+        }
+        picked.insert(name.to_string(), entry);
+        true
+    };
+
+    for model in &targets {
+        if picked.len() >= max_entries {
+            break;
+        }
+        let candidates = model_price_candidates(model);
+        let mut matched_direct = false;
+        for cand in &candidates {
+            if try_pick(cand, &mut picked) {
+                matched_direct = true;
+                break;
+            }
+        }
+        if !matched_direct {
+            if let Some(family_key) = candidates.last() {
+                if let Some(group) = families.get(family_key) {
+                    // Prefer unprefixed entries first so we don't blow the budget with 20 cloud aliases
+                    let mut sorted: Vec<&String> = group.iter().collect();
+                    sorted.sort_by_key(|s| (s.contains('/'), s.len(), s.as_str()));
+                    for cand in sorted.into_iter().take(4) {
+                        if picked.len() >= max_entries {
+                            break;
+                        }
+                        try_pick(cand, &mut picked);
+                    }
+                }
+            }
+        }
+    }
+
+    (picked.into_values().collect(), total_catalog)
+}
+
+/// Select relevant entries from OpenRouter's `GET https://openrouter.ai/api/v1/models` response.
+pub fn parse_openrouter_catalog(
+    catalog: &Value,
+    observed_models: &[String],
+    include_popular: bool,
+    max_entries: usize,
+) -> (Vec<CatalogPriceEntry>, usize) {
+    let Some(items) = catalog.get("data").and_then(|v| v.as_array()) else {
+        return (Vec::new(), 0);
+    };
+    let total_catalog = items.len();
+
+    let mut by_id: HashMap<String, CatalogPriceEntry> = HashMap::new();
+    let mut families: HashMap<String, Vec<String>> = HashMap::new();
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !valid_model_name(id) {
+            continue;
+        }
+        let Some(pricing) = item.get("pricing").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let base = RateFields {
+            input: pricing.get("prompt").and_then(quantize_usd_per_token),
+            output: pricing.get("completion").and_then(quantize_usd_per_token),
+            cache_read: pricing
+                .get("input_cache_read")
+                .and_then(quantize_usd_per_token),
+            cache_write: pricing
+                .get("input_cache_write")
+                .and_then(quantize_usd_per_token),
+        };
+        if !base.has_any() {
+            continue;
+        }
+        let clean_name = id.split_once('/').map(|(_, r)| r).unwrap_or(id).to_string();
+        let store_name = if valid_model_name(&clean_name) && !by_id.contains_key(&clean_name) {
+            clean_name
+        } else {
+            id.to_string()
+        };
+        if let Some(fam) = model_price_candidates(&store_name).pop() {
+            families.entry(fam).or_default().push(store_name.clone());
+        }
+        by_id.insert(
+            store_name.clone(),
+            CatalogPriceEntry {
+                model: store_name,
+                base,
+                tier: PriceTier::default(),
+            },
+        );
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for m in observed_models {
+        if valid_model_name(m) && seen.insert(m.clone()) {
+            targets.push(m.clone());
+        }
+    }
+    if include_popular {
+        for &m in POPULAR_MODELS {
+            if seen.insert(m.to_string()) {
+                targets.push(m.to_string());
+            }
+        }
+    }
+
+    let mut picked: BTreeMap<String, CatalogPriceEntry> = BTreeMap::new();
+    for model in &targets {
+        if picked.len() >= max_entries {
+            break;
+        }
+        let candidates = model_price_candidates(model);
+        let mut matched = false;
+        for cand in &candidates {
+            if let Some(entry) = by_id.get(cand) {
+                picked.insert(entry.model.clone(), entry.clone());
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(fam) = candidates.last().and_then(|f| families.get(f)) {
+                for cand in fam.iter().take(2) {
+                    if picked.len() >= max_entries {
+                        break;
+                    }
+                    if let Some(entry) = by_id.get(cand) {
+                        picked.insert(entry.model.clone(), entry.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    (picked.into_values().collect(), total_catalog)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +809,55 @@ mod tests {
         assert_eq!(captured.cost_reason, None);
         // savings = (3_000_000 - 300_000) * 2000 / 1000 = 5_400_000 nano
         assert_eq!(captured.cache_read_savings_nano_usd, Some(5_400_000));
+    }
+
+    #[test]
+    fn litellm_and_openrouter_catalog_parsers_extract_rates_and_tiers() {
+        let litellm = serde_json::json!({
+            "sample_spec": { "input_cost_per_token": 0.01 },
+            "claude-sonnet-4": {
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "cache_read_input_token_cost": 0.0000003,
+                "cache_creation_input_token_cost": 0.00000375,
+                "input_cost_per_token_above_200k_tokens": 0.000006,
+                "output_cost_per_token_above_200k_tokens": 0.0000225
+            }
+        });
+        let (entries, total) = parse_litellm_catalog(
+            &litellm,
+            &["anthropic/claude-sonnet-4-20250514".to_string()],
+            false,
+            100,
+        );
+        assert_eq!(total, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model, "claude-sonnet-4");
+        assert_eq!(entries[0].base.input, Some(3_000_000));
+        assert_eq!(entries[0].base.output, Some(15_000_000));
+        assert_eq!(entries[0].base.cache_read, Some(300_000));
+        assert_eq!(entries[0].base.cache_write, Some(3_750_000));
+        assert_eq!(entries[0].tier.state, TierState::Supported);
+        assert_eq!(entries[0].tier.threshold_tokens, Some(200_000));
+        assert_eq!(entries[0].tier.rates.input, Some(6_000_000));
+
+        let openrouter = serde_json::json!({
+            "data": [{
+                "id": "openai/gpt-4o",
+                "pricing": {
+                    "prompt": "0.0000025",
+                    "completion": "0.00001",
+                    "input_cache_read": "0.00000125"
+                }
+            }]
+        });
+        let (or_entries, or_total) =
+            parse_openrouter_catalog(&openrouter, &["gpt-4o".to_string()], false, 100);
+        assert_eq!(or_total, 1);
+        assert_eq!(or_entries.len(), 1);
+        assert_eq!(or_entries[0].model, "gpt-4o");
+        assert_eq!(or_entries[0].base.input, Some(2_500_000));
+        assert_eq!(or_entries[0].base.output, Some(10_000_000));
+        assert_eq!(or_entries[0].base.cache_read, Some(1_250_000));
     }
 }

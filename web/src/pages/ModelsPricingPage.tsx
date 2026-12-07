@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Box, Coins, Plus, RefreshCw } from 'lucide-react';
+import { Box, CloudDownload, Coins, Plus, RefreshCw } from 'lucide-react';
 import {
   api,
   type ModelPriceResolutionDTO,
   type PriceDTO,
   type ProviderDTO,
 } from '@/lib/api';
+import { fmtRelative } from '@/lib/format';
 import {
   Badge,
   Button,
@@ -14,6 +15,7 @@ import {
   Input,
   Modal,
   PageHeader,
+  Select,
   useToast,
 } from '@/components/ui';
 
@@ -35,6 +37,10 @@ export function ModelsPricingPage() {
   const [tab, setTab] = useState<'models' | 'pricing'>('models');
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
   const [prices, setPrices] = useState<PriceDTO[]>([]);
+  const [syncedAt, setSyncedAt] = useState<number | null>(null);
+  const [syncSource, setSyncSource] = useState<'litellm' | 'openrouter'>('litellm');
+  const [includePopular, setIncludePopular] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [resolutions, setResolutions] = useState<ModelPriceResolutionDTO[]>([]);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
@@ -51,11 +57,15 @@ export function ModelsPricingPage() {
     try {
       const [pRes, prRes, modRes] = await Promise.all([
         api.get<{ providers: ProviderDTO[] }>('/providers'),
-        api.get<{ prices: PriceDTO[] }>('/prices'),
+        api.get<{ prices: PriceDTO[]; synced_at?: number | null; sync_source?: string | null }>('/prices'),
         api.get<{ models: ModelPriceResolutionDTO[] }>('/prices/models'),
       ]);
       setProviders(pRes.providers);
       setPrices(prRes.prices);
+      setSyncedAt(prRes.synced_at ?? null);
+      if (prRes.sync_source === 'openrouter' || prRes.sync_source === 'litellm') {
+        setSyncSource(prRes.sync_source);
+      }
       setResolutions(modRes.models);
     } catch (e) {
       toast((e as Error).message, 'error');
@@ -81,6 +91,29 @@ export function ModelsPricingPage() {
   const mergedModels = [...modelProviders.entries()]
     .filter(([m]) => !search.trim() || m.toLowerCase().includes(search.toLowerCase()))
     .sort((a, b) => a[0].localeCompare(b[0]));
+
+  const handleAutoSync = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.post<{
+        source: string;
+        synced: number;
+        total_catalog_entries: number;
+      }>('/prices/sync', {
+        source: syncSource,
+        include_popular: includePopular,
+      });
+      toast(
+        `Synced ${res.synced} model prices from ${res.source} (${res.total_catalog_entries.toLocaleString()} catalog entries scanned)`,
+        'success',
+      );
+      await load();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleSavePrice = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -227,6 +260,42 @@ export function ModelsPricingPage() {
         </div>
       ) : (
         <div className="space-y-6">
+          <Card className="p-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <CloudDownload className="h-4 w-4 text-[var(--accent)]" />
+                  Automated Model Pricing Sync
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--muted)]">
+                  Automatically fetches current token &amp; cache rates for your discovered models (also runs daily in the background). Manual overrides are preserved.
+                  {syncedAt ? ` Last synced ${fmtRelative(syncedAt)}.` : ''}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <Select
+                  value={syncSource}
+                  onChange={(e) => setSyncSource(e.target.value as 'litellm' | 'openrouter')}
+                >
+                  <option value="litellm">LiteLLM Catalog (recommended)</option>
+                  <option value="openrouter">OpenRouter Live Catalog</option>
+                </Select>
+                <label className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
+                  <input
+                    type="checkbox"
+                    checked={includePopular}
+                    onChange={(e) => setIncludePopular(e.target.checked)}
+                  />
+                  Include flagship models
+                </label>
+                <Button onClick={() => void handleAutoSync()} disabled={syncing}>
+                  <CloudDownload className={`h-4 w-4 ${syncing ? 'animate-pulse' : ''}`} />
+                  {syncing ? 'Syncing…' : 'Sync Prices Now'}
+                </Button>
+              </div>
+            </div>
+          </Card>
+
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">

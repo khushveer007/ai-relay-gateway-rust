@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use axum::extract::{Query, State};
+use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -8,8 +9,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 
-use crate::admin::{AdminError, AdminResult};
-use crate::db::{bump_config_version, parse_price_row};
+use crate::admin::{extract_client_ip, AdminError, AdminResult};
+use crate::background::sync_pricing_catalog;
+use crate::db::{bump_config_version, parse_price_row, record_audit};
 use crate::domain::pricing::{
     resolve_price, valid_model_name, PriceTier, RateFields, TierState, MAX_RATE_PICO,
 };
@@ -25,6 +27,7 @@ pub fn router() -> Router<AppState> {
             get(list_price_models).post(list_price_models_post),
         )
         .route("/prices/import", post(import_prices))
+        .route("/prices/sync", post(sync_prices))
         .route("/prices/override", put(override_price))
         .route("/prices/alias", put(pin_alias))
 }
@@ -85,10 +88,22 @@ async fn list_prices(
         None
     };
 
+    let synced_at: Option<i64> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'prices_synced_at'")
+            .fetch_optional(&state.db)
+            .await?
+            .and_then(|v: String| v.parse::<i64>().ok());
+    let sync_source: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'prices_sync_source'")
+            .fetch_optional(&state.db)
+            .await?;
+
     Ok(Json(json!({
         "prices": prices,
         "next_after": next_after,
-        "version": cfg.version
+        "version": cfg.version,
+        "synced_at": synced_at,
+        "sync_source": sync_source
     })))
 }
 
@@ -233,6 +248,42 @@ async fn import_prices(
     tx.commit().await?;
     state.reload_config().await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncPricesBody {
+    source: Option<String>,
+    include_popular: Option<bool>,
+}
+
+async fn sync_prices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SyncPricesBody>,
+) -> AdminResult<impl IntoResponse> {
+    let ip = extract_client_ip(&headers, state.config.trust_proxy_headers);
+    let source = body.source.as_deref().unwrap_or("litellm");
+    let include_popular = body.include_popular.unwrap_or(true);
+    let report = sync_pricing_catalog(&state, source, include_popular)
+        .await
+        .map_err(|e| AdminError {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            message: e.to_string(),
+        })?;
+    record_audit(
+        &state.db,
+        Some(&ip),
+        "prices.sync",
+        Some("model_prices"),
+        None,
+        &format!(
+            "synced {} model prices from {} catalog",
+            report.synced, report.source
+        ),
+        "ok",
+    )
+    .await;
+    Ok(Json(report))
 }
 
 #[derive(Debug, Deserialize)]

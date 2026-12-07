@@ -11,10 +11,25 @@ use crate::db::models::{
     RequestLogEntry,
 };
 use crate::db::{
-    cleanup_rolled_logs, insert_request_logs_batch, purge_expired_sessions, rollup_completed_days,
+    bump_config_version, cleanup_rolled_logs, insert_request_logs_batch, purge_expired_sessions,
+    rollup_completed_days,
 };
+use crate::domain::pricing::{parse_litellm_catalog, parse_openrouter_catalog};
 use crate::domain::runtime::patch_for_action;
 use crate::state::AppState;
+
+pub const LITELLM_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+pub const OPENROUTER_CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PriceSyncReport {
+    pub source: String,
+    pub synced: usize,
+    pub observed_models: usize,
+    pub total_catalog_entries: usize,
+    pub synced_at: i64,
+}
 
 const LOG_BATCH_MAX: usize = 64;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
@@ -176,6 +191,12 @@ async fn run_db_maintenance_worker(state: AppState) {
                     tracing::warn!(error = %err, "log cleanup failed");
                 }
                 let _ = purge_expired_sessions(&state.db).await;
+                // Auto-refresh pricing catalog every 24h if at least once synced or providers exist
+                if should_auto_sync_prices(&state, now).await {
+                    if let Err(err) = sync_pricing_catalog(&state, "litellm", true).await {
+                        tracing::debug!(error = %err, "scheduled pricing catalog sync skipped/failed");
+                    }
+                }
                 let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(&state.db).await;
                 let _ = sqlx::query("PRAGMA optimize").execute(&state.db).await;
             }
@@ -571,5 +592,118 @@ pub async fn run_full_maintenance(state: &AppState) -> anyhow::Result<Maintenanc
         health_checked,
         logs_deleted,
         sessions_purged,
+    })
+}
+
+async fn should_auto_sync_prices(state: &AppState, now: i64) -> bool {
+    let last_sync: i64 =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = 'prices_synced_at'")
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s: String| s.parse::<i64>().ok())
+            .unwrap_or(0);
+    now - last_sync >= 24 * 3_600_000
+}
+
+/// Automatically fetch and import up-to-date model pricing from LiteLLM or OpenRouter catalogs.
+/// Preserves any manual price overrides the operator has configured.
+pub async fn sync_pricing_catalog(
+    state: &AppState,
+    source: &str,
+    include_popular: bool,
+) -> anyhow::Result<PriceSyncReport> {
+    let (norm_source, url) = match source.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => ("openrouter", OPENROUTER_CATALOG_URL),
+        _ => ("litellm", LITELLM_CATALOG_URL),
+    };
+
+    let observed_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT upstream_model AS model FROM request_logs
+           WHERE upstream_model IS NOT NULL AND upstream_model <> ''
+         UNION SELECT value FROM providers, json_each(CASE WHEN json_valid(models) THEN models ELSE '[]' END)
+           WHERE json_each.type = 'text'
+         UNION SELECT value FROM providers, json_each(CASE WHEN json_valid(model_map) THEN model_map ELSE '{}' END)
+           WHERE json_each.type = 'text'
+         UNION SELECT upstream_model FROM model_price_aliases
+         UNION SELECT priced_model FROM model_price_aliases",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let observed_models: Vec<String> = observed_rows.into_iter().map(|(m,)| m).collect();
+
+    let resp = state
+        .upstream
+        .http()
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("ai-relay-gateway/", env!("CARGO_PKG_VERSION")),
+        )
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to fetch {norm_source} pricing catalog: {e}"))?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!(
+            "{norm_source} pricing catalog returned HTTP {}",
+            resp.status().as_u16()
+        );
+    }
+
+    let json_val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("invalid JSON in {norm_source} pricing catalog: {e}"))?;
+
+    let (entries, total_catalog_entries) = if norm_source == "openrouter" {
+        parse_openrouter_catalog(&json_val, &observed_models, include_popular, 500)
+    } else {
+        parse_litellm_catalog(&json_val, &observed_models, include_popular, 500)
+    };
+
+    let synced_at = now_ms();
+    let mut tx = state.db.begin().await?;
+    for entry in &entries {
+        sqlx::query(
+            "INSERT INTO model_prices (model, catalog_base, catalog_tier, catalog_imported)
+             VALUES (?, ?, ?, 1)
+             ON CONFLICT(model) DO UPDATE SET
+               catalog_base = excluded.catalog_base,
+               catalog_tier = excluded.catalog_tier,
+               catalog_imported = 1",
+        )
+        .bind(&entry.model)
+        .bind(serde_json::to_string(&entry.base)?)
+        .bind(serde_json::to_string(&entry.tier)?)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('prices_synced_at', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(synced_at.to_string())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ('prices_sync_source', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(norm_source)
+    .execute(&mut *tx)
+    .await?;
+    bump_config_version(&mut tx).await?;
+    tx.commit().await?;
+
+    state.reload_config().await?;
+    Ok(PriceSyncReport {
+        source: norm_source.to_string(),
+        synced: entries.len(),
+        observed_models: observed_models.len(),
+        total_catalog_entries,
+        synced_at,
     })
 }
