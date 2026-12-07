@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run typecheck && npm run build
 
 # Stage 2: Build Rust single binary (supports linux/amd64 and linux/arm64)
-FROM rust:1.86-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations

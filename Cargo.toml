@@ -2,7 +2,7 @@
 name = "ai-relay-gateway"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 description = "High-performance self-hosted AI Relay Gateway in Rust with multi-provider failover, intelligent API key management, SSE stream peeking, and an embedded admin dashboard."
 license = "MIT"
 

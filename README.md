@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml)
 [![Release](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/release.yml/badge.svg)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/release.yml)
-[![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-blue?logo=linux)](#deployment)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
