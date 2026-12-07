@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="AI Relay Gateway Logo">
+  <defs>
+    <!-- Deep obsidian-slate badge background -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="55%" stop-color="#111c36" />
+      <stop offset="100%" stop-color="#090d1a" />
+    </linearGradient>
+
+    <!-- Subtle metallic rim stroke -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55" />
+      <stop offset="50%" stop-color="#f97316" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0.55" />
+    </linearGradient>
+
+    <!-- Rust-orange core gradient -->
+    <linearGradient id="rustGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fb923c" />
+      <stop offset="50%" stop-color="#f97316" />
+      <stop offset="100%" stop-color="#ea580c" />
+    </linearGradient>
+
+    <!-- Electric cyan-blue routing stream gradient -->
+    <linearGradient id="streamGrad" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#3b82f6" />
+      <stop offset="100%" stop-color="#818cf8" />
+    </linearGradient>
+
+    <!-- Emerald healthy failover node gradient -->
+    <linearGradient id="okGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#10b981" />
+    </linearGradient>
+
+    <!-- Soft ambient glow behind the relay hub -->
+    <radialGradient id="hubGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.32" />
+      <stop offset="60%" stop-color="#3b82f6" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Outer rounded badge -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="4" />
+
+  <!-- Subtle inner circuit grid accents -->
+  <circle cx="128" cy="128" r="88" fill="url(#hubGlow)" />
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#334155" stroke-width="1.5" stroke-dasharray="6 8" opacity="0.55" />
+
+  <!-- Incoming client stream (left to center) -->
+  <path d="M 46 128 L 96 128" stroke="url(#streamGrad)" stroke-width="10" stroke-linecap="round" />
+  <circle cx="46" cy="128" r="11" fill="#0f172a" stroke="#38bdf8" stroke-width="5" />
+
+  <!-- Outgoing multi-provider failover routes (center to 3 right nodes) -->
+  <!-- Top failover branch -->
+  <path d="M 152 114 C 172 104, 174 74, 204 74" fill="none" stroke="url(#streamGrad)" stroke-width="7.5" stroke-linecap="round" opacity="0.85" />
+  <!-- Primary center branch -->
+  <path d="M 160 128 L 206 128" fill="none" stroke="url(#rustGrad)" stroke-width="9" stroke-linecap="round" />
+  <!-- Bottom failover branch -->
+  <path d="M 152 142 C 172 152, 174 182, 204 182" fill="none" stroke="url(#streamGrad)" stroke-width="7.5" stroke-linecap="round" opacity="0.85" />
+
+  <!-- Provider destination nodes -->
+  <circle cx="206" cy="74" r="11" fill="#0f172a" stroke="#60a5fa" stroke-width="5" />
+  <circle cx="208" cy="128" r="12.5" fill="url(#okGrad)" stroke="#0f172a" stroke-width="3" />
+  <circle cx="206" cy="182" r="11" fill="#0f172a" stroke="#818cf8" stroke-width="5" />
+
+  <!-- Central hexagonal Rust relay core -->
+  <polygon
+    points="128,84 166,106 166,150 128,172 90,150 90,106"
+    fill="#0f172a"
+    stroke="url(#rustGrad)"
+    stroke-width="6.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- High-speed relay bolt inside hexagon -->
+  <path
+    d="M 134 102 L 112 131 L 127 131 L 122 154 L 145 124 L 130 124 Z"
+    fill="url(#rustGrad)"
+  />
+</svg>

@@ -1,6 +1,8 @@
 <div align="center">
 
-# ⚡ AI Relay Gateway (Rust)
+<img src="assets/logo.svg" alt="AI Relay Gateway Logo" width="116" height="116" />
+
+# AI Relay Gateway (Rust)
 
 **A high-performance, self-hosted, single-binary AI Relay Gateway for Linux VPS & Cloud Servers**
 
