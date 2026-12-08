@@ -421,7 +421,12 @@ async fn get_stats(
                 COALESCE(SUM(CASE WHEN status >= 200 AND status < 300 THEN 0 ELSE 1 END), 0) AS errors,
                 COALESCE(SUM(CASE WHEN failovers > 0 THEN 1 ELSE 0 END), 0) AS failovers,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(input_tokens), 0) AS input_tokens
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(cache_tokens), 0) AS cache_tokens,
+                COALESCE(SUM(cost_nano_usd), 0) AS cost_nano_usd,
+                COALESCE(SUM(cache_read_savings_nano_usd), 0) AS cache_savings_nano_usd,
+                CAST(AVG(latency_ms) AS INTEGER) AS avg_latency,
+                CAST(AVG(ttfb_ms) AS INTEGER) AS avg_ttfb
            FROM request_logs WHERE ts >= ?2 GROUP BY bucket ORDER BY bucket",
     )
     .bind(bucket_ms)
@@ -438,6 +443,11 @@ async fn get_stats(
                 "failovers": r.get::<i64, _>("failovers"),
                 "input_tokens": r.get::<i64, _>("input_tokens"),
                 "output_tokens": r.get::<i64, _>("output_tokens"),
+                "cache_tokens": r.get::<i64, _>("cache_tokens"),
+                "cost_nano_usd": r.get::<i64, _>("cost_nano_usd"),
+                "cache_savings_nano_usd": r.get::<i64, _>("cache_savings_nano_usd"),
+                "avg_latency": r.get::<Option<i64>, _>("avg_latency"),
+                "avg_ttfb": r.get::<Option<i64>, _>("avg_ttfb"),
             })
         })
         .collect();

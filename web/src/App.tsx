@@ -8,7 +8,6 @@ import {
   HeartPulse,
   Key,
   KeyRound,
-  Lock,
   LogOut,
   Menu,
   Moon,
@@ -48,20 +47,27 @@ type ViewId =
   | 'settings'
   | 'backup';
 
-const NAV_ITEMS: Array<{ id: ViewId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'overview', label: 'Overview', icon: Activity },
-  { id: 'providers', label: 'Providers', icon: Server },
-  { id: 'keys', label: 'API Keys', icon: KeyRound },
-  { id: 'gateway-keys', label: 'Gateway Keys', icon: Key },
-  { id: 'routes', label: 'Routes', icon: GitBranch },
-  { id: 'models', label: 'Models & Pricing', icon: Box },
-  { id: 'rules', label: 'Error Rules', icon: ShieldAlert },
-  { id: 'logs', label: 'Live Logs', icon: ScrollText },
-  { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'health', label: 'Provider Health', icon: HeartPulse },
-  { id: 'settings', label: 'Settings', icon: Settings },
-  { id: 'backup', label: 'Backup & Restore', icon: Database },
+const NAV_ITEMS: Array<{
+  id: ViewId;
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'overview', label: 'Overview', shortLabel: 'Home', icon: Activity },
+  { id: 'analytics', label: 'Analytics & Cost', shortLabel: 'Cost', icon: BarChart3 },
+  { id: 'providers', label: 'Providers', shortLabel: 'Providers', icon: Server },
+  { id: 'keys', label: 'API Keys', shortLabel: 'API Keys', icon: KeyRound },
+  { id: 'gateway-keys', label: 'Gateway Keys', shortLabel: 'GW Keys', icon: Key },
+  { id: 'routes', label: 'Routes', shortLabel: 'Routes', icon: GitBranch },
+  { id: 'models', label: 'Models & Pricing', shortLabel: 'Pricing', icon: Box },
+  { id: 'rules', label: 'Error Rules', shortLabel: 'Rules', icon: ShieldAlert },
+  { id: 'logs', label: 'Live Logs', shortLabel: 'Logs', icon: ScrollText },
+  { id: 'health', label: 'Provider Health', shortLabel: 'Health', icon: HeartPulse },
+  { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
+  { id: 'backup', label: 'Backup & Restore', shortLabel: 'Backup', icon: Database },
 ];
+
+const MOBILE_BOTTOM_IDS: ViewId[] = ['overview', 'analytics', 'providers', 'logs'];
 
 function readHashView(): ViewId {
   const clean = window.location.hash.replace(/^#\/?/, '') as ViewId;
@@ -97,6 +103,15 @@ export default function App() {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  useEffect(() => {
+    if (!mobileMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenu(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileMenu]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -144,6 +159,7 @@ export default function App() {
     window.location.hash = `#/${next}`;
     setView(next);
     setMobileMenu(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -170,6 +186,7 @@ export default function App() {
     }
     setCsrfToken('');
     setAuthState('signed-out');
+    setMobileMenu(false);
     toast('Signed out', 'info');
   };
 
@@ -186,24 +203,26 @@ export default function App() {
       <div className="flex min-h-dvh items-center justify-center p-4">
         <Card className="w-full max-w-sm p-6">
           <div className="mb-5 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent)] text-white">
-                <Lock className="h-4 w-4" />
-              </div>
+            <div className="flex items-center gap-3">
+              <img src="/favicon.svg" alt="AI Relay Gateway" className="h-10 w-10 rounded-xl shadow-xs" />
               <div>
                 <h1 className="text-base font-semibold">AI Relay Gateway</h1>
                 <p className="text-xs text-[var(--muted)]">Admin Console</p>
               </div>
             </div>
-            <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)} aria-label="Toggle theme">
+            <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)} aria-label="Toggle color theme">
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
           </div>
           <form onSubmit={handleLogin} className="space-y-4">
             <div className="space-y-1.5">
-              <label className="text-sm font-medium">Admin Password</label>
+              <label htmlFor="admin-password" className="text-sm font-medium">
+                Admin Password
+              </label>
               <Input
+                id="admin-password"
                 type="password"
+                autoComplete="current-password"
                 required
                 autoFocus
                 value={password}
@@ -212,7 +231,7 @@ export default function App() {
               />
             </div>
             {loginError && (
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500">
+              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-500">
                 {loginError}
               </div>
             )}
@@ -225,16 +244,28 @@ export default function App() {
     );
   }
 
+  const currentNav = NAV_ITEMS.find((n) => n.id === view);
+
   return (
-    <div className="flex min-h-dvh">
+    <div className="flex min-h-dvh overflow-x-hidden">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-[var(--accent)] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-white"
+      >
+        Skip to main content
+      </a>
+
       {/* Desktop Sidebar */}
-      <aside className="hidden w-60 shrink-0 border-r border-[var(--border)] bg-[var(--surface)] lg:flex lg:flex-col">
+      <aside
+        aria-label="Primary navigation"
+        className="hidden w-60 shrink-0 border-r border-[var(--border)] bg-[var(--surface)] lg:flex lg:flex-col"
+      >
         <div className="flex h-14 items-center justify-between border-b border-[var(--border)] px-4">
-          <div className="flex items-center gap-2 font-semibold text-sm">
-            <span className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
-            AI Relay Gateway
+          <div className="flex items-center gap-2.5 font-semibold text-sm">
+            <img src="/favicon.svg" alt="" className="h-6 w-6 rounded-md" />
+            <span>AI Relay Gateway</span>
           </div>
-          <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)} aria-label="Toggle theme">
+          <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)} aria-label="Toggle color theme">
             {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </Button>
         </div>
@@ -246,6 +277,7 @@ export default function App() {
               <button
                 key={item.id}
                 onClick={() => navigate(item.id)}
+                aria-current={active ? 'page' : undefined}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
                   active
                     ? 'bg-[var(--accent)]/12 text-[var(--accent)]'
@@ -266,50 +298,104 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Header + Drawer */}
+      {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)] px-4 lg:hidden">
-          <div className="flex items-center gap-2 font-semibold text-sm">
-            <Button variant="ghost" size="icon" onClick={() => setMobileMenu((m) => !m)} aria-label="Menu">
-              {mobileMenu ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+        {/* Sticky Mobile Top Header */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-[var(--border)] bg-[var(--surface)]/95 px-3 backdrop-blur-md lg:hidden">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => setMobileMenu(true)}
+              aria-label="Open navigation menu"
+              aria-expanded={mobileMenu}
+            >
+              <Menu className="h-5 w-5" />
             </Button>
-            AI Relay Gateway
+            <img src="/favicon.svg" alt="" className="h-6 w-6 rounded-md shrink-0" />
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold leading-tight">
+                {currentNav?.label ?? 'AI Relay Gateway'}
+              </div>
+              <div className="flex items-center gap-1 text-[10px] text-[var(--muted)]">
+                <span
+                  className={`inline-block h-1.5 w-1.5 rounded-full ${
+                    sseConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                  }`}
+                />
+                {sseConnected ? 'Live' : 'Reconnecting'}
+              </div>
+            </div>
           </div>
           <div className="flex items-center gap-1">
-            <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)}>
+            <Button variant="ghost" size="icon" onClick={() => setDark((d) => !d)} aria-label="Toggle color theme">
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </Button>
-            <Button variant="ghost" size="icon" onClick={() => void handleSignOut()}>
+            <Button variant="ghost" size="icon" onClick={() => void handleSignOut()} aria-label="Sign out">
               <LogOut className="h-4 w-4" />
             </Button>
           </div>
         </header>
 
+        {/* Slide-Over Mobile Navigation Drawer */}
         {mobileMenu && (
-          <div className="border-b border-[var(--border)] bg-[var(--surface)] p-2 lg:hidden">
-            <div className="grid grid-cols-2 gap-1">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => navigate(item.id)}
-                    className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium ${
-                      view === item.id
-                        ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
-                        : 'text-[var(--muted)] hover:bg-[var(--surface-2)]'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
+          <div
+            className="fixed inset-0 z-50 flex bg-black/60 backdrop-blur-xs lg:hidden"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setMobileMenu(false);
+            }}
+          >
+            <aside
+              role="dialog"
+              aria-modal="true"
+              aria-label="Navigation menu"
+              className="flex h-full w-72 max-w-[82vw] flex-col border-r border-[var(--border)] bg-[var(--surface)] shadow-2xl"
+            >
+              <div className="flex h-14 items-center justify-between border-b border-[var(--border)] px-4">
+                <div className="flex items-center gap-2.5 font-semibold text-sm">
+                  <img src="/favicon.svg" alt="" className="h-6 w-6 rounded-md" />
+                  AI Relay Gateway
+                </div>
+                <Button variant="ghost" size="icon" onClick={() => setMobileMenu(false)} aria-label="Close navigation menu">
+                  <X className="h-5 w-5" />
+                </Button>
+              </div>
+              <nav className="flex-1 space-y-1 overflow-y-auto p-3">
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  const active = view === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => navigate(item.id)}
+                      aria-current={active ? 'page' : undefined}
+                      className={`flex min-h-11 w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent)]/15 text-[var(--accent)]'
+                          : 'text-[var(--muted)] hover:bg-[var(--surface-2)] hover:text-[var(--fg)]'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </nav>
+              <div className="border-t border-[var(--border)] p-3 pb-safe">
+                <Button variant="outline" className="w-full justify-start" onClick={() => void handleSignOut()}>
+                  <LogOut className="h-4 w-4" />
+                  Sign Out
+                </Button>
+              </div>
+            </aside>
           </div>
         )}
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-8">
+        {/* Page Content */}
+        <main
+          id="main-content"
+          className="mx-auto w-full max-w-7xl flex-1 p-3.5 pb-24 sm:p-6 sm:pb-24 lg:p-8 lg:pb-8"
+        >
           {view === 'overview' && <OverviewPage liveTick={liveTick} />}
           {view === 'providers' && <ProvidersPage />}
           {view === 'keys' && <ApiKeysPage />}
@@ -323,6 +409,43 @@ export default function App() {
           {view === 'settings' && <SettingsPage />}
           {view === 'backup' && <BackupPage />}
         </main>
+
+        {/* Sticky Mobile Bottom Tab Navigation */}
+        <nav
+          aria-label="Mobile quick navigation"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-md pb-safe lg:hidden"
+        >
+          <div className="grid grid-cols-5 px-1 pt-1">
+            {MOBILE_BOTTOM_IDS.map((id) => {
+              const item = NAV_ITEMS.find((n) => n.id === id)!;
+              const Icon = item.icon;
+              const active = view === id;
+              return (
+                <button
+                  key={id}
+                  onClick={() => navigate(id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors ${
+                    active ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{item.shortLabel}</span>
+                </button>
+              );
+            })}
+            <button
+              onClick={() => setMobileMenu(true)}
+              aria-label="Open all pages"
+              className={`flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium transition-colors ${
+                !MOBILE_BOTTOM_IDS.includes(view) ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
+              }`}
+            >
+              <Menu className="h-4 w-4" />
+              <span>More</span>
+            </button>
+          </div>
+        </nav>
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { Check, Copy, X } from 'lucide-react';
@@ -32,26 +32,30 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastCtx.Provider value={{ toast }}>
       {children}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-20 left-4 right-4 z-50 flex flex-col gap-2 sm:bottom-4 sm:left-auto sm:right-4 sm:max-w-sm"
+      >
         {items.map((item) => (
           <div
             key={item.id}
             className={cn(
-              'flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm shadow-lg backdrop-blur-sm transition-all',
+              'flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm shadow-lg backdrop-blur-sm transition-all',
               item.kind === 'error'
-                ? 'border-red-500/40 bg-red-950/90 text-red-100'
+                ? 'border-red-500/40 bg-red-950/95 text-red-100'
                 : item.kind === 'success'
-                  ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-100'
+                  ? 'border-emerald-500/40 bg-emerald-950/95 text-emerald-100'
                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]',
             )}
           >
             <span>{item.message}</span>
             <button
               onClick={() => setItems((prev) => prev.filter((x) => x.id !== item.id))}
-              className="opacity-70 hover:opacity-100"
-              aria-label="Dismiss"
+              className="shrink-0 p-1 opacity-70 hover:opacity-100"
+              aria-label="Dismiss notification"
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-4 w-4" />
             </button>
           </div>
         ))}
@@ -91,15 +95,15 @@ export function Button({
     danger: 'bg-[var(--danger)] text-white hover:opacity-90 border-transparent',
   };
   const sizes = {
-    sm: 'h-8 px-2.5 text-xs',
-    md: 'h-9 px-3.5 text-sm',
-    icon: 'h-8 w-8 p-0',
+    sm: 'min-h-9 sm:min-h-8 px-3 sm:px-2.5 text-xs',
+    md: 'min-h-10 sm:min-h-9 px-4 sm:px-3.5 text-sm',
+    icon: 'h-10 w-10 sm:h-8 sm:w-8 p-0',
   };
   return (
     <button
       {...props}
       className={cn(
-        'inline-flex items-center justify-center gap-1.5 rounded-lg border font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer',
+        'inline-flex items-center justify-center gap-1.5 rounded-lg border font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer touch-manipulation',
         variants[variant],
         sizes[size],
         className,
@@ -156,7 +160,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
     <input
       {...props}
       className={cn(
-        'h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 text-sm text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
+        'min-h-10 sm:min-h-9 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 text-base sm:text-sm text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
         className,
       )}
     />
@@ -168,7 +172,7 @@ export function Textarea({ className, ...props }: React.TextareaHTMLAttributes<H
     <textarea
       {...props}
       className={cn(
-        'w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-sm text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
+        'w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2.5 text-base sm:text-sm text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
         className,
       )}
     />
@@ -180,7 +184,7 @@ export function Select({ className, ...props }: React.SelectHTMLAttributes<HTMLS
     <select
       {...props}
       className={cn(
-        'h-9 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 text-sm text-[var(--fg)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
+        'min-h-10 sm:min-h-9 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 sm:px-2.5 text-base sm:text-sm text-[var(--fg)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
         className,
       )}
     />
@@ -218,10 +222,19 @@ export function Modal({
   children: React.ReactNode;
   maxWidth?: string;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-0 backdrop-blur-xs sm:items-center sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -229,18 +242,19 @@ export function Modal({
       <div
         role="dialog"
         aria-modal="true"
+        aria-label={title}
         className={cn(
-          'flex max-h-[90vh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl',
+          'flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl sm:max-h-[90vh] sm:rounded-xl',
           maxWidth,
         )}
       >
-        <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-          <h3 className="text-base font-semibold">{title}</h3>
-          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3.5 sm:px-5">
+          <h3 className="text-base font-semibold pr-2">{title}</h3>
+          <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close modal">
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className="overflow-y-auto p-5">{children}</div>
+        <div className="overflow-y-auto p-4 pb-safe sm:p-5">{children}</div>
       </div>
     </div>
   );
@@ -279,10 +293,10 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <h1 className="text-xl font-semibold tracking-tight">{title}</h1>
-        {description && <p className="mt-1 text-sm text-[var(--muted)]">{description}</p>}
+    <div className="mb-5 flex flex-col gap-3 sm:mb-6 sm:flex-row sm:items-start sm:justify-between">
+      <div className="min-w-0">
+        <h1 className="text-lg font-semibold tracking-tight sm:text-xl">{title}</h1>
+        {description && <p className="mt-1 text-xs sm:text-sm text-[var(--muted)]">{description}</p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>

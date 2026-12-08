@@ -213,6 +213,11 @@ export interface StatsDTO {
     failovers: number;
     input_tokens: number;
     output_tokens: number;
+    cache_tokens?: number;
+    cost_nano_usd?: number;
+    cache_savings_nano_usd?: number;
+    avg_latency?: number | null;
+    avg_ttfb?: number | null;
   }>;
   actions: Array<{ action: string; count: number }>;
   key_failures: Array<{ key_id: number; action: string; count: number }>;
