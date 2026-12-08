@@ -331,6 +331,108 @@ async fn test_routing_precedence_and_unknown_field_preservation() {
 }
 
 #[tokio::test]
+async fn test_image_generation_and_multipart_edit_forwarding() {
+    let h = TestHarness::new(true).await;
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+    let captured_upstream = captured.clone();
+    let upstream = Router::new().route(
+        "/v1/{*rest}",
+        post(move |req: Request<Body>| {
+            let captured = captured_upstream.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1_000_000)
+                    .await
+                    .unwrap()
+                    .to_vec();
+                captured.lock().await.push((path, body));
+                Json(json!({"data": [{"url": "https://images.example/result.png"}]}))
+            }
+        }),
+    );
+    let upstream_url = spawn_mock_server(upstream).await;
+    let provider_id = h
+        .add_provider(
+            "images",
+            &upstream_url,
+            &["openai-image-generation", "openai-image-edit"],
+            "sequential",
+            &["sk-image"],
+            BTreeMap::from([
+                ("image-client", "image-upstream"),
+                ("edit-client", "edit-upstream"),
+            ]),
+            10_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[provider_id]).await;
+    let gateway_key = h.add_gateway_key("images", None).await;
+
+    let generated = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model":"image-client","prompt":"a tree"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated.status(), StatusCode::OK);
+    let generated_response: Value = serde_json::from_slice(
+        &axum::body::to_bytes(generated.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        generated_response["data"][0]["url"],
+        "https://images.example/result.png"
+    );
+
+    let boundary = "image-boundary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"source.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmake it blue\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nedit-client\r\n--{boundary}--\r\n"
+    );
+    let edited = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/edits")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(
+                    CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), StatusCode::OK);
+
+    let calls = captured.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "/v1/images/generations");
+    let generation: Value = serde_json::from_slice(&calls[0].1).unwrap();
+    assert_eq!(generation["model"], "image-upstream");
+    assert_eq!(calls[1].0, "/v1/images/edits");
+    let edit_body = String::from_utf8_lossy(&calls[1].1);
+    assert!(edit_body.contains("PNGDATA"));
+    assert!(edit_body.contains("make it blue"));
+    assert!(edit_body.contains("edit-upstream"));
+}
+
+#[tokio::test]
 async fn test_key_rotation_failover_and_client_error_no_retry() {
     let h = TestHarness::new(true).await;
     let p1_hits = Arc::new(AtomicUsize::new(0));

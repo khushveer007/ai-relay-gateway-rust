@@ -26,8 +26,8 @@ use crate::domain::routing::{candidate_providers, resolve_route};
 use crate::domain::runtime::{patch_for_action, KeyPermit};
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format,
-    error_response, extract_client_tokens, extract_top_level_model, looks_like_json_error,
-    replace_model_bytes, translate_request_if_needed,
+    error_response, extract_client_tokens, extract_request_model, looks_like_json_error,
+    replace_request_model_bytes, translate_request_if_needed,
 };
 use crate::proxy::sse::{peek_sse_stream, PeekOutcome, UsageTap};
 use crate::security::validate_upstream_url;
@@ -299,7 +299,12 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     };
 
     let (model, model_span) = if let Some(ref bytes) = raw_body {
-        extract_top_level_model(bytes)
+        extract_request_model(
+            bytes,
+            incoming_headers
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+        )
     } else {
         (None, None)
     };
@@ -393,7 +398,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         let mapped_body: Option<Bytes> = raw_body.as_ref().map(|bytes| {
             if let Some(ref um) = upstream_model {
                 if model.as_deref() != Some(um.as_str()) {
-                    return replace_model_bytes(bytes, model_span, um);
+                    return replace_request_model_bytes(bytes, model_span, um);
                 }
             }
             bytes.clone()
