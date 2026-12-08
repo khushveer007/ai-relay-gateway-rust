@@ -10,13 +10,25 @@ pub enum WireFormat {
     OpenAiChat,
     #[serde(rename = "openai-responses")]
     OpenAiResponses,
+    #[serde(rename = "openai-image-generation")]
+    OpenAiImageGeneration,
+    #[serde(rename = "openai-image-edit")]
+    OpenAiImageEdit,
 }
 
 impl WireFormat {
+    pub const TEXT: &'static [WireFormat] = &[
+        WireFormat::Anthropic,
+        WireFormat::OpenAiChat,
+        WireFormat::OpenAiResponses,
+    ];
+
     pub const ALL: &'static [WireFormat] = &[
         WireFormat::Anthropic,
         WireFormat::OpenAiChat,
         WireFormat::OpenAiResponses,
+        WireFormat::OpenAiImageGeneration,
+        WireFormat::OpenAiImageEdit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -24,6 +36,8 @@ impl WireFormat {
             WireFormat::Anthropic => "anthropic",
             WireFormat::OpenAiChat => "openai-chat",
             WireFormat::OpenAiResponses => "openai-responses",
+            WireFormat::OpenAiImageGeneration => "openai-image-generation",
+            WireFormat::OpenAiImageEdit => "openai-image-edit",
         }
     }
 
@@ -32,6 +46,8 @@ impl WireFormat {
             "anthropic" => Some(WireFormat::Anthropic),
             "openai-chat" => Some(WireFormat::OpenAiChat),
             "openai-responses" => Some(WireFormat::OpenAiResponses),
+            "openai-image-generation" => Some(WireFormat::OpenAiImageGeneration),
+            "openai-image-edit" => Some(WireFormat::OpenAiImageEdit),
             _ => None,
         }
     }

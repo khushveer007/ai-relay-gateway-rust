@@ -1,4 +1,4 @@
-export type WireFormat = 'anthropic' | 'openai-chat' | 'openai-responses';
+export type WireFormat = 'anthropic' | 'openai-chat' | 'openai-responses' | 'openai-image-generation' | 'openai-image-edit';
 export type ErrorAction = 'EXHAUSTED' | 'INVALID_KEY' | 'RATE_LIMITED' | 'UPSTREAM_ERROR' | 'CLIENT_ERROR';
 export type KeyStatus = 'active' | 'exhausted' | 'rate_limited' | 'invalid' | 'disabled';
 export type KeyStrategy = 'sequential' | 'round_robin' | 'weighted';

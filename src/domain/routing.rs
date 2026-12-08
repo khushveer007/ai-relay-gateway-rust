@@ -54,7 +54,9 @@ fn supports_format(provider: &Provider, format: WireFormat) -> bool {
         match format {
             WireFormat::OpenAiChat => provider.formats.contains(&WireFormat::Anthropic),
             WireFormat::Anthropic => provider.formats.contains(&WireFormat::OpenAiChat),
-            WireFormat::OpenAiResponses => false,
+            WireFormat::OpenAiResponses
+            | WireFormat::OpenAiImageGeneration
+            | WireFormat::OpenAiImageEdit => false,
         }
     } else {
         false

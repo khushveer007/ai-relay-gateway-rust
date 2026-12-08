@@ -328,7 +328,7 @@ async fn create_provider(
     let base_url = validate_upstream_url(raw_url, state.config.allow_private_upstreams)
         .map_err(|e| AdminError::bad(e.to_string()))?;
 
-    let formats = body.formats.unwrap_or_else(|| WireFormat::ALL.to_vec());
+    let formats = body.formats.unwrap_or_else(|| WireFormat::TEXT.to_vec());
     if formats.is_empty() {
         return Err(AdminError::bad("formats must not be empty"));
     }

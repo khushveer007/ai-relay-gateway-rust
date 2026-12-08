@@ -354,7 +354,7 @@ impl UpstreamClient {
                     "messages": [{"role": "user", "content": "hi"}]
                 }),
             )
-        } else {
+        } else if provider.formats.contains(&WireFormat::OpenAiResponses) {
             (
                 "/v1/responses",
                 serde_json::json!({
@@ -363,6 +363,14 @@ impl UpstreamClient {
                     "input": "hi"
                 }),
             )
+        } else {
+            return TestKeyResult {
+                ok: false,
+                status: 0,
+                ms: 0,
+                cls: None,
+                message: "Key test requires a supported text format. Image endpoints are not used for key tests.".to_string(),
+            };
         };
 
         let url = build_upstream_url(&provider.base_url, path, "");

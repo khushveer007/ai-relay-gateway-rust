@@ -13,6 +13,10 @@ pub fn detect_format(path: &str) -> WireFormat {
         WireFormat::Anthropic
     } else if path.starts_with("/v1/responses") {
         WireFormat::OpenAiResponses
+    } else if path.starts_with("/v1/images/generations") {
+        WireFormat::OpenAiImageGeneration
+    } else if path.starts_with("/v1/images/edits") {
+        WireFormat::OpenAiImageEdit
     } else {
         WireFormat::OpenAiChat
     }
@@ -172,6 +176,115 @@ pub struct ModelByteSpan {
     pub value_start: usize,
     /// Byte offset right after the closing `"` of the JSON string value.
     pub value_end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestModelSpan {
+    Json(ModelByteSpan),
+    Multipart {
+        value_start: usize,
+        value_end: usize,
+    },
+}
+
+pub fn extract_request_model(
+    body: &[u8],
+    content_type: Option<&str>,
+) -> (Option<String>, Option<RequestModelSpan>) {
+    if let Some(content_type) = content_type.filter(|value| {
+        value.split(';').next().is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("multipart/form-data")
+        })
+    }) {
+        return extract_multipart_model(body, content_type);
+    }
+    let (model, span) = extract_top_level_model(body);
+    (model, span.map(RequestModelSpan::Json))
+}
+
+pub fn replace_request_model_bytes(
+    body: &Bytes,
+    span: Option<RequestModelSpan>,
+    new_model: &str,
+) -> Bytes {
+    match span {
+        Some(RequestModelSpan::Json(span)) => replace_model_bytes(body, Some(span), new_model),
+        Some(RequestModelSpan::Multipart {
+            value_start,
+            value_end,
+        }) => replace_bytes_range(body, value_start, value_end, new_model.as_bytes()),
+        None => body.clone(),
+    }
+}
+
+fn extract_multipart_model(
+    body: &[u8],
+    content_type: &str,
+) -> (Option<String>, Option<RequestModelSpan>) {
+    let Some(boundary) = content_type.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.trim().split_once('=')?;
+        (name.eq_ignore_ascii_case("boundary")).then(|| value.trim().trim_matches('"'))
+    }) else {
+        return (None, None);
+    };
+    if boundary.is_empty() {
+        return (None, None);
+    }
+
+    let mut marker = b"--".to_vec();
+    marker.extend_from_slice(boundary.as_bytes());
+    let delimiter = [b"\r\n".as_slice(), marker.as_slice()].concat();
+    let mut cursor = 0;
+    while let Some(start) = find_bytes(body, &marker, cursor) {
+        let headers_start = start + marker.len() + 2;
+        if body.get(start + marker.len()..headers_start) != Some(b"\r\n") {
+            break;
+        }
+        let Some(headers_end) = find_bytes(body, b"\r\n\r\n", headers_start) else {
+            break;
+        };
+        let value_start = headers_end + 4;
+        let Some(value_end) = find_bytes(body, &delimiter, value_start) else {
+            break;
+        };
+        let headers =
+            String::from_utf8_lossy(&body[headers_start..headers_end]).to_ascii_lowercase();
+        if headers.contains("content-disposition:") && headers.contains("name=\"model\"") {
+            let Ok(model) = std::str::from_utf8(&body[value_start..value_end]) else {
+                return (None, None);
+            };
+            return (
+                Some(model.to_string()),
+                Some(RequestModelSpan::Multipart {
+                    value_start,
+                    value_end,
+                }),
+            );
+        }
+        cursor = value_end + 2;
+    }
+    (None, None)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack
+        .get(from..)?
+        .windows(needle.len())
+        .position(|part| part == needle)
+        .map(|offset| from + offset)
+}
+
+fn replace_bytes_range(body: &Bytes, start: usize, end: usize, replacement: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(body.len() - (end - start) + replacement.len());
+    out.extend_from_slice(&body[..start]);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&body[end..]);
+    out.freeze()
 }
 
 /// Structural top-level JSON scanner that extracts `"model": "<value>"` and its exact UTF-8 byte span
@@ -353,7 +466,10 @@ pub fn error_response(
             "type": "error",
             "error": { "type": err_type, "message": message }
         }),
-        WireFormat::OpenAiChat | WireFormat::OpenAiResponses => json!({
+        WireFormat::OpenAiChat
+        | WireFormat::OpenAiResponses
+        | WireFormat::OpenAiImageGeneration
+        | WireFormat::OpenAiImageEdit => json!({
             "error": { "message": message, "type": err_type, "code": err_type }
         }),
     };
@@ -479,6 +595,32 @@ mod tests {
             parsed["messages"][0]["content"],
             r#"here is "model":"fake-model" inside text"#
         );
+    }
+
+    #[test]
+    fn detects_image_endpoints_and_preserves_multipart_files_when_mapping_model() {
+        assert_eq!(
+            detect_format("/v1/images/generations"),
+            WireFormat::OpenAiImageGeneration
+        );
+        assert_eq!(
+            detect_format("/v1/images/edits"),
+            WireFormat::OpenAiImageEdit
+        );
+
+        let body = Bytes::from_static(
+            b"--abc\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n--abc\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ndall-e-original\r\n--abc--\r\n",
+        );
+        let (model, span) = extract_request_model(&body, Some("multipart/form-data; boundary=abc"));
+        assert_eq!(model.as_deref(), Some("dall-e-original"));
+        let rewritten = replace_request_model_bytes(&body, span, "image-model-mapped");
+        assert!(rewritten
+            .windows(b"image-model-mapped".len())
+            .any(|part| part == b"image-model-mapped"));
+        assert!(rewritten.windows(4).any(|part| part == b"\x89PNG"));
+        assert!(rewritten
+            .windows(b"filename=\"input.png\"".len())
+            .any(|part| part == b"filename=\"input.png\""));
     }
 
     #[test]

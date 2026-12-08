@@ -325,6 +325,7 @@ impl UsageTap {
                 }
             }
             WireFormat::OpenAiChat => obj.get("usage"),
+            WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit => None,
             WireFormat::OpenAiResponses => {
                 if !stream || ev_type == "response.completed" || ev_type == "response.incomplete" {
                     if stream {
