@@ -34,8 +34,13 @@ import {
   useToast,
 } from '@/components/ui';
 
-const TEXT_FORMATS: WireFormat[] = ['anthropic', 'openai-chat', 'openai-responses'];
-const ALL_FORMATS: WireFormat[] = [...TEXT_FORMATS, 'openai-image-generation', 'openai-image-edit'];
+const ALL_FORMATS: WireFormat[] = [
+  'anthropic',
+  'openai-chat',
+  'openai-responses',
+  'openai-image-generation',
+  'openai-image-edit',
+];
 
 interface ProviderFormState {
   name: string;
@@ -72,7 +77,7 @@ function emptyForm(): ProviderFormState {
     name: '',
     provider_type: 'relay',
     base_url: '',
-    formats: [...TEXT_FORMATS],
+    formats: [...ALL_FORMATS],
     protocol_mode: 'passthrough',
     key_strategy: 'sequential',
     model_map_text: '',

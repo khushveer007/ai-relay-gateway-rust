@@ -298,6 +298,12 @@ impl UsageTap {
     }
 
     fn read_payload(&mut self, text: &str, event_type: Option<&str>) {
+        if matches!(
+            self.format,
+            WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit
+        ) {
+            return;
+        }
         if !text.contains("_tokens\"") {
             return;
         }

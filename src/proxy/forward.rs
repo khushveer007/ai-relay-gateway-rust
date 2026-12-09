@@ -298,6 +298,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         None
     };
 
+    let body_ready_instant = Instant::now();
+
     let (model, model_span) = if let Some(ref bytes) = raw_body {
         extract_request_model(
             bytes,
@@ -355,17 +357,24 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let mut last_failure: Option<FailureInfo> = None;
     let mut retry_budget_exhausted = false;
     let mut circuit_skipped = 0usize;
+    let mut gateway_overhead_ms: i64 = 0;
+    let mut processing_mark = body_ready_instant;
+    let candidate_count = candidates.len();
 
-    'providers: for provider in candidates {
+    'providers: for (provider_idx, provider) in candidates.into_iter().enumerate() {
+        let has_more_providers = provider_idx + 1 < candidate_count;
         if Instant::now() >= overall_deadline {
             break 'providers;
         }
         let now = now_ms();
         let circuit = state.runtime.provider_circuit(provider.id);
-        if !circuit.allow_request(now) {
-            circuit_skipped += 1;
-            continue 'providers;
-        }
+        let mut circuit_permit = match circuit.acquire_permit(now) {
+            Some(p) => Some(p),
+            None => {
+                circuit_skipped += 1;
+                continue 'providers;
+            }
+        };
 
         let provider_keys = config
             .keys_by_provider
@@ -426,7 +435,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             continue 'providers;
         }
 
-        for key in ordered_keys {
+        let key_count = ordered_keys.len();
+        for (key_idx, key) in ordered_keys.into_iter().enumerate() {
+            let has_more_keys = key_idx + 1 < key_count;
             if attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
                 break 'providers;
             }
@@ -486,14 +497,14 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 }
             };
 
-            let attempt_started = Instant::now();
-            let gateway_overhead_ms = started_instant.elapsed().as_millis() as i64;
             let upstream_headers = build_upstream_headers(
                 &incoming_headers,
                 target_format,
                 api_key.as_str(),
                 &provider.extra_headers,
             );
+            let attempt_started = Instant::now();
+            gateway_overhead_ms += processing_mark.elapsed().as_millis() as i64;
 
             let remaining_deadline = overall_deadline.saturating_duration_since(Instant::now());
             let provider_timeout =
@@ -620,7 +631,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                 attempt_record.ms = upstream_ttfb_ms as u64;
                                 attempts.push(attempt_record);
 
-                                circuit.record_success(upstream_ttfb_ms as f64);
+                                if let Some(cp) = circuit_permit.take() {
+                                    cp.record_success(upstream_ttfb_ms as f64);
+                                }
                                 if kr.health().status != KeyStatus::Active {
                                     let st = state.clone();
                                     let k = key.clone();
@@ -682,22 +695,34 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                     reason: Some(msg.clone()),
                                     ..attempt_record
                                 });
-                                circuit.record_upstream_failure(
-                                    provider.cb_failure_threshold as u32,
-                                    provider.cb_cooldown_s,
-                                    &msg,
-                                    now_ms(),
-                                );
+                                if let Some(cp) = circuit_permit.take() {
+                                    cp.record_upstream_failure(
+                                        provider.cb_failure_threshold as u32,
+                                        provider.cb_cooldown_s,
+                                        &msg,
+                                        now_ms(),
+                                    );
+                                }
+                                processing_mark = Instant::now();
                                 continue 'providers;
                             }
                         };
-                        let body_text = String::from_utf8_lossy(&body_bytes);
-                        if looks_like_json_error(&body_text) {
+                        let starts_json_obj = body_bytes
+                            .iter()
+                            .find(|b| !b.is_ascii_whitespace())
+                            .is_some_and(|&b| b == b'{');
+                        let body_text = if starts_json_obj {
+                            Some(String::from_utf8_lossy(&body_bytes))
+                        } else {
+                            None
+                        };
+                        if let Some(bt) = body_text.as_deref().filter(|t| looks_like_json_error(t))
+                        {
                             attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
                             FailureInfo {
                                 status: 200,
-                                cls: classify(&config.rules, provider.id, 200, &body_text, None),
-                                text: body_text.into_owned(),
+                                cls: classify(&config.rules, provider.id, 200, bt, None),
+                                text: bt.to_string(),
                                 headers: Some(up_headers),
                             }
                         } else {
@@ -706,7 +731,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
                             attempts.push(attempt_record);
 
-                            circuit.record_success(upstream_ttfb_ms as f64);
+                            if let Some(cp) = circuit_permit.take() {
+                                cp.record_success(upstream_ttfb_ms as f64);
+                            }
                             if kr.health().status != KeyStatus::Active {
                                 let st = state.clone();
                                 let k = key.clone();
@@ -718,10 +745,17 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             }
 
                             let mut usage = TokenUsage::default();
-                            if provider.parse_usage {
-                                let mut tap = UsageTap::new(target_format);
-                                tap.read_body(&body_text);
-                                usage = tap.usage;
+                            if provider.parse_usage
+                                && !matches!(
+                                    target_format,
+                                    WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit
+                                )
+                            {
+                                if let Some(ref bt) = body_text {
+                                    let mut tap = UsageTap::new(target_format);
+                                    tap.read_body(bt);
+                                    usage = tap.usage;
+                                }
                             }
 
                             let resolution =
@@ -846,18 +880,28 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         });
                     }
                     last_failure = Some(failure);
-                    apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline).await;
+                    if attempts.len() < max_attempts && (has_more_keys || has_more_providers) {
+                        apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline)
+                            .await;
+                    }
+                    processing_mark = Instant::now();
                     continue; // try next key of same provider
                 }
                 ErrorAction::UpstreamError => {
-                    circuit.record_upstream_failure(
-                        provider.cb_failure_threshold as u32,
-                        provider.cb_cooldown_s,
-                        &reason,
-                        now_ms(),
-                    );
+                    if let Some(cp) = circuit_permit.take() {
+                        cp.record_upstream_failure(
+                            provider.cb_failure_threshold as u32,
+                            provider.cb_cooldown_s,
+                            &reason,
+                            now_ms(),
+                        );
+                    }
                     last_failure = Some(failure);
-                    apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline).await;
+                    if attempts.len() < max_attempts && has_more_providers {
+                        apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline)
+                            .await;
+                    }
+                    processing_mark = Instant::now();
                     continue 'providers; // provider unhealthy -> try next provider
                 }
             }
@@ -882,6 +926,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let actions: HashSet<&str> = attempts.iter().map(|a| a.action.as_str()).collect();
     let (status, err_type) = if retry_budget_exhausted {
         (503, "retry_budget_exhausted")
+    } else if attempts.is_empty() && circuit_skipped > 0 {
+        (503, "circuit_open")
     } else if attempts.is_empty()
         || actions
             .iter()
@@ -908,6 +954,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
 
     log.status = status;
     log.latency_ms = started_instant.elapsed().as_millis() as i64;
+    log.gateway_overhead_ms = gateway_overhead_ms;
     log.failovers = attempts.len().saturating_sub(1) as i64;
     log.attempts = attempts;
     log.error = Some(msg.clone());
