@@ -4,23 +4,267 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    types: [closed]
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump (or 'current' to tag the current Cargo.toml version)"
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - current
+      version:
+        description: "Optional explicit version (e.g. 1.2.3 or v1.2.3); overrides bump"
+        type: string
+        required: false
 
 permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: Prepare Release
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' || (
+        github.event.pull_request.merged == true && (
+          contains(github.event.pull_request.labels.*.name, 'release:major') ||
+          contains(github.event.pull_request.labels.*.name, 'release:minor') ||
+          contains(github.event.pull_request.labels.*.name, 'release:patch')
+        )
+      )
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      repo_lower: ${{ steps.resolve.outputs.repo_lower }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || 'main' }}
+          fetch-depth: 0
+
+      - name: Resolve version, bump files, and tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def sh(*args: str, check: bool = True) -> str:
+              res = subprocess.run(args, capture_output=True, text=True)
+              if check and res.returncode != 0:
+                  print(res.stdout, file=sys.stderr)
+                  print(res.stderr, file=sys.stderr)
+                  sys.exit(res.returncode)
+              return res.stdout.strip()
+
+          def write_output(key: str, value: str) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def parse_semver(raw: str) -> tuple[int, int, int]:
+              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", raw.strip())
+              if not m:
+                  raise ValueError(f"Expected X.Y.Z semver, got: {raw!r}")
+              return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+          def read_cargo_version() -> str:
+              text = Path("Cargo.toml").read_text(encoding="utf-8")
+              m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+              if not m:
+                  raise RuntimeError("Could not find package version in Cargo.toml")
+              return m.group(1)
+
+          def latest_tag_version() -> tuple[int, int, int] | None:
+              out = sh("git", "tag", "-l", "v*", "--sort=-v:refname")
+              for line in out.splitlines():
+                  try:
+                      return parse_semver(line)
+                  except ValueError:
+                      continue
+              return None
+
+          def tag_exists(tag_name: str) -> bool:
+              return bool(sh("git", "tag", "-l", tag_name))
+
+          def update_versions(new_ver: str) -> bool:
+              changed = False
+
+              cargo_toml = Path("Cargo.toml")
+              old_toml = cargo_toml.read_text(encoding="utf-8")
+              new_toml, n = re.subn(
+                  r'(?m)^(version\s*=\s*")[^"]+(")',
+                  rf'\g<1>{new_ver}\g<2>',
+                  old_toml,
+                  count=1,
+              )
+              if n != 1:
+                  raise RuntimeError("Failed to update version in Cargo.toml")
+              if new_toml != old_toml:
+                  cargo_toml.write_text(new_toml, encoding="utf-8")
+                  changed = True
+
+              cargo_lock = Path("Cargo.lock")
+              if cargo_lock.exists():
+                  old_lock = cargo_lock.read_text(encoding="utf-8")
+                  new_lock, n = re.subn(
+                      r'(\[\[package\]\]\nname = "ai-relay-gateway"\nversion = ")[^"]+(")',
+                      rf'\g<1>{new_ver}\g<2>',
+                      old_lock,
+                      count=1,
+                  )
+                  if n == 1 and new_lock != old_lock:
+                      cargo_lock.write_text(new_lock, encoding="utf-8")
+                      changed = True
+
+              pkg_json = Path("web/package.json")
+              if pkg_json.exists():
+                  old_pkg = pkg_json.read_text(encoding="utf-8")
+                  new_pkg, n = re.subn(
+                      r'(?m)^(\s*"version":\s*")[^"]+(")',
+                      rf'\g<1>{new_ver}\g<2>',
+                      old_pkg,
+                      count=1,
+                  )
+                  if n == 1 and new_pkg != old_pkg:
+                      pkg_json.write_text(new_pkg, encoding="utf-8")
+                      changed = True
+
+              pkg_lock = Path("web/package-lock.json")
+              if pkg_lock.exists():
+                  old_pl = pkg_lock.read_text(encoding="utf-8")
+                  new_pl, n = re.subn(
+                      r'("name": "ai-relay-gateway-web",\n\s*"version": ")[^"]+(")',
+                      rf'\g<1>{new_ver}\g<2>',
+                      old_pl,
+                      count=2,
+                  )
+                  if n >= 1 and new_pl != old_pl:
+                      pkg_lock.write_text(new_pl, encoding="utf-8")
+                      changed = True
+
+              return changed
+
+          event = os.environ["EVENT_NAME"]
+          repo_lower = os.environ["GITHUB_REPOSITORY"].lower()
+          write_output("repo_lower", repo_lower)
+
+          if event == "push":
+              tag = os.environ["GITHUB_REF_NAME"]
+              version = tag.lstrip("v")
+              ref = os.environ["GITHUB_SHA"]
+              write_output("should_release", "true")
+              write_output("tag", tag)
+              write_output("version", version)
+              write_output("ref", ref)
+              print(f"Tag push release: {tag} @ {ref}")
+              sys.exit(0)
+
+          bump = ""
+          explicit = os.environ.get("INPUT_VERSION", "").strip()
+
+          if event == "pull_request":
+              labels = json.loads(os.environ.get("PR_LABELS") or "[]")
+              if "release:major" in labels:
+                  bump = "major"
+              elif "release:minor" in labels:
+                  bump = "minor"
+              elif "release:patch" in labels:
+                  bump = "patch"
+              else:
+                  write_output("should_release", "false")
+                  sys.exit(0)
+          elif event == "workflow_dispatch":
+              bump = os.environ.get("INPUT_BUMP", "patch").strip() or "patch"
+          else:
+              write_output("should_release", "false")
+              sys.exit(0)
+
+          cargo_ver_str = read_cargo_version()
+          cargo_tuple = parse_semver(cargo_ver_str)
+          latest_tag = latest_tag_version()
+          base = max(cargo_tuple, latest_tag) if latest_tag else cargo_tuple
+
+          if explicit:
+              version = explicit.lstrip("v")
+              if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", version):
+                  raise ValueError(f"Invalid explicit version: {explicit!r}")
+          elif bump == "current":
+              version = cargo_ver_str
+          elif bump == "major":
+              version = f"{base[0] + 1}.0.0"
+          elif bump == "minor":
+              version = f"{base[0]}.{base[1] + 1}.0"
+          elif bump == "patch":
+              version = f"{base[0]}.{base[1]}.{base[2] + 1}"
+          else:
+              raise ValueError(f"Unsupported bump type: {bump!r}")
+
+          tag = f"v{version}"
+          if tag_exists(tag) and not (event == "workflow_dispatch" and bump == "current" and not explicit):
+              raise RuntimeError(f"Git tag {tag} already exists")
+
+          sh("git", "config", "user.name", "github-actions[bot]")
+          sh("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+
+          if update_versions(version):
+              sh("git", "add", "Cargo.toml", "Cargo.lock", "web/package.json", "web/package-lock.json")
+              sh("git", "commit", "-m", f"chore(release): {tag}")
+              sh("git", "push", "origin", "HEAD:main")
+
+          if not tag_exists(tag):
+              sh("git", "tag", "-a", tag, "-m", f"Release {tag}")
+              sh("git", "push", "origin", tag)
+
+          ref = sh("git", "rev-parse", f"{tag}^{{commit}}")
+          write_output("should_release", "true")
+          write_output("tag", tag)
+          write_output("version", version)
+          write_output("ref", ref)
+          print(f"Prepared release {tag} @ {ref}")
+          PY
+
   frontend:
+    name: Build Embedded Dashboard
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck && npm run build
       - uses: actions/upload-artifact@v4
@@ -29,8 +273,11 @@ jobs:
           path: web/dist
 
   build-linux:
-    needs: frontend
+    name: Build Linux (${{ matrix.arch }})
+    needs: [prepare, frontend]
+    if: needs.prepare.outputs.should_release == 'true'
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -42,6 +289,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - uses: actions/download-artifact@v4
         with:
           name: web-dist
@@ -65,31 +314,89 @@ jobs:
             ai-relay-gateway-linux-${{ matrix.arch }}.tar.gz
             ai-relay-gateway-linux-${{ matrix.arch }}.tar.gz.sha256
 
-  docker:
-    needs: frontend
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+  docker-build:
+    name: Build Docker (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Build and push platform digest
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.repo_lower }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.ref }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-merge:
+    name: Publish Multi-Arch Docker Manifest
+    needs: [prepare, docker-build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push multi-arch manifest
+        env:
+          IMAGE: ghcr.io/${{ needs.prepare.outputs.repo_lower }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${TAG}" \
+            $(printf "${IMAGE}@sha256:%s " $(ls /tmp/digests))
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
 
   publish-release:
-    needs: build-linux
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish GitHub Release
+    needs: [prepare, build-linux, docker-merge]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,5 +406,7 @@ jobs:
           path: release-assets
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
           files: release-assets/*
           generate_release_notes: true

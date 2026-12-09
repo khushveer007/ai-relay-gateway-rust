@@ -35,6 +35,7 @@ Self-hosted, single-binary Rust AI Relay Gateway built with Axum, Tokio, Reqwest
 7. **Update frontend & backend together** — build `web/` before building the release binary so `rust-embed` bundles the latest dashboard.
 8. **Preserve upgrade compatibility when adding `WireFormat` variants.** If a new format claims paths that previously fell through to another format (e.g., `/v1/images/*` from `openai-chat`), ship an idempotent SQLite migration enabling the new format for existing compatible providers and align new-provider defaults in both `src/admin/providers.rs` and `web/src/pages/ProvidersPage.tsx`.
 9. **Keep large non-streaming image payloads off the DOM-parsing hot path.** `looks_like_json_error` fast-paths `"data": [...]` responses (and non-`{` binary bodies bypass UTF-8 conversion), and `UsageTap` returns early for image wire formats; `gateway_overhead_ms` excludes client body upload time and upstream wait/backoff.
+10. **Releases are built exclusively by GitHub Actions (`.github/workflows/release.yml`).** Never manually build and upload release binaries/images locally. Trigger releases via a qualifying PR labeled `release:patch`, `release:minor`, or `release:major` merged into `main`, via the `Release` workflow's `workflow_dispatch` trigger (`bump` / `version`), or by pushing a `v*` tag.
 
 ## Verification Commands
 

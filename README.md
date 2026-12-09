@@ -274,6 +274,10 @@ See [`.env.example`](.env.example) for a complete template.
   - `./scripts/upgrade.sh` — Automated backup → build → atomic binary swap → migrate → restart → `/readyz` verify
   - `./scripts/backup.sh` — Timestamped SQLite + JSON backups with 14-day retention
   - `./scripts/restore.sh` — Restore from `.json` or `.sqlite` backup
+- **Automated Releases (GitHub Actions)**: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds native Linux `amd64`/`arm64` tarballs + `.sha256` checksums, pushes multi-arch Docker images to `ghcr.io/khushveer007/ai-relay-gateway-rust`, and creates a GitHub Release automatically when:
+  - A PR labeled `release:patch`, `release:minor`, or `release:major` is merged into `main` (auto-bumps `Cargo.toml`, `Cargo.lock`, `web/package.json`, `web/package-lock.json`, commits, and tags),
+  - You manually run the **Release** workflow (`Actions → Release → Run workflow`) with a `bump` (`patch`/`minor`/`major`/`current`) or explicit `version`, or
+  - You push a `v*` git tag.
 
 ---
 
