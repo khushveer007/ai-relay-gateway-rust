@@ -7,7 +7,7 @@
 **A high-performance, self-hosted, single-binary AI Relay Gateway for Linux VPS & Cloud Servers**
 
 [![CI](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml)
-[![Release](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/release.yml/badge.svg)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/khushveer007/ai-relay-gateway-rust?label=Release&logo=github)](https://github.com/khushveer007/ai-relay-gateway-rust/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-blue?logo=linux)](#deployment)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
