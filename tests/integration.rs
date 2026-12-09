@@ -1363,3 +1363,137 @@ async fn test_cost_rollup_retention_and_legacy_d1_import() {
         "sk-from-cloudflare-d1"
     );
 }
+
+#[tokio::test]
+async fn test_image_format_migration_and_default_provider_formats() {
+    let h = TestHarness::new(true).await;
+
+    // Simulate pre-0002 providers: one OpenAI-chat relay and one Anthropic-only provider.
+    let relay_id = h
+        .add_provider(
+            "legacy-relay",
+            "https://relay.example.com",
+            &["anthropic", "openai-chat", "openai-responses"],
+            "sequential",
+            &["sk-legacy"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    let anthropic_id = h
+        .add_provider(
+            "anthropic-only",
+            "https://anthropic.example.com",
+            &["anthropic"],
+            "sequential",
+            &["sk-anth"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+
+    sqlx::raw_sql(include_str!("../migrations/0002_enable_image_formats.sql"))
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let cfg = h.state.runtime.config.load();
+    let relay = cfg.providers.get(&relay_id).unwrap();
+    assert!(relay
+        .formats
+        .contains(&ai_relay_gateway::db::models::WireFormat::OpenAiImageGeneration));
+    assert!(relay
+        .formats
+        .contains(&ai_relay_gateway::db::models::WireFormat::OpenAiImageEdit));
+
+    let anth = cfg.providers.get(&anthropic_id).unwrap();
+    assert!(!anth
+        .formats
+        .contains(&ai_relay_gateway::db::models::WireFormat::OpenAiImageGeneration));
+    assert!(!anth
+        .formats
+        .contains(&ai_relay_gateway::db::models::WireFormat::OpenAiImageEdit));
+
+    // Also verify a newly created provider with omitted `formats` accepts /v1/images/generations
+    let upstream = Router::new().route(
+        "/v1/images/generations",
+        post(|| async { Json(json!({"created": 1, "data": [{"b64_json": "AAAA"}]})) }),
+    );
+    let upstream_url = spawn_mock_server(upstream).await;
+    let login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": h.admin_password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(login.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+    let create_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(CONTENT_TYPE, "application/json")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(
+                    json!({
+                        "name": "default-formats-relay",
+                        "base_url": upstream_url,
+                        "keys": "sk-default-img",
+                        "add_to_default": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+
+    let gateway_key = h.add_gateway_key("default-img-test", None).await;
+    let img_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-image-1", "prompt": "sunset"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_res.status(), StatusCode::OK);
+}

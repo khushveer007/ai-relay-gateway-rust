@@ -436,11 +436,16 @@ pub fn looks_like_json_error(text: &str) -> bool {
     if head.contains("\"choices\"")
         || head.contains("\"content\":[")
         || head.contains("\"content\": [")
+        || ((head.contains("\"data\":[") || head.contains("\"data\": ["))
+            && !head.contains("\"error\""))
     {
         return false;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if val.get("choices").is_some() || val.get("content").and_then(|v| v.as_array()).is_some() {
+        if val.get("choices").is_some()
+            || val.get("content").and_then(|v| v.as_array()).is_some()
+            || (val.get("data").and_then(|v| v.as_array()).is_some() && val.get("error").is_none())
+        {
             return false;
         }
         if val.get("error").is_some()
@@ -621,6 +626,19 @@ mod tests {
         assert!(rewritten
             .windows(b"filename=\"input.png\"".len())
             .any(|part| part == b"filename=\"input.png\""));
+    }
+
+    #[test]
+    fn looks_like_json_error_fast_paths_image_data_and_catches_errors() {
+        assert!(!looks_like_json_error(
+            r#"{"created":1700000000,"data":[{"b64_json":"AAAA"}]}"#
+        ));
+        assert!(looks_like_json_error(
+            r#"{"error":{"message":"insufficient quota"}}"#
+        ));
+        assert!(looks_like_json_error(
+            r#"{"error":{"message":"bad"},"data":[]}"#
+        ));
     }
 
     #[test]

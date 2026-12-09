@@ -180,29 +180,87 @@ impl Default for ProviderCircuit {
     }
 }
 
+/// RAII permit for a provider circuit breaker attempt.
+/// If a `HalfOpen` probe is aborted before recording success or upstream failure
+/// (e.g. client disconnect, 4xx `ClientError`, key cooldown, or early return),
+/// dropping this permit automatically releases the probe slot so the circuit
+/// cannot get permanently stuck in `HalfOpen`.
+#[derive(Debug)]
+pub struct CircuitPermit {
+    circuit: Arc<ProviderCircuit>,
+    is_half_open_probe: bool,
+    settled: bool,
+}
+
+impl CircuitPermit {
+    pub fn record_success(mut self, ttfb_ms: f64) {
+        self.settled = true;
+        self.circuit.record_success(ttfb_ms);
+    }
+
+    pub fn record_upstream_failure(
+        mut self,
+        threshold: u32,
+        cooldown_s: i64,
+        reason: &str,
+        now: i64,
+    ) {
+        self.settled = true;
+        self.circuit
+            .record_upstream_failure(threshold, cooldown_s, reason, now);
+    }
+}
+
+impl Drop for CircuitPermit {
+    fn drop(&mut self) {
+        if self.is_half_open_probe && !self.settled {
+            self.circuit.release_half_open_probe();
+        }
+    }
+}
+
 impl ProviderCircuit {
-    /// Returns `true` if a request is allowed to attempt this provider.
-    pub fn allow_request(&self, now: i64) -> bool {
+    /// Acquire a circuit permit if a request is allowed to attempt this provider.
+    pub fn acquire_permit(self: &Arc<Self>, now: i64) -> Option<CircuitPermit> {
         let mut inner = self.inner.write().expect("circuit lock");
         match inner.state {
-            CircuitState::Closed => true,
+            CircuitState::Closed => Some(CircuitPermit {
+                circuit: Arc::clone(self),
+                is_half_open_probe: false,
+                settled: false,
+            }),
             CircuitState::Open => {
                 if inner.open_until_ms.unwrap_or(0) <= now {
                     inner.state = CircuitState::HalfOpen;
                     inner.half_open_probe_in_flight = true;
-                    true
+                    Some(CircuitPermit {
+                        circuit: Arc::clone(self),
+                        is_half_open_probe: true,
+                        settled: false,
+                    })
                 } else {
-                    false
+                    None
                 }
             }
             CircuitState::HalfOpen => {
                 if !inner.half_open_probe_in_flight {
                     inner.half_open_probe_in_flight = true;
-                    true
+                    Some(CircuitPermit {
+                        circuit: Arc::clone(self),
+                        is_half_open_probe: true,
+                        settled: false,
+                    })
                 } else {
-                    false
+                    None
                 }
             }
+        }
+    }
+
+    fn release_half_open_probe(&self) {
+        let mut inner = self.inner.write().expect("circuit lock");
+        if inner.state == CircuitState::HalfOpen {
+            inner.half_open_probe_in_flight = false;
         }
     }
 
@@ -639,17 +697,37 @@ mod tests {
 
     #[test]
     fn circuit_breaker_opens_and_recovers() {
-        let cb = ProviderCircuit::default();
-        assert!(cb.allow_request(1000));
-        cb.record_upstream_failure(2, 10, "502", 1000);
-        assert!(cb.allow_request(1000));
-        cb.record_upstream_failure(2, 10, "502", 1000);
-        assert!(!cb.allow_request(5000));
+        let cb = Arc::new(ProviderCircuit::default());
+        let p = cb.acquire_permit(1000).unwrap();
+        p.record_upstream_failure(2, 10, "502", 1000);
+        let p = cb.acquire_permit(1000).unwrap();
+        p.record_upstream_failure(2, 10, "502", 1000);
+        assert!(cb.acquire_permit(5000).is_none());
         // Cooldown expired -> HalfOpen probe allowed
-        assert!(cb.allow_request(12_000));
+        let probe = cb.acquire_permit(12_000).unwrap();
         // Second concurrent probe blocked while first is in flight
-        assert!(!cb.allow_request(12_000));
-        cb.record_success(45.0);
-        assert!(cb.allow_request(12_500));
+        assert!(cb.acquire_permit(12_000).is_none());
+        probe.record_success(45.0);
+        assert!(cb.acquire_permit(12_500).is_some());
+    }
+
+    #[test]
+    fn circuit_breaker_releases_half_open_probe_when_dropped_unsettled() {
+        let cb = Arc::new(ProviderCircuit::default());
+        cb.acquire_permit(1000)
+            .unwrap()
+            .record_upstream_failure(1, 10, "timeout", 1000);
+        assert!(cb.acquire_permit(5000).is_none());
+
+        // First HalfOpen probe is dropped (e.g. client disconnect or 4xx ClientError)
+        {
+            let _aborted_probe = cb.acquire_permit(12_000).unwrap();
+            assert!(cb.acquire_permit(12_000).is_none());
+        }
+
+        // Probe slot must be released so a subsequent request can probe and recover
+        let next_probe = cb.acquire_permit(12_100).expect("probe slot released");
+        next_probe.record_success(20.0);
+        assert!(cb.acquire_permit(12_200).is_some());
     }
 }

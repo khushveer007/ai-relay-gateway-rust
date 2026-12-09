@@ -25,12 +25,12 @@ The reference implementation (`https://github.com/khushveer007/ai-relay-gateway`
 
 Every feature from the reference repository is preserved and extended:
 
-- [x] **Proxy Endpoints**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models`, plus transparent `/v1/*` passthrough.
+- [x] **Proxy Endpoints**: `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/images/generations`, `POST /v1/images/edits`, `GET /v1/models`, plus transparent `/v1/*` passthrough.
 - [x] **Client Compatibility**: Claude Code (`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`), OpenAI Codex CLI (`wire_api = "responses"`), OpenAI SDK, Anthropic SDK, OpenCode.
-- [x] **Payload Fidelity**: Preserves all unknown request/response fields, tool calls, reasoning parameters, multimodal inputs, and provider-specific headers. Optional explicit protocol translation when configured.
-- [x] **Provider Management**: Multiple formats (`anthropic`, `openai-chat`, `openai-responses`), custom `base_url`, custom `extra_headers`, `timeout_ms`, `stream_idle_timeout_ms`, `max_concurrency`, `model_map` (exact + glob), `model_allowlist`, model discovery & caching, `balance_mode` (`standard`/`custom`/`none`), `recheck_mode` (`auto`/`balance`/`manual`), `test_model`, `parse_usage`, `drop_codes`/`drop_message`, enable/disable, test connection.
+- [x] **Payload Fidelity**: Preserves all unknown request/response fields, tool calls, reasoning parameters, multimodal inputs, multipart image uploads, and provider-specific headers. Optional explicit protocol translation when configured.
+- [x] **Provider Management**: Multiple formats (`anthropic`, `openai-chat`, `openai-responses`, `openai-image-generation`, `openai-image-edit`), custom `base_url`, custom `extra_headers`, `timeout_ms`, `stream_idle_timeout_ms`, `max_concurrency`, `model_map` (exact + glob), `model_allowlist`, model discovery & caching, `balance_mode` (`standard`/`custom`/`none`), `recheck_mode` (`auto`/`balance`/`manual`), `test_model`, `parse_usage`, `drop_codes`/`drop_message`, enable/disable, test connection.
 - [x] **API Key Management**: Multiple encrypted keys per provider (AES-256-GCM), `sequential`, `round_robin`, and `weighted` selection, priority ordering, per-key `weight` and `max_concurrency`, cooldowns, exhaustion detection, invalid key protection (`status NOT IN ('invalid','disabled')` unless force-enabled), balance checking, 1-token test key, exhausted key recheck.
-- [x] **Routing & Failover**: Precedence 1) Gateway key route binding -> 2) First matching model glob route (by position) -> 3) Default route. Ordered provider failover chain, retry budgets, circuit breakers, exponential backoff with jitter, request deadlines.
+- [x] **Routing & Failover**: Precedence 1) Gateway key route binding -> 2) First matching model glob route (by position) -> 3) Default route. Ordered provider failover chain, retry budgets, RAII-guarded circuit breakers (`CircuitPermit`), exponential backoff with jitter (skipped on terminal failure), request deadlines.
 - [x] **Error Classification Engine**: `EXHAUSTED`, `INVALID_KEY`, `RATE_LIMITED`, `UPSTREAM_ERROR`, `CLIENT_ERROR`. Status code specs (`402`, `401,403`, `500-599`), linear-time regex matching, provider-specific (including `drop_list` at priority `-1`) before global rules, embedded 2xx JSON/SSE error detection, `Retry-After` parsing, dashboard rule tester.
 - [x] **SSE Streaming**: First-event peek before committing response headers, zero silent mid-stream failover, minimal buffering, backpressure, idle timeout, upstream cancellation on client disconnect, incremental token usage extraction.
 - [x] **Pricing & Cost Capture**: Exact integer pico/nano-USD model pricing catalog, overrides, aliases, long-context tier thresholds, cache read savings, daily cost rollup, rollup-guarded log cleanup.
@@ -146,6 +146,8 @@ Configured on every connection:
 | `POST /v1/responses` | `openai-responses` | Same | Full OpenAI Responses API & Codex CLI support. |
 | `POST /v1/messages` | `anthropic` | Same | Full Anthropic Messages API & Claude Code support; injects `anthropic-version: 2023-06-01` if absent. |
 | `POST /v1/messages/count_tokens` | `anthropic` | Same | Transparently routed to Anthropic-capable providers on matching route. |
+| `POST /v1/images/generations` | `openai-image-generation` | Same | Non-streaming JSON passthrough with model mapping and fast-path error check for `b64_json` / URL image responses. |
+| `POST /v1/images/edits` | `openai-image-edit` | Same | `multipart/form-data` & JSON passthrough; surgically rewrites the `model` field while preserving binary image parts untouched. |
 | `GET /v1/models` | Merged list | Same | Returns merged OpenAI + Anthropic compatible model list (`id`, `object`, `type`, `display_name`, `created`, `created_at`, `owned_by`, `has_more`, `first_id`, `last_id`) scoped to the gateway key's reachable routes. |
 | `ANY /v1/*` | Path-detected | Same | Transparent passthrough for additional compatible endpoints (e.g., `/v1/embeddings`, `/v1/completions`). |
 
