@@ -393,6 +393,7 @@ export function ConsoleForm({
   pendingLabel,
   isPending = false,
   isDisabled = false,
+  isSubmitDisabled = false,
   disabledReason,
   cancelAction,
 }: {
@@ -402,11 +403,12 @@ export function ConsoleForm({
   pendingLabel?: string;
   isPending?: boolean;
   isDisabled?: boolean;
+  isSubmitDisabled?: boolean;
   disabledReason?: string;
   cancelAction?: ReactNode;
 }) {
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    if (isPending || isDisabled) {
+    if (isPending || isDisabled || isSubmitDisabled) {
       event.preventDefault();
       return;
     }
@@ -421,7 +423,7 @@ export function ConsoleForm({
       {disabledReason && isDisabled ? <p className="break-words text-sm text-muted">{disabledReason}</p> : null}
       <div className="flex flex-wrap justify-end gap-2">
         {cancelAction}
-        <Button isDisabled={isDisabled || isPending} isPending={isPending} type="submit">
+        <Button isDisabled={isDisabled || isPending || isSubmitDisabled} isPending={isPending} type="submit">
           {isPending ? (pendingLabel ?? 'Saving…') : submitLabel}
         </Button>
       </div>
@@ -528,7 +530,7 @@ export function ConsoleConfirmDialog({
             </AlertDialog.Header>
             <AlertDialog.Body className="break-words">
               <p>{description}</p>
-              <p className="mt-3"><strong>{target}</strong> {effect}</p>
+              {target || effect ? <p className="mt-3"><strong>{target}</strong> {effect}</p> : null}
               {errorMessage || submissionError ? (
                 <Alert className="mt-4" status="danger" role="alert">
                   <Alert.Indicator />
