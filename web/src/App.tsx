@@ -550,9 +550,9 @@ export default function App() {
           {signingOut ? <p role="status" aria-live="polite" className="mb-4 text-sm text-muted">Signing out...</p> : null}
           {signOutError ? <Alert role="alert" status="danger" className="mb-4 lg:hidden"><Alert.Indicator /><Alert.Content><Alert.Title>{signOutError}</Alert.Title></Alert.Content><NativeButton onPress={() => void handleSignOut()} isDisabled={signingOut}>Retry sign out</NativeButton></Alert> : null}
           {view === 'providers' && <ProvidersPage />}
+          {view === 'keys' && <ApiKeysPage />}
           <div className="legacy-view min-w-0">
             {view === 'overview' && <OverviewPage liveTick={liveTick} />}
-            {view === 'keys' && <ApiKeysPage />}
             {view === 'gateway-keys' && <GatewayKeysPage />}
             {view === 'routes' && <RoutesPage />}
             {view === 'models' && <ModelsPricingPage />}

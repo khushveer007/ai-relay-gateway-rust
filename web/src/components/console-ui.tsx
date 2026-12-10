@@ -63,7 +63,7 @@ export function ConsolePageHeader({
         <h1 className="break-words text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
           {title}
         </h1>
-        {description ? <p className="mt-1 max-w-3xl break-words text-sm text-muted">{description}</p> : null}
+        {description ? <p className="mt-1 max-w-3xl break-words text-sm text-foreground/80">{description}</p> : null}
       </div>
       {actions ? <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div> : null}
     </header>
@@ -191,7 +191,7 @@ export function ConsoleDataRegion<Row>({
   return (
     <section aria-busy={state === 'loading'} className="min-w-0 space-y-3">
       {feedback ? <ConsoleFeedback {...feedback} onRetry={onRetry} /> : null}
-      {overflows ? <p id={hintId} className="text-sm text-muted">Scroll table horizontally</p> : null}
+      {overflows ? <p id={hintId} className="text-sm text-foreground/80">Scroll table horizontally</p> : null}
       {state === 'loading' && !hasRows ? (
         <>
         <p role="status" aria-live="polite" className="sr-only">Loading {label}.</p>
@@ -207,7 +207,7 @@ export function ConsoleDataRegion<Row>({
             <Table.Content aria-label={label} className="min-w-full">
               <Table.Header>
                 {columns.map((column) => (
-                  <Table.Column key={column.key} isRowHeader={column.isRowHeader}>
+                  <Table.Column className="text-sm text-foreground" key={column.key} isRowHeader={column.isRowHeader}>
                     {column.label}
                   </Table.Column>
                 ))}
@@ -241,7 +241,7 @@ export function ConsoleDataRegion<Row>({
               <Table.Content aria-label={label} className="min-w-full">
                 <Table.Header>
                   {columns.map((column) => (
-                    <Table.Column key={column.key} isRowHeader={column.isRowHeader}>
+                    <Table.Column className="text-sm text-foreground" key={column.key} isRowHeader={column.isRowHeader}>
                       {column.label}
                     </Table.Column>
                   ))}
@@ -423,7 +423,7 @@ export function ConsoleForm({
       {disabledReason && isDisabled ? <p className="break-words text-sm text-muted">{disabledReason}</p> : null}
       <div className="flex flex-wrap justify-end gap-2">
         {cancelAction}
-        <Button isDisabled={isDisabled || isPending || isSubmitDisabled} isPending={isPending} type="submit">
+        <Button className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={isDisabled || isPending || isSubmitDisabled} isPending={isPending} type="submit">
           {isPending ? (pendingLabel ?? 'Saving…') : submitLabel}
         </Button>
       </div>
@@ -545,7 +545,7 @@ export function ConsoleConfirmDialog({
               <Button autoFocus isDisabled={confirmPending} slot="close" variant="tertiary">
                 {cancelLabel}
               </Button>
-              <Button isDisabled={confirmPending} isPending={confirmPending} onPress={() => void confirm()} variant="danger">
+              <Button isDisabled={confirmPending} isPending={confirmPending} onPress={() => void confirm()} variant="danger-soft">
                 {confirmPending ? 'Working…' : confirmLabel}
               </Button>
             </AlertDialog.Footer>

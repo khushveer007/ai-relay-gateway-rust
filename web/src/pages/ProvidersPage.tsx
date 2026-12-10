@@ -582,7 +582,7 @@ export function ProvidersPage() {
         actions={
           <>
             <Button className="min-h-11" onPress={() => void load()} variant="outline">Refresh</Button>
-            <Button className="min-h-11" ref={addButton} onPress={(event) => openForm(null, event.target)}>Add Provider</Button>
+            <Button className="min-h-11 [--button-fg:var(--eclipse)]" ref={addButton} onPress={(event) => openForm(null, event.target)}>Add Provider</Button>
           </>
         }
       />
