@@ -17,7 +17,8 @@ interface ToastItem {
 
 const ToastCtx = createContext<{
   toast: (message: string, kind?: 'info' | 'success' | 'error') => void;
-}>({ toast: () => {} });
+  clear: () => void;
+}>({ toast: () => {}, clear: () => {} });
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
@@ -28,14 +29,15 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       setItems((prev) => prev.filter((x) => x.id !== id));
     }, 4200);
   }, []);
+  const clear = useCallback(() => setItems([]), []);
 
   return (
-    <ToastCtx.Provider value={{ toast }}>
+    <ToastCtx.Provider value={{ toast, clear }}>
       {children}
       <div
         role="status"
         aria-live="polite"
-        className="fixed bottom-20 left-4 right-4 z-50 flex flex-col gap-2 sm:bottom-4 sm:left-auto sm:right-4 sm:max-w-sm"
+        className="legacy-notifications fixed bottom-20 left-4 right-4 z-50 flex flex-col gap-2 sm:bottom-4 sm:left-auto sm:right-4 sm:max-w-sm"
       >
         {items.map((item) => (
           <div

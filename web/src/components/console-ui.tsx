@@ -1,0 +1,496 @@
+import type { FormEvent, ReactNode } from 'react';
+import { useState } from 'react';
+import { Moon, Sun } from 'lucide-react';
+import {
+  Alert,
+  AlertDialog,
+  Button,
+  Description,
+  Dropdown,
+  FieldError,
+  Form,
+  Input,
+  Label,
+  Modal,
+  Skeleton,
+  Spinner,
+  Table,
+  TextField,
+  Tooltip,
+} from '@heroui/react';
+
+export type ThemeMode = 'light' | 'dark';
+
+export function ThemeCommand({
+  mode,
+  onToggle,
+}: {
+  mode: ThemeMode;
+  onToggle: () => void;
+}) {
+  const label = mode === 'light' ? 'Switch to dark mode' : 'Switch to light mode';
+
+  return (
+    <Tooltip delay={500}>
+      <Button
+        aria-label={label}
+        isIconOnly
+        onPress={onToggle}
+        variant="tertiary"
+      >
+        {mode === 'light' ? <Moon aria-hidden="true" className="size-5" /> : <Sun aria-hidden="true" className="size-5" />}
+      </Button>
+      <Tooltip.Content>{label}</Tooltip.Content>
+    </Tooltip>
+  );
+}
+
+export function ConsolePageHeader({
+  title,
+  description,
+  actions,
+}: {
+  title: string;
+  description?: string;
+  actions?: ReactNode;
+}) {
+  return (
+    <header className="mb-6 flex min-w-0 flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <div className="min-w-0">
+        <h1 className="break-words text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+          {title}
+        </h1>
+        {description ? <p className="mt-1 max-w-3xl break-words text-sm text-muted">{description}</p> : null}
+      </div>
+      {actions ? <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div> : null}
+    </header>
+  );
+}
+
+export type ConsoleFeedbackState = 'loading' | 'error' | 'partial' | 'stale';
+
+export function ConsoleFeedback({
+  state,
+  title,
+  description,
+  onRetry,
+  retryLabel = 'Retry',
+}: {
+  state: ConsoleFeedbackState;
+  title: string;
+  description?: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+}) {
+  if (state === 'loading') {
+    return (
+      <div role="status" aria-live="polite" className="flex min-w-0 items-center gap-3 py-3 text-sm text-muted">
+        <Spinner size="sm" aria-hidden="true" />
+        <span className="break-words">{title}</span>
+        {description ? <span className="sr-only">{description}</span> : null}
+      </div>
+    );
+  }
+
+  const status = state === 'error' ? 'danger' : state === 'partial' ? 'warning' : 'default';
+
+  return (
+    <Alert status={status}>
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Title>{title}</Alert.Title>
+        {description ? <Alert.Description className="break-words">{description}</Alert.Description> : null}
+      </Alert.Content>
+      {onRetry ? (
+        <Button onPress={onRetry} size="sm" variant="outline">
+          {retryLabel}
+        </Button>
+      ) : null}
+    </Alert>
+  );
+}
+
+export interface ConsoleTableColumn<Row> {
+  key: string;
+  label: string;
+  isRowHeader?: boolean;
+  render: (row: Row) => ReactNode;
+}
+
+export interface ConsoleEmptyState {
+  kind: 'empty' | 'filtered-empty';
+  title: string;
+  description?: string;
+}
+
+export function ConsoleDataRegion<Row>({
+  label,
+  state,
+  columns,
+  rows,
+  rowKey,
+  emptyState,
+  statusMessage,
+  onRetry,
+}: {
+  label: string;
+  state: 'loading' | 'ready' | 'partial' | 'stale' | 'error';
+  columns: ConsoleTableColumn<Row>[];
+  rows: Row[];
+  rowKey: (row: Row) => string | number;
+  emptyState: ConsoleEmptyState;
+  statusMessage?: string;
+  onRetry?: () => void;
+}) {
+  const hasRows = rows.length > 0;
+
+  if (state === 'error' && !hasRows) {
+    return (
+      <section aria-label={label}>
+        <ConsoleFeedback
+          description={statusMessage}
+          onRetry={onRetry}
+          state="error"
+          title="Couldn't load this data."
+        />
+      </section>
+    );
+  }
+
+  const feedback = state === 'loading' && !hasRows
+    ? null
+    : state === 'loading'
+      ? { state: 'loading' as const, title: statusMessage ?? 'Refreshing data…' }
+      : state === 'partial'
+        ? { state: 'partial' as const, title: statusMessage ?? 'Some data is unavailable.' }
+        : state === 'stale'
+          ? { state: 'stale' as const, title: statusMessage ?? 'Showing the last successful results.' }
+          : state === 'error'
+            ? { state: 'error' as const, title: 'Refresh failed. Showing the last successful results.', description: statusMessage }
+            : null;
+
+  return (
+    <section aria-busy={state === 'loading'} className="min-w-0 space-y-3">
+      {feedback ? <ConsoleFeedback {...feedback} onRetry={onRetry} /> : null}
+      {state === 'loading' && !hasRows ? (
+        <>
+        <p role="status" aria-live="polite" className="sr-only">Loading {label}.</p>
+        <Table aria-busy="true">
+          <Table.ScrollContainer
+            role="region"
+            aria-label={label}
+            tabIndex={0}
+            className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          >
+            <Table.Content aria-label={label} className="min-w-full">
+              <Table.Header>
+                {columns.map((column) => (
+                  <Table.Column key={column.key} isRowHeader={column.isRowHeader}>
+                    {column.label}
+                  </Table.Column>
+                ))}
+              </Table.Header>
+              <Table.Body>
+                {[0, 1, 2].map((row) => (
+                  <Table.Row key={row} id={`loading-${row}`}>
+                    {columns.map((column) => (
+                      <Table.Cell key={column.key}>
+                        <Skeleton className="h-4 max-w-40 rounded-md" />
+                      </Table.Cell>
+                    ))}
+                  </Table.Row>
+                ))}
+              </Table.Body>
+            </Table.Content>
+          </Table.ScrollContainer>
+        </Table>
+        </>
+      ) : (
+        <div className="min-w-0 rounded-lg">
+          <Table>
+            <Table.ScrollContainer
+              role="region"
+              aria-label={label}
+              tabIndex={0}
+              className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            >
+              <Table.Content aria-label={label} className="min-w-full">
+                <Table.Header>
+                  {columns.map((column) => (
+                    <Table.Column key={column.key} isRowHeader={column.isRowHeader}>
+                      {column.label}
+                    </Table.Column>
+                  ))}
+                </Table.Header>
+                <Table.Body>
+                  {hasRows ? rows.map((row) => (
+                    <Table.Row key={rowKey(row)} id={String(rowKey(row))}>
+                      {columns.map((column) => (
+                        <Table.Cell key={column.key}>
+                          {column.render(row)}
+                        </Table.Cell>
+                      ))}
+                    </Table.Row>
+                  )) : (
+                    <Table.Row id="empty-state">
+                      <Table.Cell colSpan={columns.length}>
+                        <div className="space-y-1 py-5 text-center">
+                          <p className="text-sm font-medium text-foreground">{emptyState.title}</p>
+                          {emptyState.description ? <p className="break-words text-sm text-muted">{emptyState.description}</p> : null}
+                        </div>
+                      </Table.Cell>
+                    </Table.Row>
+                  )}
+                </Table.Body>
+              </Table.Content>
+            </Table.ScrollContainer>
+          </Table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function ConsoleTextField({
+  label,
+  value,
+  onChange,
+  description,
+  error,
+  type = 'text',
+  isRequired,
+  isDisabled,
+  isReadOnly,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  description?: string;
+  error?: string;
+  type?: string;
+  isRequired?: boolean;
+  isDisabled?: boolean;
+  isReadOnly?: boolean;
+}) {
+  return (
+    <TextField
+      className="min-w-0"
+      isDisabled={isDisabled}
+      isInvalid={Boolean(error)}
+      isReadOnly={isReadOnly}
+      isRequired={isRequired}
+      onChange={onChange}
+      type={type}
+      value={value}
+    >
+      <Label>{label}</Label>
+      <Input className="w-full" />
+      {description ? <Description className="break-words">{description}</Description> : null}
+      {error ? <FieldError>{error}</FieldError> : null}
+    </TextField>
+  );
+}
+
+export function ConsoleForm({
+  children,
+  onSubmit,
+  submitLabel,
+  pendingLabel,
+  isPending = false,
+  isDisabled = false,
+  disabledReason,
+  cancelAction,
+}: {
+  children: ReactNode;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  submitLabel: string;
+  pendingLabel?: string;
+  isPending?: boolean;
+  isDisabled?: boolean;
+  disabledReason?: string;
+  cancelAction?: ReactNode;
+}) {
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    if (isPending || isDisabled) {
+      event.preventDefault();
+      return;
+    }
+    onSubmit(event);
+  };
+
+  return (
+    <Form aria-busy={isPending} className="min-w-0 space-y-5" onSubmit={handleSubmit}>
+      <fieldset disabled={isPending || isDisabled} className="min-w-0 space-y-4">
+        {children}
+      </fieldset>
+      {disabledReason && isDisabled ? <p className="break-words text-sm text-muted">{disabledReason}</p> : null}
+      <div className="flex flex-wrap justify-end gap-2">
+        {cancelAction}
+        <Button isDisabled={isDisabled || isPending} isPending={isPending} type="submit">
+          {isPending ? (pendingLabel ?? 'Saving…') : submitLabel}
+        </Button>
+      </div>
+    </Form>
+  );
+}
+
+export function ConsoleModal({
+  trigger,
+  open,
+  onOpenChange,
+  title,
+  children,
+  footer,
+  closeLabel = 'Close dialog',
+  dismissable = true,
+}: {
+  trigger: ReactNode;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  children: ReactNode;
+  footer?: ReactNode;
+  closeLabel?: string;
+  dismissable?: boolean;
+}) {
+  return (
+    <Modal.Root isOpen={open} onOpenChange={onOpenChange}>
+      <Modal.Trigger>{trigger}</Modal.Trigger>
+      <Modal.Backdrop isDismissable={dismissable}>
+        <Modal.Container scroll="inside" size="lg">
+          <Modal.Dialog>
+            <Modal.CloseTrigger aria-label={closeLabel} />
+            <Modal.Header>
+              <Modal.Heading>{title}</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body className="min-w-0">{children}</Modal.Body>
+            {footer ? <Modal.Footer>{footer}</Modal.Footer> : null}
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+    </Modal.Root>
+  );
+}
+
+export function ConsoleConfirmDialog({
+  trigger,
+  open,
+  onOpenChange,
+  title,
+  description,
+  target,
+  effect,
+  confirmLabel,
+  cancelLabel = 'Cancel',
+  errorMessage,
+  isPending = false,
+  onConfirm,
+}: {
+  trigger: ReactNode;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description: string;
+  target: string;
+  effect: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  errorMessage?: string;
+  isPending?: boolean;
+  onConfirm: () => void;
+}) {
+  const [submitting, setSubmitting] = useState(false);
+  const [submissionError, setSubmissionError] = useState('');
+  const confirmPending = isPending || submitting;
+
+  const closeWhenAllowed = (nextOpen: boolean) => {
+    if (nextOpen || !confirmPending) onOpenChange(nextOpen);
+  };
+
+  const confirm = async () => {
+    if (confirmPending) return;
+    setSubmitting(true);
+    setSubmissionError('');
+    try {
+      await onConfirm();
+      onOpenChange(false);
+    } catch {
+      setSubmissionError("Couldn't confirm this change. Existing data was retained.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <AlertDialog.Root isOpen={open} onOpenChange={closeWhenAllowed}>
+      <AlertDialog.Trigger>{trigger}</AlertDialog.Trigger>
+      <AlertDialog.Backdrop isDismissable={false} isKeyboardDismissDisabled>
+        <AlertDialog.Container>
+          <AlertDialog.Dialog>
+            <AlertDialog.Header>
+              <AlertDialog.Icon status="danger" />
+              <AlertDialog.Heading>{title}</AlertDialog.Heading>
+            </AlertDialog.Header>
+            <AlertDialog.Body className="break-words">
+              <p>{description}</p>
+              <p className="mt-3"><strong>{target}</strong> {effect}</p>
+              {errorMessage || submissionError ? (
+                <Alert className="mt-4" status="danger" role="alert">
+                  <Alert.Indicator />
+                  <Alert.Content>
+                    <Alert.Title>Couldn't confirm this change.</Alert.Title>
+                    <Alert.Description>{errorMessage || submissionError}</Alert.Description>
+                  </Alert.Content>
+                </Alert>
+              ) : null}
+            </AlertDialog.Body>
+            <AlertDialog.Footer>
+              <Button isDisabled={confirmPending} slot="close" variant="tertiary">
+                {cancelLabel}
+              </Button>
+              <Button isDisabled={confirmPending} isPending={confirmPending} onPress={() => void confirm()} variant="danger">
+                {confirmPending ? 'Working…' : confirmLabel}
+              </Button>
+            </AlertDialog.Footer>
+          </AlertDialog.Dialog>
+        </AlertDialog.Container>
+      </AlertDialog.Backdrop>
+    </AlertDialog.Root>
+  );
+}
+
+export interface ConsoleAction {
+  id: string;
+  label: string;
+  variant?: 'default' | 'danger';
+}
+
+export function ConsoleActionsMenu({
+  label = 'Actions',
+  actions,
+  onAction,
+}: {
+  label?: string;
+  actions: ConsoleAction[];
+  onAction: (id: string) => void;
+}) {
+  return (
+    <Dropdown>
+      <Button variant="outline">{label}</Button>
+      <Dropdown.Popover>
+        <Dropdown.Menu onAction={(key) => onAction(String(key))}>
+          {actions.map((action) => (
+            <Dropdown.Item
+              key={action.id}
+              id={action.id}
+              textValue={action.label}
+              variant={action.variant}
+            >
+              <Label>{action.label}</Label>
+            </Dropdown.Item>
+          ))}
+        </Dropdown.Menu>
+      </Dropdown.Popover>
+    </Dropdown>
+  );
+}
