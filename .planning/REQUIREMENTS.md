@@ -8,7 +8,7 @@
 
 ### Design foundation
 
-- [ ] **DESIGN-01**: Every screen, including sign-in, has a GSD `UI-SPEC.md` contract before its implementation. The foundation contract covers information architecture, layout and type scales, surface and action hierarchy, component choices, responsive behavior, all view and overlay states, and browser acceptance checks. Later phases specify their page layouts, forms, tables, charts, and interactions before coding them.
+- [x] **DESIGN-01**: Every screen, including sign-in, has a GSD `UI-SPEC.md` contract before its implementation. The foundation contract covers information architecture, layout and type scales, surface and action hierarchy, component choices, responsive behavior, all view and overlay states, and browser acceptance checks. Later phases specify their page layouts, forms, tables, charts, and interactions before coding them.
 - [ ] **DESIGN-02**: Operators see HeroUI v3's default light and dark themes across the canvas, surfaces, controls, and portaled overlays. The console follows official `DESIGN.md` and design principles for semantic roles, 4px spacing, radius, elevation, typography, status, and focus, with restrained accents and no decorative gradients or blur.
 - [ ] **DESIGN-03**: Operators encounter consistent native HeroUI actions, form fields, tables, navigation overlays, dialogs, and feedback. Shared page layouts and domain components support dense scanning, progressive disclosure, semantic variants, and labeled loading, empty, error, validation, pending, and disabled states where applicable.
 
@@ -64,7 +64,7 @@ None identified. Each existing frontend capability is in scope for this mileston
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| DESIGN-01 | Phase 1 | Pending |
+| DESIGN-01 | Phase 1 | Complete |
 | DESIGN-02 | Phase 1 | Pending |
 | DESIGN-03 | Phase 1 | Pending |
 | SHELL-01 | Phase 1 | Pending |
