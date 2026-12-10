@@ -1,25 +1,10 @@
-import { Button, Tabs } from '@heroui/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { CloudDownload, Coins, Plus, RefreshCw } from 'lucide-react';
+import { Button, Checkbox, FieldError, Form, Input, Label, Tabs, TextField } from '@heroui/react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { api, type ModelPriceResolutionDTO, type PriceDTO, type ProviderDTO, type RateFields } from '@/lib/api';
 import {
-  api,
-  type ModelPriceResolutionDTO,
-  type PriceDTO,
-  type ProviderDTO,
-} from '@/lib/api';
-import { fmtRelative } from '@/lib/format';
-import {
-  Badge,
-  Button as LegacyButton,
-  Card,
-  Field,
-  Input,
-  Modal,
-  Select,
-  useToast,
-} from '@/components/ui';
-
-import { ConsoleDataRegion, ConsoleFeedback, ConsolePageHeader, ConsoleTextField, type ConsoleTableColumn } from '@/components/console-ui';
+  ConsoleDataRegion, ConsoleFeedback, ConsoleModal, ConsolePageHeader, ConsoleSelect,
+  ConsoleTextField, type ConsoleTableColumn,
+} from '@/components/console-ui';
 
 interface ModelPriceResolutionPageDTO {
   models: ModelPriceResolutionDTO[];
@@ -39,7 +24,8 @@ function useCatalogRead<T>(fetchData: (signal: AbortSignal) => Promise<T>) {
     setResult((previous) => ({ ...previous, loading: true, error: null }));
     try {
       const data = await fetchData(controller.signal);
-      if (!controller.signal.aborted) setResult({ data, loading: false, error: null });
+      if (controller.signal.aborted) return null;
+      setResult({ data, loading: false, error: null });
       return data;
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -87,11 +73,20 @@ function tableState(result: CatalogRead<unknown>) {
 
 interface CatalogModel {
   id: string;
+  resolution: ModelPriceResolutionDTO | null;
   providers: Array<{ id: number; name: string }>;
   mappings: Array<{ providerId: number; pattern: string; provider: string }>;
 }
 
 const technicalText = 'block min-w-32 max-w-64 whitespace-normal break-all font-mono text-xs';
+
+const matchLabels: Record<ModelPriceResolutionDTO['match_type'], string> = {
+  pinned: 'Pinned',
+  exact: 'Exact',
+  normalized: 'Normalized',
+  ambiguous: 'Ambiguous',
+  none: 'No match',
+};
 
 const modelColumns: ConsoleTableColumn<CatalogModel>[] = [
   { key: 'model', label: 'Model ID', isRowHeader: true, render: (model) => <code className={technicalText}>{model.id}</code> },
@@ -117,17 +112,35 @@ const modelColumns: ConsoleTableColumn<CatalogModel>[] = [
       </ul>
     ) : <span className="text-foreground/80">None</span>,
   },
+  {
+    key: 'resolution',
+    label: 'Observed price resolution',
+    render: ({ resolution }) => resolution ? (
+      <div className="min-w-40 max-w-64 space-y-1">
+        <p className="font-medium">{matchLabels[resolution.match_type]}</p>
+        {resolution.priced_model ? <code className={technicalText}>{resolution.priced_model}</code> : null}
+        {resolution.candidates.length ? (
+          <div className="space-y-1">
+            <p className="text-xs text-foreground/80">Candidates</p>
+            <ul className="space-y-1">
+              {resolution.candidates.map((candidate) => <li key={candidate}><code className={technicalText}>{candidate}</code></li>)}
+            </ul>
+          </div>
+        ) : null}
+      </div>
+    ) : <span className="text-foreground/80">Resolution unavailable</span>,
+  },
 ];
 
 function collectModels(providers: ProviderDTO[], resolutions: ModelPriceResolutionDTO[]) {
   const models = new Map<string, CatalogModel>();
   const getModel = (id: string) => {
-    const model = models.get(id) ?? { id, providers: [], mappings: [] };
+    const model = models.get(id) ?? { id, resolution: null, providers: [], mappings: [] };
     models.set(id, model);
     return model;
   };
 
-  for (const resolution of resolutions) getModel(resolution.upstream_model);
+  for (const resolution of resolutions) getModel(resolution.upstream_model).resolution = resolution;
   for (const provider of providers) {
     if (!provider.enabled) continue;
     for (const id of new Set(provider.models)) {
@@ -144,7 +157,8 @@ export function ModelsPricingPage() {
   const modelsRead = useCatalogRead(fetchModels);
   const providersRead = useCatalogRead(fetchProviders);
   const [search, setSearch] = useState('');
-  const models = collectModels(providersRead.data ?? [], modelsRead.data ?? []);
+  const models = useMemo(() => collectModels(providersRead.data ?? [], modelsRead.data ?? []),
+    [providersRead.data, modelsRead.data]);
   const query = search.trim();
   const visible = models.some((model) => model.id === query)
     ? models.filter((model) => model.id === query)
@@ -181,260 +195,353 @@ export function ModelsPricingPage() {
               description: 'Fetch a catalog from the Providers page.',
             }} />
         </Tabs.Panel>
-        <Tabs.Panel id="pricing" className="min-w-0 pt-4"><LegacyPricing resolutions={modelsRead.data ?? []} /></Tabs.Panel>
+        <Tabs.Panel id="pricing" shouldForceMount className="min-w-0 pt-4 data-[inert]:hidden">
+          <PricingPanel reloadModels={modelsRead.reload} />
+        </Tabs.Panel>
       </Tabs>
     </div>
   );
 }
 
-function picoToUsdPerMillion(pico: number | null): string {
-  if (pico === null || pico === undefined) return '—';
-  return `$${(pico / 1_000_000).toFixed(3)}`;
+interface PricePageDTO {
+  prices: PriceDTO[];
+  next_after: string | null;
+  version: number;
+  synced_at: number | null;
+  sync_source: string | null;
 }
 
-function usdPerMillionToPico(input: string): number | null {
-  const t = input.trim();
-  if (!t) return null;
-  const n = Number(t);
-  if (!Number.isFinite(n) || n < 0) return null;
-  return Math.round(n * 1_000_000);
+type SyncSource = 'litellm' | 'openrouter';
+
+interface SyncReport {
+  source: SyncSource;
+  synced: number;
+  observed_models: number;
+  total_catalog_entries: number;
+  synced_at: number;
 }
 
-function LegacyPricing({ resolutions }: { resolutions: ModelPriceResolutionDTO[] }) {
-  const { toast } = useToast();
-  const [prices, setPrices] = useState<PriceDTO[]>([]);
-  const [syncedAt, setSyncedAt] = useState<number | null>(null);
-  const [syncSource, setSyncSource] = useState<'litellm' | 'openrouter'>('litellm');
-  const [includePopular, setIncludePopular] = useState(true);
-  const [syncing, setSyncing] = useState(false);
-  const [priceModalOpen, setPriceModalOpen] = useState(false);
-  const [modelName, setModelName] = useState('');
-  const [inputRate, setInputRate] = useState('');
-  const [outputRate, setOutputRate] = useState('');
-  const [cacheReadRate, setCacheReadRate] = useState('');
-  const [cacheWriteRate, setCacheWriteRate] = useState('');
+const syncOptions = [
+  { value: 'litellm', label: 'LiteLLM' },
+  { value: 'openrouter', label: 'OpenRouter' },
+] as const;
 
-  const load = async () => {
-    try {
-      const response = await api.get<{ prices: PriceDTO[]; synced_at: number | null; sync_source: string | null }>('/prices');
-      setPrices(response.prices);
-      setSyncedAt(response.synced_at);
-      if (response.sync_source === 'openrouter' || response.sync_source === 'litellm') setSyncSource(response.sync_source);
-    } catch (error) {
-      toast((error as Error).message, 'error');
-    }
-  };
+const rateFields = [
+  { key: 'input', label: 'Input' },
+  { key: 'output', label: 'Output' },
+  { key: 'cache_read', label: 'Cache read' },
+  { key: 'cache_write', label: 'Cache write' },
+] as const;
 
-  useEffect(() => { void load(); }, []);
+const emptyRates: RateFields = { input: null, output: null, cache_read: null, cache_write: null };
+const maximumPrice = 1000;
 
-  const handleAutoSync = async () => {
-    setSyncing(true);
-    try {
-      const res = await api.post<{
-        source: string;
-        synced: number;
-        total_catalog_entries: number;
-      }>('/prices/sync', {
-        source: syncSource,
-        include_popular: includePopular,
-      });
-      toast(
-        `Synced ${res.synced} model prices from ${res.source} (${res.total_catalog_entries.toLocaleString()} catalog entries scanned)`,
-        'success',
-      );
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    } finally {
-      setSyncing(false);
-    }
-  };
+interface PriceDraft {
+  model: string;
+  original: PriceDTO | null;
+  fields: Record<keyof RateFields, string>;
+}
 
-  const handleSavePrice = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await api.post('/prices/import', {
-        prices: [
-          {
-            model: modelName.trim(),
-            base: {
-              input: usdPerMillionToPico(inputRate),
-              output: usdPerMillionToPico(outputRate),
-              cache_read: usdPerMillionToPico(cacheReadRate),
-              cache_write: usdPerMillionToPico(cacheWriteRate),
-            },
-          },
-        ],
-      });
-      toast(`Saved pricing for "${modelName.trim()}"`, 'success');
-      setPriceModalOpen(false);
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  };
+async function fetchPrices(signal: AbortSignal) {
+  const first = await api.get<PricePageDTO>('/prices', { signal });
+  const prices = [...first.prices];
+  const seen = new Set<string>();
+  let after = first.next_after;
+  while (after !== null) {
+    if (seen.has(after)) throw new Error('The gateway returned a repeated price cursor.');
+    seen.add(after);
+    const page: PricePageDTO = await api.get('/prices?' + new URLSearchParams({ after }), { signal });
+    prices.push(...page.prices);
+    after = page.next_after;
+  }
+  return { ...first, next_after: null, prices };
+}
+
+function formatRate(pico: number | null) {
+  return pico === null ? '—' : '$' + (pico / 1_000_000).toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+function RateList({ rates }: { rates: RateFields }) {
+  return (
+    <dl className="grid min-w-36 grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-xs">
+      {rateFields.map(({ key, label }) => (
+        <div className="contents" key={key}>
+          <dt className="text-foreground/80">{label}</dt>
+          <dd className="text-right font-mono tabular-nums">{formatRate(rates[key])}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function LongContextPrices({ price }: { price: PriceDTO }) {
+  const tier = price.effective_tier;
+  const hasOverride = Object.values(price.override_tier).some((rate) => rate !== null);
+  if (tier.state === 'base' && !hasOverride) return <span className="whitespace-nowrap">Base rates apply</span>;
+  if (tier.state === 'unsupported' && !hasOverride) return <span>Unsupported</span>;
 
   return (
-    <div className="legacy-view min-w-0 space-y-4">
-      <div className="flex flex-wrap justify-end gap-2">
-        <LegacyButton variant="outline" onClick={() => void load()} aria-label="Refresh prices"><RefreshCw className="h-4 w-4" /></LegacyButton>
-        <LegacyButton onClick={() => {
-          setModelName('');
-          setInputRate('');
-          setOutputRate('');
-          setCacheReadRate('');
-          setCacheWriteRate('');
-          setPriceModalOpen(true);
-        }}><Plus className="h-4 w-4" />Add Model Price</LegacyButton>
+    <details className="min-w-48 space-y-2">
+      <summary className="cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-accent">
+        {tier.state === 'supported' ? (
+          tier.threshold_tokens === null ? 'Supported' : 'Above ' + tier.threshold_tokens.toLocaleString() + ' tokens'
+        ) : tier.state === 'unsupported' ? 'Unsupported' : 'Base rates apply'}
+      </summary>
+      <div className="space-y-3">
+        <div><p className="mb-1 font-medium">Catalog</p><RateList rates={price.catalog_tier.rates} /></div>
+        <div><p className="mb-1 font-medium">Saved override</p><RateList rates={price.override_tier} /></div>
+        <div><p className="mb-1 font-medium">Effective</p><RateList rates={price.effective_tier.rates} /></div>
       </div>
-        <div className="space-y-6">
-          <Card className="p-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold">
-                  <CloudDownload className="h-4 w-4 text-[var(--accent)]" />
-                  Automated Model Pricing Sync
-                </div>
-                <p className="mt-0.5 text-xs text-[var(--muted)]">
-                  Automatically fetches current token &amp; cache rates for your discovered models (also runs daily in the background). Manual overrides are preserved.
-                  {syncedAt ? ` Last synced ${fmtRelative(syncedAt)}.` : ''}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <Select
-                  value={syncSource}
-                  onChange={(e) => setSyncSource(e.target.value as 'litellm' | 'openrouter')}
-                >
-                  <option value="litellm">LiteLLM Catalog (recommended)</option>
-                  <option value="openrouter">OpenRouter Live Catalog</option>
-                </Select>
-                <label className="flex items-center gap-1.5 text-xs text-[var(--muted)]">
-                  <input
-                    type="checkbox"
-                    checked={includePopular}
-                    onChange={(e) => setIncludePopular(e.target.checked)}
-                  />
-                  Include flagship models
-                </label>
-                <LegacyButton onClick={() => void handleAutoSync()} disabled={syncing}>
-                  <CloudDownload className={`h-4 w-4 ${syncing ? 'animate-pulse' : ''}`} />
-                  {syncing ? 'Syncing…' : 'Sync Prices Now'}
-                </LegacyButton>
-              </div>
-            </div>
-          </Card>
+    </details>
+  );
+}
 
-          <Card className="overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-xs text-[var(--muted)]">
-                  <tr>
-                    <th className="px-4 py-3">Model</th>
-                    <th className="px-4 py-3">Input / 1M</th>
-                    <th className="px-4 py-3">Output / 1M</th>
-                    <th className="px-4 py-3">Cache Read / 1M</th>
-                    <th className="px-4 py-3">Cache Write / 1M</th>
-                    <th className="px-4 py-3 text-right">Edit</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border)]">
-                  {prices.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="px-4 py-8 text-center text-[var(--muted)]">
-                        <Coins className="mx-auto mb-2 h-6 w-6 opacity-50" />
-                        No model prices configured yet. Add model prices to enable automatic cost tracking.
-                      </td>
-                    </tr>
-                  ) : (
-                    prices.map((p) => (
-                      <tr key={p.model} className="hover:bg-[var(--surface-2)]/50">
-                        <td className="px-4 py-2.5 font-mono text-xs">{p.model}</td>
-                        <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.input)}</td>
-                        <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.output)}</td>
-                        <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.cache_read)}</td>
-                        <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.cache_write)}</td>
-                        <td className="px-4 py-2.5 text-right">
-                          <LegacyButton
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setModelName(p.model);
-                              setInputRate(
-                                p.effective_base.input !== null ? String(p.effective_base.input / 1_000_000) : '',
-                              );
-                              setOutputRate(
-                                p.effective_base.output !== null ? String(p.effective_base.output / 1_000_000) : '',
-                              );
-                              setCacheReadRate(
-                                p.effective_base.cache_read !== null
-                                  ? String(p.effective_base.cache_read / 1_000_000)
-                                  : '',
-                              );
-                              setCacheWriteRate(
-                                p.effective_base.cache_write !== null
-                                  ? String(p.effective_base.cache_write / 1_000_000)
-                                  : '',
-                              );
-                              setPriceModalOpen(true);
-                            }}
-                          >
-                            Edit
-                          </LegacyButton>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </Card>
+function makePriceDraft(original: PriceDTO | null): PriceDraft {
+  const initial = original?.override_base ?? emptyRates;
+  const asInput = (rate: number | null) => rate === null ? '' : String(rate / 1_000_000);
+  return {
+    model: original?.model ?? '',
+    original,
+    fields: {
+      input: asInput(initial.input),
+      output: asInput(initial.output),
+      cache_read: asInput(initial.cache_read),
+      cache_write: asInput(initial.cache_write),
+    },
+  };
+}
 
-          {resolutions.length > 0 && (
-            <Card className="p-5">
-              <h3 className="mb-3 text-sm font-semibold">Observed Upstream Model Price Resolution</h3>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {resolutions.map((r) => (
-                  <div
-                    key={r.upstream_model}
-                    className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-xs"
-                  >
-                    <span className="font-mono truncate mr-2">{r.upstream_model}</span>
-                    <Badge tone={r.match_type === 'none' || r.match_type === 'ambiguous' ? 'warning' : 'success'}>
-                      {r.match_type}
-                    </Badge>
-                  </div>
-                ))}
-              </div>
-            </Card>
-          )}
+function PricingPanel({ reloadModels }: { reloadModels: () => Promise<unknown> }) {
+  const priceRead = useCatalogRead(fetchPrices);
+  const [chosenSource, setChosenSource] = useState<SyncSource | null>(null);
+  const [includePopular, setIncludePopular] = useState(true);
+  const [syncReport, setSyncReport] = useState<SyncReport | null>(null);
+  const [syncError, setSyncError] = useState('');
+  const [saveReport, setSaveReport] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [draft, setDraft] = useState<PriceDraft | null>(null);
+  const [modelError, setModelError] = useState('');
+  const [rateErrors, setRateErrors] = useState<Partial<Record<keyof RateFields, string>>>({});
+  const [pending, setPending] = useState<'sync' | 'save' | null>(null);
+  const active = useRef(false);
+  const mounted = useRef(true);
+  const opener = useRef<HTMLElement | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const focusAfterClose = useRef(false);
+  const prices = priceRead.data?.prices ?? [];
+  const source = chosenSource ?? (priceRead.data?.sync_source === 'openrouter' ? 'openrouter' : 'litellm');
+  const canEdit = priceRead.data !== null && !priceRead.loading && !priceRead.error;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!draft && !pending && focusAfterClose.current) {
+      focusAfterClose.current = false;
+      (opener.current?.isConnected ? opener.current : addButton.current)?.focus();
+    }
+    if (draft && !pending && saveError) form.current?.querySelector<HTMLInputElement>('input:not([readonly])')?.focus();
+  }, [draft, pending, saveError]);
+
+  function openPrice(price: PriceDTO | null, trigger: Element) {
+    if (active.current || !canEdit) return;
+    opener.current = trigger instanceof HTMLElement ? trigger : null;
+    setSaveError('');
+    setModelError('');
+    setRateErrors({});
+    setDraft(makePriceDraft(price));
+  }
+
+  function closePrice() {
+    focusAfterClose.current = true;
+    setDraft(null);
+  }
+
+  async function syncPrices() {
+    if (active.current) return;
+    active.current = true;
+    setPending('sync');
+    setSyncReport(null);
+    setSyncError('');
+    try {
+      const result = await api.post<SyncReport>('/prices/sync', { source, include_popular: includePopular });
+      if (!mounted.current) return;
+      setSyncReport(result);
+      await Promise.all([priceRead.reload(), reloadModels()]);
+    } catch (error) {
+      if (mounted.current) setSyncError((error as Error).message);
+    } finally {
+      active.current = false;
+      if (mounted.current) setPending(null);
+    }
+  }
+
+  async function savePrice(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!draft || active.current) return;
+
+    const model = draft.model.trim();
+    const modelInput = event.currentTarget.elements.namedItem('model') as HTMLInputElement | null;
+    if (!model || new TextEncoder().encode(model).length > 512) {
+      setModelError('Enter a model ID of up to 512 UTF-8 bytes.');
+      modelInput?.focus();
+      return;
+    }
+    if (!draft.original && prices.some((price) => price.model === model)) {
+      setModelError('This model already has a price. Open its Edit price action.');
+      modelInput?.focus();
+      return;
+    }
+
+    const base = { ...emptyRates };
+    const errors: Partial<Record<keyof RateFields, string>> = {};
+    for (const { key } of rateFields) {
+      const input = draft.fields[key].trim();
+      const field = event.currentTarget.elements.namedItem(key) as HTMLInputElement | null;
+      if (field?.validity.badInput) {
+        errors[key] = 'Enter a numeric rate.';
+        continue;
+      }
+      if (!input) continue;
+      const usd = Number(input);
+      const pico = Math.round(usd * 1_000_000);
+      if (!Number.isFinite(usd) || usd < 0 || usd > maximumPrice) {
+        errors[key] = 'Enter a rate from 0 to ' + maximumPrice.toLocaleString() + '.';
+      } else if (Math.abs(usd * 10_000 - Math.round(usd * 10_000)) > 1e-8 && pico !== draft.original?.override_base[key]) {
+        errors[key] = 'Enter a rate in increments of 0.0001.';
+      } else {
+        base[key] = pico;
+      }
+    }
+    setRateErrors(errors);
+    const invalidKey = Object.keys(errors)[0];
+    if (invalidKey) {
+      (event.currentTarget.elements.namedItem(invalidKey) as HTMLInputElement | null)?.focus();
+      return;
+    }
+
+    active.current = true;
+    setPending('save');
+    setSaveError('');
+    setSaveReport('');
+    try {
+      await api.put('/prices/override', { model, base, tier: draft.original?.override_tier ?? emptyRates });
+      if (!mounted.current) return;
+      closePrice();
+      const [readback] = await Promise.all([priceRead.reload(), reloadModels()]);
+      if (!mounted.current) return;
+      const saved = readback?.prices.find((price) => price.model === model);
+      setSaveReport(saved ? 'Saved price override for ' + saved.model + '.' : 'Price override accepted for ' + model + '. Refresh prices to verify the saved values.');
+    } catch (error) {
+      if (mounted.current) setSaveError((error as Error).message);
+    } finally {
+      active.current = false;
+      if (mounted.current) setPending(null);
+    }
+  }
+
+  const columns: ConsoleTableColumn<PriceDTO>[] = [
+    { key: 'model', label: 'Model', isRowHeader: true, render: (price) => (
+      <div className="space-y-1">
+        <code className={technicalText}>{price.model}</code>
+        <span className="block text-xs text-foreground/80">{price.catalog_imported ? 'Imported catalog' : 'No imported catalog'}</span>
+      </div>
+    ) },
+    { key: 'catalog', label: 'Catalog base', render: (price) => <RateList rates={price.catalog_base} /> },
+    { key: 'override', label: 'Saved base override', render: (price) => <RateList rates={price.override_base} /> },
+    { key: 'effective', label: 'Effective base', render: (price) => <RateList rates={price.effective_base} /> },
+    { key: 'tier', label: 'Long-context tier', render: (price) => <LongContextPrices price={price} /> },
+    { key: 'actions', label: 'Actions', render: (price) => (
+      <Button type="button" variant="outline" size="sm" className="min-h-10 whitespace-nowrap" aria-label={'Edit price for ' + price.model}
+        isDisabled={pending !== null || !canEdit} onPress={(event) => openPrice(price, event.target)}>Edit price</Button>
+    ) },
+  ];
+
+  const syncLabel = syncOptions.find((option) => option.value === syncReport?.source)?.label;
+  const lastSource = syncOptions.find((option) => option.value === priceRead.data?.sync_source)?.label ?? priceRead.data?.sync_source;
+
+  return (
+    <div className="min-w-0 space-y-6">
+      <section aria-labelledby="price-sync-heading" className="min-w-0 space-y-3">
+        <h2 id="price-sync-heading" className="text-base font-semibold">Catalog sync</h2>
+        {priceRead.data?.synced_at != null ? (
+          <p className="text-sm text-foreground/80">Last synced {new Date(priceRead.data.synced_at).toLocaleString()}{lastSource ? ' from ' + lastSource : ''}.</p>
+        ) : <p className="text-sm text-foreground/80">No catalog sync recorded.</p>}
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="w-full max-w-60">
+            <ConsoleSelect label="Catalog source" value={source} options={syncOptions}
+              onChange={(value) => setChosenSource(value as SyncSource)} isDisabled={pending !== null} />
+          </div>
+          <Checkbox className="min-h-11" isSelected={includePopular} onChange={setIncludePopular} isDisabled={pending !== null}>
+            <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>Include flagship models</Checkbox.Content>
+          </Checkbox>
+          <Button type="button" className="min-h-11 [--button-fg:var(--eclipse)]" isPending={pending === 'sync'}
+            isDisabled={pending !== null} onPress={() => void syncPrices()}>
+            {pending === 'sync' ? 'Syncing…' : 'Sync Prices Now'}
+          </Button>
         </div>
-      <Modal open={priceModalOpen} onClose={() => setPriceModalOpen(false)} title="Configure Model Price (USD / 1M tokens)" maxWidth="max-w-md">
-        <form onSubmit={handleSavePrice} className="space-y-4">
-          <Field label="Model Name">
-            <Input required value={modelName} onChange={(e) => setModelName(e.target.value)} placeholder="claude-sonnet-4" />
-          </Field>
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Input ($ / 1M)">
-              <Input type="number" step="0.0001" min={0} value={inputRate} onChange={(e) => setInputRate(e.target.value)} placeholder="3.00" />
-            </Field>
-            <Field label="Output ($ / 1M)">
-              <Input type="number" step="0.0001" min={0} value={outputRate} onChange={(e) => setOutputRate(e.target.value)} placeholder="15.00" />
-            </Field>
-            <Field label="Cache Read ($ / 1M)">
-              <Input type="number" step="0.0001" min={0} value={cacheReadRate} onChange={(e) => setCacheReadRate(e.target.value)} placeholder="0.30" />
-            </Field>
-            <Field label="Cache Write ($ / 1M)">
-              <Input type="number" step="0.0001" min={0} value={cacheWriteRate} onChange={(e) => setCacheWriteRate(e.target.value)} placeholder="3.75" />
-            </Field>
+        {syncError ? <ConsoleFeedback state="error" title="Couldn't sync prices." description={syncError} /> : null}
+        {syncReport ? <p role="status" className="text-sm text-foreground">
+          Synced {syncReport.synced.toLocaleString()} prices from {syncLabel ?? syncReport.source}.
+          {' '}{syncReport.observed_models.toLocaleString()} observed models and {syncReport.total_catalog_entries.toLocaleString()} catalog entries scanned.
+        </p> : null}
+      </section>
+      <section aria-labelledby="prices-heading" className="min-w-0 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 id="prices-heading" className="text-base font-semibold">Model prices</h2>
+            <p className="text-sm text-foreground/80">Rates in USD per 1 million tokens. A dash indicates an unset rate.</p>
           </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <LegacyButton type="button" variant="outline" onClick={() => setPriceModalOpen(false)}>
-              Cancel
-            </LegacyButton>
-            <LegacyButton type="submit">Save Price</LegacyButton>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" onPress={() => void priceRead.reload()}
+              isDisabled={pending !== null || priceRead.loading}>Refresh prices</Button>
+            <Button ref={addButton} type="button" variant="secondary" isDisabled={pending !== null || !canEdit}
+              onPress={(event) => openPrice(null, event.target)}>Add Model Price</Button>
           </div>
-        </form>
-      </Modal>
+        </div>
+        {saveReport ? <p role="status" className="wrap-anywhere text-sm">{saveReport}</p> : null}
+        <ConsoleDataRegion label="Model prices" state={tableState(priceRead)} rows={prices} columns={columns} rowKey={(price) => price.model}
+          statusMessage={priceRead.error ?? undefined} onRetry={priceRead.error ? () => void priceRead.reload() : undefined}
+          emptyState={{ kind: 'empty', title: 'No model prices configured yet', description: 'Add model prices to enable automatic cost tracking.' }} />
+      </section>
+
+      <ConsoleModal open={!!draft} onOpenChange={(open) => { if (!open && !active.current) closePrice(); }}
+        title={draft?.original ? 'Edit price override' : 'Add model price'} dismissable={pending !== 'save'}
+        footer={(
+          <>
+            <Button type="button" variant="tertiary" isDisabled={pending === 'save'} onPress={closePrice}>Cancel</Button>
+            <Button type="submit" form="price-override" className="[--button-fg:var(--eclipse)]"
+              isDisabled={pending !== null} isPending={pending === 'save'}>{pending === 'save' ? 'Saving…' : 'Save Price'}</Button>
+          </>
+        )}>
+        {draft ? (
+          <Form ref={form} id="price-override" validationBehavior="aria" onSubmit={savePrice} className="min-w-0 space-y-4">
+            {saveError ? <ConsoleFeedback state="error" title="Couldn't save price. Your edits are still available." description={saveError} /> : null}
+            <TextField name="model" isRequired isReadOnly={draft.original !== null} isDisabled={pending === 'save'}
+              isInvalid={!!modelError} value={draft.model} onChange={(model) => { setDraft({ ...draft, model }); setModelError(''); }}>
+              <Label>Model ID</Label><Input className="w-full font-mono" />
+              {modelError ? <FieldError>{modelError}</FieldError> : null}
+            </TextField>
+            <p className="text-sm text-foreground/80">USD per 1 million tokens. Leave a rate blank to inherit the catalog rate. Enter 0 to override it with zero.</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {rateFields.map(({ key, label }) => (
+                <TextField key={key} type="number" name={key} isDisabled={pending === 'save'} isInvalid={!!rateErrors[key]}
+                  value={draft.fields[key]} onChange={(value) => {
+                    setDraft({ ...draft, fields: { ...draft.fields, [key]: value } });
+                    setRateErrors((previous) => ({ ...previous, [key]: undefined }));
+                  }}>
+                  <Label>{label + ' (USD per 1M)'}</Label>
+                  <Input className="w-full" min={0} max={maximumPrice} step={0.0001} />
+                  {rateErrors[key] ? <FieldError>{rateErrors[key]}</FieldError> : null}
+                </TextField>
+              ))}
+            </div>
+          </Form>
+        ) : null}
+      </ConsoleModal>
     </div>
   );
 }
