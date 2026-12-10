@@ -32,7 +32,7 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
   4. Desktop navigation, the mobile all-pages menu, and existing hash links reach all 12 views. The active indicator, browser back and forward, and skip-to-content focus work. Mobile quick access includes Overview, Analytics, Providers, and Logs.
   5. The operator can switch themes while signed out or signed in. The `gw_theme` preference survives reloads, first use follows the system preference, and portaled overlays match the selected theme.
 
-**Plans**: 1/3 plans executed
+**Plans**: 3/3 plans executed
 
 **UI hint**: yes
 
@@ -41,10 +41,10 @@ Plans:
 - [x] 01-01: Verify the vendored HeroUI guide, its pointers in `AGENTS.md` and the approved UI spec, and the contract checklist for the 12 views in Phases 2 and 3.
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 01-02: Review the pinned HeroUI v3 packages before installing them. Establish the default themes and shared native compositions for controls, forms, tables, dialogs, and feedback. Scope legacy styles to their remaining consumers.
+- [x] 01-02: Review the pinned HeroUI v3 packages before installing them. Establish the default themes and shared native compositions for controls, forms, tables, dialogs, and feedback. Scope legacy styles to their remaining consumers.
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 01-03: Rebuild sign-in and navigation using the shared foundation. Preserve the existing session, CSRF, hash routes, theme preference, view workflows, and authenticated live stream. Verify the new shell in a browser against the current embedded console on an isolated gateway.
+- [x] 01-03: Rebuild sign-in and navigation using the shared foundation. Preserve the existing session, CSRF, hash routes, theme preference, view workflows, and authenticated live stream. Verify the new shell in a browser against the current embedded console on an isolated gateway.
 
 ### Phase 2: Relay Configuration
 
@@ -128,7 +128,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 1. Design Foundation, Sign-In and Navigation | v1.0 | 1/3 | In Progress | - |
+| 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | In Progress | - |
 | 2. Relay Configuration | v1.0 | 0/3 | Not started | - |
 | 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |
