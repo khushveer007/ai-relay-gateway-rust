@@ -1,7 +1,8 @@
 ---
 phase: "2"
 slug: "relay-configuration"
-status: draft
+status: approved
+reviewed_at: "2026-12-10"
 shadcn_initialized: false
 preset: none
 created: "2026-12-10"
@@ -163,23 +164,23 @@ Destructive confirmation uses an AlertDialog with a safe initial focus, an expli
 
 ## UI Considerations
 
-Applicable state considerations resolved: all applicable empty, loading, error, populated, partial, overflow, zero-one-many, and long-text states are covered below.
+Applicable state considerations resolved: 94 covered (explicit), 0 backstop, 0 unresolved.
 
 | Category | Element(s) | Status | Resolution / Reason |
 |----------|------------|--------|---------------------|
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Provider collection | ✅ covered | Show busy before empty, distinguish zero providers, retain loaded rows on refresh failure, identify provider health and key counts, keep wide rows locally scrollable, and preserve one and many providers with readable long URLs/names. |
-| empty, loading, error, partial, long-text | Provider create/edit and diagnostics | ✅ covered | Show actual defaults and validation, pending diagnostics, inline gateway result/error, preserve edits on failure, and keep URLs, mappings, headers and advanced options inspectable. |
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Upstream key collection and filters | ✅ covered | Separate loading, no records and filtered empty; retain key hints/runtime state, partial balance support and prior rows on refresh error; keep wide table locally scrollable and aliases/reasons readable for zero, one or many records. |
-| empty, loading, error, partial, long-text | Bulk-add and key-edit forms/diagnostics | ✅ covered | Keep provider/default/null values visible, report added and duplicate counts, show each diagnostic result and failure, retain non-secret edits, and never render submitted key material in feedback. |
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Route collection and failover chains | ✅ covered | Show no routes and empty chains distinctly, retain default restrictions, identify partial provider data, expose order, and wrap long patterns/provider names for zero, one or many chain entries. |
-| empty, loading, error, partial, long-text | Route create/edit form | ✅ covered | Preserve empty patterns and position defaults, keep all providers/actions reachable, communicate validation/save errors, and make keyboard ordering available with boundary states and accessible names. |
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Gateway-key collection and examples | ✅ covered | Show zero keys without hiding examples, retain old rows on refresh error, scroll wide data locally, distinguish null limits and absent last use, and keep long names and example code inspectable. |
-| empty, loading, error, partial, long-text | Gateway-key form and one-time reveal | ✅ covered | Label nullable limits and route binding, preserve edits on failure, show the secret only in the successful creation result, provide copy feedback, and keep long secrets/snippets accessible. |
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Model search, mappings, prices and resolution | ✅ covered | Distinguish no discoveries, mappings, matches and prices; show pending and scoped failure, preserve successful sections, identify ambiguity/provenance, and keep long model names accessible in locally scrollable tables. |
-| empty, loading, error, partial, long-text | Model search, sync and manual price forms | ✅ covered | Preserve search/sync options, decimal defaults, units and null semantics; show in-flight/error feedback and retain existing prices after sync failure; keep long values and price fields readable at narrow widths. |
-| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Error rule collection and tester result | ✅ covered | Distinguish explicit and inherited rules and tester fallback/match/error; retain successful data after partial failure, preserve zero/one/many rows, and wrap or locally scroll long reason text. |
-| empty, loading, error, partial, long-text | Error rule form and tester inputs | ✅ covered | Preserve global/provider scope, defaults, blank-any and nullable cooldown semantics; show validation and operation failure, and keep long regex, note and sample response usable. |
-| loading, error, overflow, long-text | Shared dialogs and operation feedback | ✅ covered | Keep dialog actions reachable while body scrolls; use persistent inline result for important gateway feedback; retain safe edits on failure; target-specific destructive copy and focus restoration are defined above. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Provider collection | ✅ covered | Show labeled loading before empty; distinguish zero providers; retain rows on refresh failure; identify partial health and key data; keep row actions and wide rows reachable; show one or many providers with readable long URLs and names. |
+| empty, loading, error, partial, long-text | Provider create/edit and diagnostics | ✅ covered | Start with labeled defaults and empty optional values; show validation, pending diagnostics, and inline gateway results or errors; retain edits on failure; keep URLs, mappings, headers, and advanced options inspectable. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Upstream key collection and filters | ✅ covered | Separate loading, no records, and filtered-empty states; retain key hints and runtime state, partial balance support, and prior rows on refresh error; keep filters, row actions, and wide tables reachable, with aliases and reasons readable for zero, one, or many records. |
+| empty, loading, error, partial, long-text | Bulk-add and key-edit forms/diagnostics | ✅ covered | Keep labeled defaults, empty values, and nullable limits visible; report added and duplicate counts; show pending diagnostics and failures; retain non-secret edits; never render submitted key material in feedback. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Route collection and failover chains | ✅ covered | Show no routes and empty chains distinctly; retain default-route restrictions; identify partial provider data; expose ordering and reachable controls; wrap long patterns and provider names for zero, one, or many chain entries. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Route create/edit form and provider selection | ✅ covered | Preserve empty patterns and position defaults; show zero, one, or many selectable providers; keep ordering controls and long values reachable with disabled boundary states; communicate validation and save errors while retaining non-secret edits. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Gateway-key collection and examples | ✅ covered | Show zero keys without hiding examples; retain old rows on refresh error; keep wide data locally scrollable; distinguish null limits and absent last use; keep long names, row actions, and example code inspectable. |
+| empty, loading, error, partial, overflow, long-text | Gateway-key form and one-time reveal | ✅ covered | Label nullable limits and route binding; preserve edits on failure; show the secret only in the successful creation result with copy feedback; keep long secrets and snippets available through local scrolling or copy. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Model search, mappings, prices and resolution | ✅ covered | Distinguish no discoveries, mappings, matches, and prices; show pending and scoped failures; preserve successful sections; identify ambiguity and provenance; keep long model names accessible in locally scrollable tables. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Pricing table, sync, and manual price form | ✅ covered | Distinguish zero, one, or many price rows and empty form values; preserve search/sync options, decimal defaults, units, and null semantics; show pending and scoped errors while retaining existing prices; keep price tiers locally scrollable and long values readable. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Error rule collection and tester result | ✅ covered | Distinguish explicit and inherited rules and tester fallback/match/error; retain successful data after partial failure; preserve zero, one, and many rows; wrap or locally scroll long reason text. |
+| empty, loading, error, populated, partial, overflow, zero-one-many, long-text | Error rule form and tester inputs/results | ✅ covered | Preserve global/provider scope, defaults, blank-any and nullable cooldown semantics; distinguish zero, one, or many rule/tester results; show pending classification, validation, and operation failure; keep long regex, notes, samples, and reasons accessible. |
+| empty, loading, error, partial, overflow, long-text | Shared dialogs and operation feedback | ✅ covered | Keep empty and partially completed forms labeled and editable; announce pending actions and retain safe edits on failure; keep title and essential actions reachable while the body scrolls; use persistent inline results, wrap or scroll long content, and restore focus. |
 
 ## Browser Acceptance
 
@@ -202,12 +203,12 @@ Applicable state considerations resolved: all applicable empty, loading, error, 
 
 ## Checker Sign-Off
 
-- [ ] Dimension 1 Copywriting: pending
-- [ ] Dimension 2 Visuals: pending
-- [ ] Dimension 3 Color: pending
-- [ ] Dimension 4 Typography: pending
-- [ ] Dimension 5 Spacing: pending
-- [ ] Dimension 6 Registry Safety: pending
-- [ ] Dimension 7 Inventory Provenance: pending
+- [x] Dimension 1 Copywriting: PASS
+- [x] Dimension 2 Visuals: PASS
+- [x] Dimension 3 Color: PASS
+- [x] Dimension 4 Typography: PASS
+- [x] Dimension 5 Spacing: PASS
+- [x] Dimension 6 Registry Safety: PASS
+- [x] Dimension 7 Inventory Provenance: PASS
 
-**Approval:** pending
+**Approval:** approved 2026-12-10
