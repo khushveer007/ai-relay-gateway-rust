@@ -61,7 +61,7 @@ Plans:
   4. An operator can search discovered models and inspect provider availability, mappings, and upstream price matches and candidates. Catalog, override, and effective prices display base and long-context tiers, and the existing sync options and USD-per-million-token overrides work.
   5. An operator can inspect explicit and provider drop-list rules, manage explicit rules at their supported scopes, and see classification results from the existing check inputs.
 
-**Plans**: 2/3 plans executed
+**Plans**: 3/3 plans executed
 
 **UI hint**: yes
 
@@ -75,7 +75,7 @@ Plans:
 - [x] 02-02: Migrate Routes (`#/routes`) and Gateway Keys (`#/gateway-keys`). Verify keyboard failover reordering and default-route restrictions before testing key binding, nullable limits, and revocation. Preserve the one-time copyable key reveal and existing client setup examples. See `web/src/pages/RoutesPage.tsx` and `web/src/pages/GatewayKeysPage.tsx`.
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 02-03: Migrate Models & Pricing (`#/models`) and Error Rules (`#/rules`). Keep price provenance, sync choices, override units, and inherited rule semantics. Verify scoped rule editing and classification feedback using the existing endpoints. See `web/src/pages/ModelsPricingPage.tsx` and `web/src/pages/ErrorRulesPage.tsx`.
+- [x] 02-03: Migrate Models & Pricing (`#/models`) and Error Rules (`#/rules`). Keep price provenance, sync choices, override units, and inherited rule semantics. Verify scoped rule editing and classification feedback using the existing endpoints. See `web/src/pages/ModelsPricingPage.tsx` and `web/src/pages/ErrorRulesPage.tsx`.
 
 ### Phase 3: Monitoring and Administration
 
@@ -134,6 +134,6 @@ Plans:
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
-| 2. Relay Configuration | v1.0 | 2/3 | In Progress | - |
+| 2. Relay Configuration | v1.0 | 3/3 | In Progress | - |
 | 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |

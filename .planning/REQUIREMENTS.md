@@ -25,9 +25,9 @@
 - [x] **CONF-03**: An admin can filter upstream keys by provider and status, bulk-add keys with duplicate feedback, edit alias, priority, weight and concurrency, activate or disable keys, test, check balances, recheck, and delete them. Existing key hints, runtime status, and secret handling are preserved.
 - [x] **CONF-04**: An admin can inspect and create, edit, or delete routes where supported. They can set model patterns and route position and add, reorder and remove providers from the failover chain using a keyboard. Default-route restrictions and route precedence are preserved.
 - [x] **CONF-05**: An admin can create, edit, disable, and revoke gateway keys with optional route binding, rate and concurrency limits. The generated secret remains a one-time reveal with a copy action. Prefix, status, last use, and Claude Code, Codex, OpenAI SDK and OpenCode examples remain available.
-- [ ] **CONF-06**: An admin can browse and search discovered models, see provider availability and active mappings, and inspect observed upstream model price matches and candidates.
-- [ ] **CONF-07**: An admin can browse catalog, override, and effective pricing, including base and long-context tiers, sync LiteLLM or OpenRouter with the existing options, and save supported manual price overrides using USD per million tokens.
-- [ ] **CONF-08**: An admin can inspect explicit and provider drop-list rules, create, edit, enable, disable and delete explicit global or provider-scoped rules, and test error classification with existing check inputs and results.
+- [x] **CONF-06**: An admin can browse and search discovered models, see provider availability and active mappings, and inspect observed upstream model price matches and candidates.
+- [x] **CONF-07**: An admin can browse catalog, override, and effective pricing, including base and long-context tiers, sync LiteLLM or OpenRouter with the existing options, and save supported manual price overrides using USD per million tokens.
+- [x] **CONF-08**: An admin can inspect explicit and provider drop-list rules, create, edit, enable, disable and delete explicit global or provider-scoped rules, and test error classification with existing check inputs and results.
 
 ### Monitoring and administration
 
@@ -75,9 +75,9 @@ None identified. Each existing frontend capability is in scope for this mileston
 | CONF-03 | Phase 2 | Complete |
 | CONF-04 | Phase 2 | Complete |
 | CONF-05 | Phase 2 | Complete |
-| CONF-06 | Phase 2 | Pending |
-| CONF-07 | Phase 2 | Pending |
-| CONF-08 | Phase 2 | Pending |
+| CONF-06 | Phase 2 | Complete |
+| CONF-07 | Phase 2 | Complete |
+| CONF-08 | Phase 2 | Complete |
 | OPS-01 | Phase 3 | Pending |
 | OPS-02 | Phase 3 | Pending |
 | OPS-03 | Phase 3 | Pending |
