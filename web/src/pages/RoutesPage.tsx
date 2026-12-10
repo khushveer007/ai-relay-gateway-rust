@@ -1,269 +1,261 @@
-import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, GitBranch, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { Button, Chip, Form } from '@heroui/react';
+import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { api, type ProviderDTO, type RouteDTO } from '@/lib/api';
 import {
-  Badge,
-  Button,
-  Card,
-  Field,
-  Input,
-  Modal,
-  PageHeader,
-  Textarea,
-  useToast,
-} from '@/components/ui';
+  ConsoleFeedback,
+  ConsoleModal,
+  ConsolePageHeader,
+  ConsoleTextField,
+  ConsoleTextarea,
+} from '@/components/console-ui';
+
+interface RouteDraft {
+  name: string;
+  patternText: string;
+  position: string;
+  providerIds: number[];
+}
+
+const emptyDraft: RouteDraft = { name: '', patternText: '', position: '10', providerIds: [] };
 
 export function RoutesPage() {
-  const { toast } = useToast();
   const [routes, setRoutes] = useState<RouteDTO[]>([]);
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<RouteDTO | null>(null);
+  const [draft, setDraft] = useState(emptyDraft);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [notice, setNotice] = useState('');
+  const formId = useId();
+  const readRequest = useRef<AbortController | null>(null);
+  const saveRequest = useRef<AbortController | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
-  const [name, setName] = useState('');
-  const [patternsText, setPatternsText] = useState('');
-  const [position, setPosition] = useState('10');
-  const [providerIds, setProviderIds] = useState<number[]>([]);
-
-  const load = async () => {
+  const load = useCallback(async () => {
+    readRequest.current?.abort();
+    const request = new AbortController();
+    readRequest.current = request;
+    setLoading(true);
+    setLoadError('');
     try {
-      const [rRes, pRes] = await Promise.all([
-        api.get<{ routes: RouteDTO[] }>('/routes'),
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
+      const options = { signal: request.signal };
+      const [routeList, providerList] = await Promise.all([
+        api.get<{ routes: RouteDTO[] }>('/routes', options),
+        api.get<{ providers: ProviderDTO[] }>('/providers', options),
       ]);
-      setRoutes(rRes.routes);
-      setProviders(pRes.providers);
-    } catch (e) {
-      toast((e as Error).message, 'error');
+      if (request.signal.aborted) return;
+      setRoutes(routeList.routes);
+      setProviders(providerList.providers);
+    } catch (error) {
+      if (!request.signal.aborted) setLoadError((error as Error).message);
+    } finally {
+      if (!request.signal.aborted) setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     void load();
-  }, []);
+    return () => {
+      readRequest.current?.abort();
+      saveRequest.current?.abort();
+    };
+  }, [load]);
 
-  const providerMap = new Map(providers.map((p) => [p.id, p]));
+  const providerMap = new Map(providers.map((provider) => [provider.id, provider]));
+  const providerName = (id: number) => providerMap.get(id)?.name ?? 'Provider #' + id;
 
-  const openCreate = () => {
-    setEditing(null);
-    setName('');
-    setPatternsText('');
-    setPosition('10');
-    setProviderIds([]);
+  const openForm = (route: RouteDTO | null, target: Element) => {
+    opener.current = target instanceof HTMLElement ? target : null;
+    setEditing(route);
+    setDraft(route ? {
+      name: route.name,
+      patternText: route.model_patterns.join('\n'),
+      position: String(route.position),
+      providerIds: route.provider_ids,
+    } : emptyDraft);
+    setFormError('');
     setModalOpen(true);
   };
 
-  const openEdit = (r: RouteDTO) => {
-    setEditing(r);
-    setName(r.name);
-    setPatternsText(r.model_patterns.join('\n'));
-    setPosition(String(r.position));
-    setProviderIds([...r.provider_ids]);
-    setModalOpen(true);
+  const closeForm = () => {
+    setModalOpen(false);
+    requestAnimationFrame(() => opener.current?.focus());
   };
 
-  const addProviderToChain = (pid: number) => {
-    if (!providerIds.includes(pid)) setProviderIds([...providerIds, pid]);
+  const setDraftField = <Field extends keyof RouteDraft>(field: Field, value: RouteDraft[Field]) => {
+    setDraft((current) => ({ ...current, [field]: value }));
   };
 
-  const moveProvider = (idx: number, delta: number) => {
-    const next = [...providerIds];
-    const target = idx + delta;
-    if (target < 0 || target >= next.length) return;
-    [next[idx], next[target]] = [next[target], next[idx]];
-    setProviderIds(next);
+  const moveProvider = (id: number, offset: number) => {
+    setDraft((current) => {
+      const index = current.providerIds.indexOf(id);
+      const target = index + offset;
+      if (index < 0 || target < 0 || target >= current.providerIds.length) return current;
+      const providerIds = [...current.providerIds];
+      [providerIds[index], providerIds[target]] = [providerIds[target], providerIds[index]];
+      return { ...current, providerIds };
+    });
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const editProviderSelection = (id: number, selected: boolean) => {
+    setDraft((current) => {
+      if (!selected) return { ...current, providerIds: current.providerIds.filter((value) => value !== id) };
+      if (current.providerIds.includes(id)) return current;
+      return { ...current, providerIds: [...current.providerIds, id] };
+    });
+  };
+
+  const saveRoute = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saveRequest.current) return;
+    const request = new AbortController();
+    saveRequest.current = request;
+    setFormError('');
+    setSaving(true);
     const payload = {
-      name,
-      model_patterns: patternsText
-        .split(/[\n,]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      position: Number(position) || 0,
-      provider_ids: providerIds,
+      name: draft.name,
+      model_patterns: editing?.is_default
+        ? editing.model_patterns
+        : draft.patternText.split(/[\n,]/).map((pattern) => pattern.trim()).filter(Boolean),
+      position: Number(draft.position) || 0,
+      provider_ids: draft.providerIds,
     };
     try {
-      if (editing) {
-        await api.put(`/routes/${editing.id}`, payload);
-        toast(`Updated route "${name}"`, 'success');
-      } else {
-        await api.post('/routes', payload);
-        toast(`Created route "${name}"`, 'success');
+      const options = { signal: request.signal };
+      if (editing) await api.put('/routes/' + editing.id, payload, options);
+      else await api.post('/routes', payload, options);
+      if (request.signal.aborted) return;
+      setNotice(editing ? 'Route saved.' : 'Route created.');
+      closeForm();
+      await load();
+    } catch (error) {
+      if (!request.signal.aborted) setFormError((error as Error).message);
+    } finally {
+      if (!request.signal.aborted) {
+        saveRequest.current = null;
+        setSaving(false);
       }
-      setModalOpen(false);
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  };
-
-  const deleteRoute = async (r: RouteDTO) => {
-    if (!confirm(`Delete route "${r.name}"?`)) return;
-    try {
-      await api.del(`/routes/${r.id}`);
-      toast(`Deleted route "${r.name}"`, 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
     }
   };
 
   return (
-    <div>
-      <PageHeader
+    <div className="min-w-0">
+      <ConsolePageHeader
         title="Routing & Failover Chains"
-        description="Precedence: 1) Gateway key binding → 2) First matching model glob pattern (by position) → 3) Default route."
+        description="Routing precedence starts with the gateway key binding, then uses the first matching model pattern by position, then the default route."
         actions={
-          <Button onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Add Route
+          <Button className="min-h-11 [--button-fg:var(--eclipse)]" onPress={(event) => openForm(null, event.target)}>
+            <Plus aria-hidden="true" className="size-4" /> Add Route
           </Button>
         }
       />
-
-      <div className="space-y-4">
-        {routes.map((r) => (
-          <Card key={r.id} className="p-5">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-2">
-                  <GitBranch className="h-4 w-4 text-[var(--accent)]" />
-                  <h3 className="text-base font-semibold">{r.name}</h3>
-                  {r.is_default && <Badge tone="info">default</Badge>}
-                  <Badge tone="neutral">pos {r.position}</Badge>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
-                  <span className="text-[var(--muted)]">Patterns:</span>
-                  {r.is_default ? (
-                    <Badge tone="neutral">catch-all fallback</Badge>
-                  ) : r.model_patterns.length === 0 ? (
-                    <Badge tone="neutral">explicit key binding only</Badge>
-                  ) : (
-                    r.model_patterns.map((pat) => (
-                      <code key={pat} className="rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono">
-                        {pat}
-                      </code>
-                    ))
-                  )}
-                </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-[var(--muted)]">Failover chain:</span>
-                  {r.provider_ids.length === 0 ? (
-                    <span className="text-amber-500">No providers attached</span>
-                  ) : (
-                    r.provider_ids.map((pid, idx) => (
-                      <span key={pid} className="inline-flex items-center gap-1.5">
-                        {idx > 0 && <span className="text-[var(--muted)]">→</span>}
-                        <Badge tone={providerMap.get(pid)?.enabled ? 'success' : 'neutral'}>
-                          {idx + 1}. {providerMap.get(pid)?.name ?? `#${pid}`}
-                        </Badge>
-                      </span>
-                    ))
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => openEdit(r)}>
-                  Edit
-                </Button>
-                {!r.is_default && (
-                  <Button variant="ghost" size="icon" onClick={() => void deleteRoute(r)}>
-                    <Trash2 className="h-4 w-4 text-red-500" />
-                  </Button>
-                )}
+      {notice ? <p className="mb-3 text-sm" role="status">{notice}</p> : null}
+      {loading ? <ConsoleFeedback state="loading" title="Loading routes…" /> : null}
+      {loadError ? <ConsoleFeedback state="error" title="Couldn't load routes. Check that the gateway is running, then retry." description={loadError} onRetry={() => void load()} /> : null}
+      {!loading && !loadError && routes.length === 0 ? (
+        <div className="border-t border-separator py-5">
+          <h2 className="font-semibold">No routes configured</h2>
+          <p className="mt-1 text-sm text-foreground/80">Add a route to define model matching and provider failover.</p>
+        </div>
+      ) : null}
+      {routes.map((route) => (
+        <section key={route.id} aria-labelledby={formId + '-route-' + route.id} className="border-t border-separator py-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h2 id={formId + '-route-' + route.id} className="wrap-anywhere text-base font-semibold">{route.name}</h2>
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-foreground/80">
+                {route.is_default ? <Chip size="sm" variant="soft">Default</Chip> : null}
+                <span>Position {route.position}</span>
               </div>
             </div>
-          </Card>
-        ))}
-      </div>
-
-      <Modal
-        open={modalOpen}
-        onClose={() => setModalOpen(false)}
-        title={editing ? `Edit Route — ${editing.name}` : 'Create Route'}
-      >
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <Field label="Route Name">
-                <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="claude-premium" />
-              </Field>
-            </div>
-            <Field label="Position (lower first)">
-              <Input type="number" value={position} onChange={(e) => setPosition(e.target.value)} />
-            </Field>
+            <Button aria-label={'Edit ' + route.name} className="min-h-11" onPress={(event) => openForm(route, event.target)} variant="outline">Edit</Button>
           </div>
-
-          {!editing?.is_default && (
-            <Field label="Model Glob Patterns (one per line)" hint="Examples: claude-*, gpt-4*, o3-*">
-              <Textarea
-                rows={3}
-                value={patternsText}
-                onChange={(e) => setPatternsText(e.target.value)}
-                placeholder="claude-*"
-                className="font-mono text-xs"
-              />
-            </Field>
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+            <strong className="font-medium">Model patterns</strong>
+            {route.is_default ? 'Catch-all fallback' : route.model_patterns.length === 0 ? 'Explicit key binding only' : (
+              route.model_patterns.map((pattern, index) => (
+                <code key={index} className="rounded bg-surface-secondary px-2 py-1 font-mono wrap-anywhere">{pattern}</code>
+              ))
+            )}
+          </div>
+          <h3 className="mt-3 text-sm font-medium">Failover chain</h3>
+          {route.provider_ids.length === 0 ? <p className="mt-1 text-sm text-foreground/80">No providers attached</p> : (
+            <ol className="mt-1 space-y-1 text-sm">
+              {route.provider_ids.map((id, index) => {
+                const provider = providerMap.get(id);
+                return (
+                  <li className="flex flex-wrap items-center gap-x-2 gap-y-1" key={id}>
+                    <span className="tabular-nums">{index + 1}.</span>
+                    <span className="min-w-0 wrap-anywhere">{providerName(id)}</span>
+                    <Chip size="sm" variant="soft" color={provider?.enabled ? 'success' : 'default'}>
+                      {provider ? (provider.enabled ? 'Enabled' : 'Disabled') : 'Status unavailable'}
+                    </Chip>
+                  </li>
+                );
+              })}
+            </ol>
           )}
-
-          <div>
-            <div className="mb-2 text-sm font-medium">Ordered Provider Failover Chain</div>
-            <div className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3">
-              {providerIds.length === 0 ? (
-                <div className="text-xs text-[var(--muted)]">Click providers below to add to failover chain.</div>
-              ) : (
-                providerIds.map((pid, idx) => (
-                  <div
-                    key={pid}
-                    className="flex items-center justify-between rounded-md border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-sm"
-                  >
-                    <span>
-                      <span className="mr-2 font-mono text-xs text-[var(--muted)]">#{idx + 1}</span>
-                      {providerMap.get(pid)?.name ?? `Provider #${pid}`}
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <Button type="button" variant="ghost" size="icon" onClick={() => moveProvider(idx, -1)}>
-                        <ArrowUp className="h-3.5 w-3.5" />
+        </section>
+      ))}
+      <ConsoleModal
+        open={modalOpen}
+        onOpenChange={(open) => { if (!open && !saveRequest.current) closeForm(); }}
+        dismissable={!saving}
+        title={editing ? 'Edit Route' : 'Create Route'}
+        footer={
+          <>
+            <Button isDisabled={saving} onPress={closeForm} variant="tertiary">Cancel</Button>
+            <Button className="min-h-11 [--button-fg:var(--eclipse)]" form={formId} isPending={saving} isDisabled={saving} type="submit">
+              {saving ? 'Saving…' : editing ? 'Save Route' : 'Create Route'}
+            </Button>
+          </>
+        }
+      >
+        <Form id={formId} aria-busy={saving} onSubmit={(event) => void saveRoute(event)}>
+          <fieldset className="min-w-0 w-full space-y-4" disabled={saving}>
+            {formError ? <ConsoleFeedback state="error" title="Couldn't save route. Your edits are still available." description={formError} /> : null}
+            <div className="grid gap-4 sm:grid-cols-[2fr_1fr]">
+              <ConsoleTextField label="Route name" isRequired value={draft.name} onChange={(value) => setDraftField('name', value)} />
+              <ConsoleTextField label="Position" description="Lower position first." type="number" value={draft.position} onChange={(value) => setDraftField('position', value)} />
+            </div>
+            {editing?.is_default ? <p className="text-sm text-foreground/80">The default route is the catch-all fallback.</p> : (
+              <ConsoleTextarea label="Model glob patterns" description="Separate patterns with new lines or commas. A route without patterns requires an explicit key binding." value={draft.patternText} onChange={(value) => setDraftField('patternText', value)} />
+            )}
+            <h3 className="text-sm font-medium">Ordered provider failover chain</h3>
+            {draft.providerIds.length === 0 ? <p className="text-sm text-foreground/80">No providers attached</p> : (
+              <ol className="divide-y divide-separator border-y border-separator">
+                {draft.providerIds.map((id, index) => (
+                  <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <span className="min-w-0 wrap-anywhere text-sm">{index + 1}. {providerName(id)}</span>
+                    <div className="flex flex-wrap gap-1">
+                      <Button aria-label={'Move ' + providerName(id) + ' up'} className="min-h-11 min-w-11" isDisabled={saving || index === 0} isIconOnly onPress={() => moveProvider(id, -1)} variant="outline">
+                        <ArrowUp aria-hidden="true" className="size-4" />
                       </Button>
-                      <Button type="button" variant="ghost" size="icon" onClick={() => moveProvider(idx, 1)}>
-                        <ArrowDown className="h-3.5 w-3.5" />
+                      <Button aria-label={'Move ' + providerName(id) + ' down'} className="min-h-11 min-w-11" isDisabled={saving || index === draft.providerIds.length - 1} isIconOnly onPress={() => moveProvider(id, 1)} variant="outline">
+                        <ArrowDown aria-hidden="true" className="size-4" />
                       </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => setProviderIds(providerIds.filter((id) => id !== pid))}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-red-500" />
+                      <Button aria-label={'Remove ' + providerName(id)} className="min-h-11 min-w-11" isDisabled={saving} isIconOnly onPress={() => editProviderSelection(id, false)} variant="danger-soft">
+                        <Trash2 aria-hidden="true" className="size-4" />
                       </Button>
                     </div>
-                  </div>
-                ))
-              )}
-            </div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {providers
-                .filter((p) => !providerIds.includes(p.id))
-                .map((p) => (
-                  <Button key={p.id} type="button" variant="outline" size="sm" onClick={() => addProviderToChain(p.id)}>
-                    <Plus className="h-3 w-3" />
-                    {p.name}
-                  </Button>
+                  </li>
                 ))}
+              </ol>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {providers.filter((provider) => !draft.providerIds.includes(provider.id)).map((provider) => (
+                <Button key={provider.id} aria-label={'Add ' + provider.name} className="h-auto min-h-11 max-w-full whitespace-normal wrap-anywhere" isDisabled={saving} onPress={() => editProviderSelection(provider.id, true)} variant="outline">
+                  <Plus aria-hidden="true" className="size-4 shrink-0" /> <span className="min-w-0 wrap-anywhere">{provider.name}</span>
+                </Button>
+              ))}
             </div>
-          </div>
-
-          <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-4">
-            <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">{editing ? 'Save Route' : 'Create Route'}</Button>
-          </div>
-        </form>
-      </Modal>
+          </fieldset>
+        </Form>
+      </ConsoleModal>
     </div>
   );
 }

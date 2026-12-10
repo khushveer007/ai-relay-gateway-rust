@@ -551,10 +551,10 @@ export default function App() {
           {signOutError ? <Alert role="alert" status="danger" className="mb-4 lg:hidden"><Alert.Indicator /><Alert.Content><Alert.Title>{signOutError}</Alert.Title></Alert.Content><NativeButton onPress={() => void handleSignOut()} isDisabled={signingOut}>Retry sign out</NativeButton></Alert> : null}
           {view === 'providers' && <ProvidersPage />}
           {view === 'keys' && <ApiKeysPage />}
+          {view === 'routes' && <RoutesPage />}
           <div className="legacy-view min-w-0">
             {view === 'overview' && <OverviewPage liveTick={liveTick} />}
             {view === 'gateway-keys' && <GatewayKeysPage />}
-            {view === 'routes' && <RoutesPage />}
             {view === 'models' && <ModelsPricingPage />}
             {view === 'rules' && <ErrorRulesPage />}
             {view === 'logs' && <LogsPage liveLogs={liveLogs} sseConnected={sseConnected} />}
