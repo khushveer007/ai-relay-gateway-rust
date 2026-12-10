@@ -22,6 +22,8 @@ type AuthState = 'checking' | 'check-error' | 'signed-out' | 'signed-in';
 type AuthNotice = 'expired' | 'signed-out' | null;
 type DrawerOpener = 'header' | 'more' | null;
 
+const legacyViews: readonly ViewId[] = ['overview', 'logs', 'analytics', 'health', 'settings', 'backup'];
+
 function isSessionResponse(value: unknown): value is { ok: true; csrf_token: string } {
   if (!value || typeof value !== 'object') return false;
   const response = value as { ok?: unknown; csrf_token?: unknown };
@@ -554,15 +556,17 @@ export default function App() {
           {view === 'routes' && <RoutesPage />}
           {view === 'gateway-keys' && <GatewayKeysPage />}
           {view === 'models' && <ModelsPricingPage />}
-          <div className="legacy-view min-w-0">
-            {view === 'overview' && <OverviewPage liveTick={liveTick} />}
-            {view === 'rules' && <ErrorRulesPage />}
-            {view === 'logs' && <LogsPage liveLogs={liveLogs} sseConnected={sseConnected} />}
-            {view === 'analytics' && <AnalyticsPage />}
-            {view === 'health' && <HealthPage />}
-            {view === 'settings' && <SettingsPage />}
-            {view === 'backup' && <BackupPage />}
-          </div>
+          {view === 'rules' && <ErrorRulesPage />}
+          {legacyViews.includes(view) ? (
+            <div className="legacy-view min-w-0">
+              {view === 'overview' && <OverviewPage liveTick={liveTick} />}
+              {view === 'logs' && <LogsPage liveLogs={liveLogs} sseConnected={sseConnected} />}
+              {view === 'analytics' && <AnalyticsPage />}
+              {view === 'health' && <HealthPage />}
+              {view === 'settings' && <SettingsPage />}
+              {view === 'backup' && <BackupPage />}
+            </div>
+          ) : null}
         </main>
 
         <nav aria-label="Mobile quick navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface pb-safe text-surface-foreground lg:hidden">

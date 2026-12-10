@@ -170,8 +170,8 @@ export function ModelsPricingPage() {
       <Tabs defaultSelectedKey="models" className="min-w-0">
         <Tabs.ListContainer>
           <Tabs.List aria-label="Models & Pricing">
-            <Tabs.Tab id="models">Models<Tabs.Indicator /></Tabs.Tab>
-            <Tabs.Tab id="pricing">Pricing<Tabs.Indicator /></Tabs.Tab>
+            <Tabs.Tab className="text-foreground data-[selected=true]:text-foreground" id="models">Models<Tabs.Indicator /></Tabs.Tab>
+            <Tabs.Tab className="text-foreground data-[selected=true]:text-foreground" id="pricing">Pricing<Tabs.Indicator /></Tabs.Tab>
           </Tabs.List>
         </Tabs.ListContainer>
         <Tabs.Panel id="models" className="min-w-0 space-y-4 pt-4">
@@ -489,10 +489,10 @@ function PricingPanel({ reloadModels }: { reloadModels: () => Promise<unknown> }
           {' '}{syncReport.observed_models.toLocaleString()} observed models and {syncReport.total_catalog_entries.toLocaleString()} catalog entries scanned.
         </p> : null}
       </section>
-      <section aria-labelledby="prices-heading" className="min-w-0 space-y-3">
+      <section aria-label="Pricing catalog" className="min-w-0 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 id="prices-heading" className="text-base font-semibold">Model prices</h2>
+            <h2 className="text-base font-semibold">Model prices</h2>
             <p className="text-sm text-foreground/80">Rates in USD per 1 million tokens. A dash indicates an unset rate.</p>
           </div>
           <div className="flex flex-wrap gap-2">
