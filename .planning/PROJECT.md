@@ -19,11 +19,12 @@ These capabilities exist in the current application and establish the migration 
 - ✓ Overview metrics, analytics and cost reporting, live and historical request logs, and provider health and circuit controls.
 - ✓ Runtime settings, admin audit history, SQLite backup, encrypted configuration export and restore, and on-demand maintenance.
 - ✓ Same-origin admin JSON and SSE with a frontend built to `web/dist` and served by the Rust gateway, including in the production container.
+- ✓ Phase 1 established the console design contract and verified the shared HeroUI foundation, sign-in, navigation, and theme switching. [Phase 1 verification](phases/01-design-foundation-sign-in-and-navigation/01-VERIFICATION.md)
 
 ### Active
 
-- [ ] Specify the console's information architecture, visual system, component patterns, screen states, and interaction and verification rules before implementation.
-- [ ] Rebuild sign-in, navigation, shared surfaces and controls, and all 12 authenticated views around the native HeroUI v3 default theme.
+- [ ] Specify each authenticated view's layout, component patterns, screen states, and interaction and verification rules before migration.
+- [ ] Rebuild all 12 authenticated views using the shared HeroUI v3 controls and default theme.
 - [ ] Preserve all existing operator workflows, page and data state, frontend business rules, and backend contracts.
 - [ ] Verify visual consistency, functional parity, accessibility, responsiveness, both themes, and the existing production build pipeline. Remove superseded UI and styling after migration.
 
@@ -36,7 +37,7 @@ These capabilities exist in the current application and establish the migration 
 ## Context
 
 - The checked-in [codebase map](codebase/ARCHITECTURE.md) documents the SPA, Rust asset embedding, admin API, and operational data flows. `web/src/App.tsx` registers 12 hash routes and owns sign-in, theme, and the authenticated `EventSource`. Each page owns its queries, forms, state, and mutations. `web/src/lib/api.ts` supplies DTOs, same-origin credentials, in-memory CSRF, and HTTP 401 handling.
-- `web/src/components/ui.tsx` implements the current local primitives, copy control, page header, and toast system. `web/src/index.css` defines a separate palette that overlaps HeroUI token names. Any short-lived compatibility styling must stay scoped to unmigrated views so it cannot override HeroUI's root or portaled surfaces. The two dashboard views render charts with Recharts, including hardcoded colors and decorative area gradients that need to be replaced with theme-aware encodings.
+- `web/src/components/console-ui.tsx` supplies the shared HeroUI components for migrated views. `web/src/components/ui.tsx` still serves legacy views, with its palette in `web/src/index.css` scoped to legacy views and notifications. The two dashboard views render charts with Recharts, including hardcoded colors and decorative area gradients that need to be replaced with theme-aware encodings.
 - Preserve React 19, TypeScript, Vite, Tailwind CSS v4, npm, and the existing `web/dist` build target. Reuse Recharts and Lucide where required by the console rather than replacing their functional behavior. Confirm stable compatible v3 package versions and peer dependencies against official documentation and the npm lockfile when implementing.
 - Official references reviewed during initialization: [HeroUI DESIGN.md](https://heroui.com/react/DESIGN.md), [Design Principles](https://heroui.com/en/docs/react/getting-started/design-principles), [Quick Start](https://heroui.com/docs/react/getting-started/quick-start), and [Dark Mode](https://heroui.com/docs/react/getting-started/dark-mode). The official `heroui-react` and `heroui-theming` skills and the HeroUI React MCP were used. Use version-matched installed component docs and theme CSS when available. Review the documented compound components before migrating them.
 
@@ -53,7 +54,7 @@ These capabilities exist in the current application and establish the migration 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
 | Adopt HeroUI v3 with its built-in light and dark theme | The user asked for a native HeroUI experience across the entire console. | Required |
-| Establish a shared design contract, then deliver coherent operator workflows | Shell and shared semantics come first. Relay configuration and operations can then be verified as complete workflows. | Planned |
+| Establish a shared design contract, then deliver coherent operator workflows | Shell and shared semantics come first. Relay configuration and operations can then be verified as complete workflows. | Foundation verified in Phase 1 |
 | Preserve page data logic and the typed API client | The working Rust gateway and its contracts are the parity baseline. | Required |
 | Finish with a full-console test on Rust-served assets | Integration and packaging regressions can survive checks against the Vite dev server alone. | Planned |
 
@@ -62,4 +63,4 @@ These capabilities exist in the current application and establish the migration 
 After each phase, reconcile active requirements against verification evidence, record new decisions, and update the description if the project has changed. At milestone close, revisit the core value, scope boundaries, and current context.
 
 ---
-*Last updated: 2026-12-10 after initialization*
+*Last updated: 2026-12-10 after Phase 1*

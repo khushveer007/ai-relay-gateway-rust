@@ -10,7 +10,7 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
 
 ## Phases
 
-- [ ] **Phase 1: Design Foundation, Sign-In and Navigation** - Specify the console and ship the HeroUI foundation and interactive shell.
+- [x] **Phase 1: Design Foundation, Sign-In and Navigation** - Specify the console and ship the HeroUI foundation and interactive shell. (completed 2026-12-10)
 - [ ] **Phase 2: Relay Configuration** - Migrate provider, key, routing, model, pricing, and error-rule workflows.
 - [ ] **Phase 3: Monitoring and Administration** - Migrate dashboards, request logs, health, settings, and backup workflows.
 - [ ] **Phase 4: Whole-Console Verification and Packaging** - Retire unused frontend code and verify parity, accessibility, and production packaging.
@@ -32,7 +32,7 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
   4. Desktop navigation, the mobile all-pages menu, and existing hash links reach all 12 views. The active indicator, browser back and forward, and skip-to-content focus work. Mobile quick access includes Overview, Analytics, Providers, and Logs.
   5. The operator can switch themes while signed out or signed in. The `gw_theme` preference survives reloads, first use follows the system preference, and portaled overlays match the selected theme.
 
-**Plans**: 3/3 plans executed
+**Plans**: 3/3 plans complete
 
 **UI hint**: yes
 
@@ -128,7 +128,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | In Progress | - |
+| 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
 | 2. Relay Configuration | v1.0 | 0/3 | Not started | - |
 | 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |

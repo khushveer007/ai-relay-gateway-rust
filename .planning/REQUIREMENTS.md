@@ -9,14 +9,14 @@
 ### Design foundation
 
 - [x] **DESIGN-01**: Every screen, including sign-in, has a GSD `UI-SPEC.md` contract before its implementation. The foundation contract covers information architecture, layout and type scales, surface and action hierarchy, component choices, responsive behavior, all view and overlay states, and browser acceptance checks. Later phases specify their page layouts, forms, tables, charts, and interactions before coding them.
-- [ ] **DESIGN-02**: Operators see HeroUI v3's default light and dark themes across the canvas, surfaces, controls, and portaled overlays. The console follows official `DESIGN.md` and design principles for semantic roles, 4px spacing, radius, elevation, typography, status, and focus, with restrained accents and no decorative gradients or blur.
-- [ ] **DESIGN-03**: Operators encounter consistent native HeroUI actions, form fields, tables, navigation overlays, dialogs, and feedback. Shared page layouts and domain components support dense scanning, progressive disclosure, semantic variants, and labeled loading, empty, error, validation, pending, and disabled states where applicable.
+- [x] **DESIGN-02**: Operators see HeroUI v3's default light and dark themes across the canvas, surfaces, controls, and portaled overlays. The console follows official `DESIGN.md` and design principles for semantic roles, 4px spacing, radius, elevation, typography, status, and focus, with restrained accents and no decorative gradients or blur.
+- [x] **DESIGN-03**: Operators encounter consistent native HeroUI actions, form fields, tables, navigation overlays, dialogs, and feedback. Shared page layouts and domain components support dense scanning, progressive disclosure, semantic variants, and labeled loading, empty, error, validation, pending, and disabled states where applicable.
 
 ### Sign-in and navigation
 
-- [ ] **SHELL-01**: An admin can sign in by keyboard or pointer, see pending and invalid-password feedback, reload a valid session, sign out, and return to sign-in on expiry through the existing session and CSRF flow.
-- [ ] **SHELL-02**: An admin can reach all 12 views by desktop navigation, the mobile all-pages menu, or an existing hash link. Mobile quick access to Overview, Analytics, Providers, and Logs, browser back and forward, the active-page indicator, and skip to content work throughout the redesign.
-- [ ] **SHELL-03**: An admin can switch light and dark themes before and after sign-in. The existing `gw_theme` preference survives reloads, and first use takes the current system preference when no saved preference exists.
+- [x] **SHELL-01**: An admin can sign in by keyboard or pointer, see pending and invalid-password feedback, reload a valid session, sign out, and return to sign-in on expiry through the existing session and CSRF flow.
+- [x] **SHELL-02**: An admin can reach all 12 views by desktop navigation, the mobile all-pages menu, or an existing hash link. Mobile quick access to Overview, Analytics, Providers, and Logs, browser back and forward, the active-page indicator, and skip to content work throughout the redesign.
+- [x] **SHELL-03**: An admin can switch light and dark themes before and after sign-in. The existing `gw_theme` preference survives reloads, and first use takes the current system preference when no saved preference exists.
 
 ### Relay configuration
 
@@ -65,11 +65,11 @@ None identified. Each existing frontend capability is in scope for this mileston
 | Requirement | Phase | Status |
 |-------------|-------|--------|
 | DESIGN-01 | Phase 1 | Complete |
-| DESIGN-02 | Phase 1 | Pending |
-| DESIGN-03 | Phase 1 | Pending |
-| SHELL-01 | Phase 1 | Pending |
-| SHELL-02 | Phase 1 | Pending |
-| SHELL-03 | Phase 1 | Pending |
+| DESIGN-02 | Phase 1 | Complete |
+| DESIGN-03 | Phase 1 | Complete |
+| SHELL-01 | Phase 1 | Complete |
+| SHELL-02 | Phase 1 | Complete |
+| SHELL-03 | Phase 1 | Complete |
 | CONF-01 | Phase 2 | Pending |
 | CONF-02 | Phase 2 | Pending |
 | CONF-03 | Phase 2 | Pending |
