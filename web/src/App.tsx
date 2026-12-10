@@ -546,12 +546,12 @@ export default function App() {
           </div>
         </header>
 
-        <main ref={mainContent} id="main-content" tabIndex={-1} aria-label={currentNav.label} className="mx-auto w-full max-w-7xl min-w-0 flex-1 p-3.5 pb-24 focus-visible:outline-none sm:p-6 sm:pb-24 lg:p-8 lg:pb-8">
+        <main ref={mainContent} id="main-content" tabIndex={-1} aria-label={currentNav.label} className="mx-auto w-full max-w-7xl min-w-0 flex-1 p-4 pb-24 focus-visible:outline-none sm:p-6 sm:pb-24 lg:p-8 lg:pb-8">
           {signingOut ? <p role="status" aria-live="polite" className="mb-4 text-sm text-muted">Signing out...</p> : null}
           {signOutError ? <Alert role="alert" status="danger" className="mb-4 lg:hidden"><Alert.Indicator /><Alert.Content><Alert.Title>{signOutError}</Alert.Title></Alert.Content><NativeButton onPress={() => void handleSignOut()} isDisabled={signingOut}>Retry sign out</NativeButton></Alert> : null}
+          {view === 'providers' && <ProvidersPage />}
           <div className="legacy-view min-w-0">
             {view === 'overview' && <OverviewPage liveTick={liveTick} />}
-            {view === 'providers' && <ProvidersPage />}
             {view === 'keys' && <ApiKeysPage />}
             {view === 'gateway-keys' && <GatewayKeysPage />}
             {view === 'routes' && <RoutesPage />}

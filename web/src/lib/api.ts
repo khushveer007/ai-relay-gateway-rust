@@ -316,10 +316,14 @@ export function setUnauthorizedHandler(fn: () => void, generation = sessionGener
   };
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+interface RequestOptions {
+  signal?: AbortSignal;
+}
+
+async function request<T>(method: string, path: string, body?: unknown, options?: RequestOptions): Promise<T> {
   const requestGeneration = sessionGeneration;
   const headers: Record<string, string> = {};
-  const init: RequestInit = { method, credentials: 'same-origin', headers };
+  const init: RequestInit = { method, credentials: 'same-origin', headers, signal: options?.signal };
   if (method !== 'GET' && method !== 'HEAD') {
     headers['content-type'] = 'application/json';
     if (csrfToken) headers['x-csrf-token'] = csrfToken;
@@ -328,6 +332,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
   const res = await fetch(`/api/admin${path}`, init);
   const text = await res.text();
+  options?.signal?.throwIfAborted();
   let data: unknown = undefined;
   let parsed = false;
   if (text.trim()) {
@@ -360,8 +365,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>('GET', path),
-  post: <T>(path: string, body?: unknown) => request<T>('POST', path, body),
-  put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body),
-  del: <T>(path: string) => request<T>('DELETE', path, {}),
+  get: <T>(path: string, options?: RequestOptions) => request<T>('GET', path, undefined, options),
+  post: <T>(path: string, body?: unknown, options?: RequestOptions) => request<T>('POST', path, body, options),
+  put: <T>(path: string, body?: unknown, options?: RequestOptions) => request<T>('PUT', path, body, options),
+  del: <T>(path: string, options?: RequestOptions) => request<T>('DELETE', path, {}, options),
 };

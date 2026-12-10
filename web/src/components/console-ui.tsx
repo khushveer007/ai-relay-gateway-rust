@@ -1,5 +1,5 @@
 import type { FormEvent, ReactNode } from 'react';
-import { useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { Moon, Sun } from 'lucide-react';
 import {
   Alert,
@@ -11,10 +11,13 @@ import {
   Form,
   Input,
   Label,
+  ListBox,
   Modal,
+  Select,
   Skeleton,
   Spinner,
   Table,
+  TextArea,
   TextField,
   Tooltip,
 } from '@heroui/react';
@@ -121,6 +124,7 @@ export interface ConsoleEmptyState {
   kind: 'empty' | 'filtered-empty';
   title: string;
   description?: string;
+  action?: ReactNode;
 }
 
 export function ConsoleDataRegion<Row>({
@@ -143,6 +147,21 @@ export function ConsoleDataRegion<Row>({
   onRetry?: () => void;
 }) {
   const hasRows = rows.length > 0;
+
+  const hintId = useId();
+  const scrollRegion = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+
+  useLayoutEffect(() => {
+    const region = scrollRegion.current;
+    if (!region) return;
+    const measure = () => setOverflows(region.scrollWidth > region.clientWidth + 1);
+    const observer = new ResizeObserver(measure);
+    observer.observe(region);
+    if (region.firstElementChild) observer.observe(region.firstElementChild);
+    measure();
+    return () => observer.disconnect();
+  }, [rows, columns, state]);
 
   if (state === 'error' && !hasRows) {
     return (
@@ -172,6 +191,7 @@ export function ConsoleDataRegion<Row>({
   return (
     <section aria-busy={state === 'loading'} className="min-w-0 space-y-3">
       {feedback ? <ConsoleFeedback {...feedback} onRetry={onRetry} /> : null}
+      {overflows ? <p id={hintId} className="text-sm text-muted">Scroll table horizontally</p> : null}
       {state === 'loading' && !hasRows ? (
         <>
         <p role="status" aria-live="polite" className="sr-only">Loading {label}.</p>
@@ -179,6 +199,8 @@ export function ConsoleDataRegion<Row>({
           <Table.ScrollContainer
             role="region"
             aria-label={label}
+            aria-describedby={overflows ? hintId : undefined}
+            ref={scrollRegion}
             tabIndex={0}
             className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
@@ -211,6 +233,8 @@ export function ConsoleDataRegion<Row>({
             <Table.ScrollContainer
               role="region"
               aria-label={label}
+              aria-describedby={overflows ? hintId : undefined}
+              ref={scrollRegion}
               tabIndex={0}
               className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
@@ -237,6 +261,7 @@ export function ConsoleDataRegion<Row>({
                         <div className="space-y-1 py-5 text-center">
                           <p className="text-sm font-medium text-foreground">{emptyState.title}</p>
                           {emptyState.description ? <p className="break-words text-sm text-muted">{emptyState.description}</p> : null}
+                          {emptyState.action ? <div className="pt-2">{emptyState.action}</div> : null}
                         </div>
                       </Table.Cell>
                     </Table.Row>
@@ -261,6 +286,9 @@ export function ConsoleTextField({
   isRequired,
   isDisabled,
   isReadOnly,
+  placeholder,
+  step,
+  min,
 }: {
   label: string;
   value: string;
@@ -271,6 +299,9 @@ export function ConsoleTextField({
   isRequired?: boolean;
   isDisabled?: boolean;
   isReadOnly?: boolean;
+  placeholder?: string;
+  step?: number | 'any';
+  min?: number;
 }) {
   return (
     <TextField
@@ -284,7 +315,71 @@ export function ConsoleTextField({
       value={value}
     >
       <Label>{label}</Label>
-      <Input className="w-full" />
+      <Input className="w-full" min={min} placeholder={placeholder} step={step} />
+      {description ? <Description className="break-words">{description}</Description> : null}
+      {error ? <FieldError>{error}</FieldError> : null}
+    </TextField>
+  );
+}
+
+export function ConsoleSelect({
+  label,
+  value,
+  options,
+  onChange,
+  isDisabled,
+}: {
+  label: string;
+  value: string;
+  options: ReadonlyArray<{ value: string; label: string }>;
+  onChange: (value: string) => void;
+  isDisabled?: boolean;
+}) {
+  return (
+    <Select
+      className="min-w-0"
+      isDisabled={isDisabled}
+      onChange={(key) => { if (typeof key === 'string') onChange(key); }}
+      value={value}
+    >
+      <Label>{label}</Label>
+      <Select.Trigger className="min-h-11 w-full">
+        <Select.Value />
+        <Select.Indicator />
+      </Select.Trigger>
+      <Select.Popover>
+        <ListBox>
+          {options.map((option) => (
+            <ListBox.Item id={option.value} key={option.value} textValue={option.label}>
+              <Label>{option.label}</Label>
+              <ListBox.ItemIndicator />
+            </ListBox.Item>
+          ))}
+        </ListBox>
+      </Select.Popover>
+    </Select>
+  );
+}
+
+export function ConsoleTextarea({
+  label,
+  value,
+  onChange,
+  description,
+  isRequired,
+  error,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  description?: string;
+  isRequired?: boolean;
+  error?: string;
+}) {
+  return (
+    <TextField className="min-w-0" isInvalid={Boolean(error)} isRequired={isRequired} onChange={onChange} value={value}>
+      <Label>{label}</Label>
+      <TextArea autoComplete="off" className="w-full font-mono" rows={3} spellCheck={false} />
       {description ? <Description className="break-words">{description}</Description> : null}
       {error ? <FieldError>{error}</FieldError> : null}
     </TextField>
@@ -344,7 +439,7 @@ export function ConsoleModal({
   closeLabel = 'Close dialog',
   dismissable = true,
 }: {
-  trigger: ReactNode;
+  trigger?: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -355,8 +450,8 @@ export function ConsoleModal({
 }) {
   return (
     <Modal.Root isOpen={open} onOpenChange={onOpenChange}>
-      <Modal.Trigger>{trigger}</Modal.Trigger>
-      <Modal.Backdrop isDismissable={dismissable}>
+      {trigger ? <Modal.Trigger>{trigger}</Modal.Trigger> : null}
+      <Modal.Backdrop isDismissable={dismissable} isKeyboardDismissDisabled={!dismissable}>
         <Modal.Container scroll="inside" size="lg">
           <Modal.Dialog>
             <Modal.CloseTrigger aria-label={closeLabel} />
@@ -386,7 +481,7 @@ export function ConsoleConfirmDialog({
   isPending = false,
   onConfirm,
 }: {
-  trigger: ReactNode;
+  trigger?: ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
@@ -397,7 +492,7 @@ export function ConsoleConfirmDialog({
   cancelLabel?: string;
   errorMessage?: string;
   isPending?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState('');
@@ -423,7 +518,7 @@ export function ConsoleConfirmDialog({
 
   return (
     <AlertDialog.Root isOpen={open} onOpenChange={closeWhenAllowed}>
-      <AlertDialog.Trigger>{trigger}</AlertDialog.Trigger>
+      {trigger ? <AlertDialog.Trigger>{trigger}</AlertDialog.Trigger> : null}
       <AlertDialog.Backdrop isDismissable={false} isKeyboardDismissDisabled>
         <AlertDialog.Container>
           <AlertDialog.Dialog>
@@ -445,7 +540,7 @@ export function ConsoleConfirmDialog({
               ) : null}
             </AlertDialog.Body>
             <AlertDialog.Footer>
-              <Button isDisabled={confirmPending} slot="close" variant="tertiary">
+              <Button autoFocus isDisabled={confirmPending} slot="close" variant="tertiary">
                 {cancelLabel}
               </Button>
               <Button isDisabled={confirmPending} isPending={confirmPending} onPress={() => void confirm()} variant="danger">
@@ -467,16 +562,22 @@ export interface ConsoleAction {
 
 export function ConsoleActionsMenu({
   label = 'Actions',
+  accessibleLabel,
+  isDisabled,
+  triggerRef,
   actions,
   onAction,
 }: {
   label?: string;
+  accessibleLabel?: string;
+  isDisabled?: boolean;
+  triggerRef?: React.Ref<HTMLButtonElement>;
   actions: ConsoleAction[];
   onAction: (id: string) => void;
 }) {
   return (
     <Dropdown>
-      <Button variant="outline">{label}</Button>
+      <Button className="min-h-11" aria-label={accessibleLabel} isDisabled={isDisabled} ref={triggerRef} variant="outline">{label}</Button>
       <Dropdown.Popover>
         <Dropdown.Menu onAction={(key) => onAction(String(key))}>
           {actions.map((action) => (

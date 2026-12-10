@@ -1,15 +1,6 @@
-import { useEffect, useState } from 'react';
-import {
-  CheckCircle2,
-  Download,
-  Edit3,
-  Plus,
-  RefreshCw,
-  Server,
-  Trash2,
-  Wallet,
-  Wifi,
-} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Button, Checkbox, Chip, Label } from '@heroui/react';
 import {
   api,
   type BalanceMode,
@@ -21,18 +12,16 @@ import {
 } from '@/lib/api';
 import { fmtMs } from '@/lib/format';
 import {
-  Badge,
-  Button,
-  Card,
-  Field,
-  Input,
-  Modal,
-  PageHeader,
-  Select,
-  StatusBadge,
-  Textarea,
-  useToast,
-} from '@/components/ui';
+  ConsoleActionsMenu,
+  ConsoleDataRegion,
+  ConsoleFeedback,
+  ConsoleForm,
+  ConsoleModal,
+  ConsolePageHeader,
+  ConsoleSelect,
+  ConsoleTextField,
+  type ConsoleTableColumn,
+} from '@/components/console-ui';
 
 const ALL_FORMATS: WireFormat[] = [
   'anthropic',
@@ -157,83 +146,88 @@ function parseKeyValueLines(text: string, sep: '=' | ':'): Record<string, string
   return out;
 }
 
+const PROVIDER_TYPES = [
+  { value: 'relay', label: 'Third-party relay' },
+  { value: 'openai', label: 'OpenAI compatible' },
+  { value: 'anthropic', label: 'Anthropic compatible' },
+  { value: 'openai-responses', label: 'OpenAI Responses' },
+  { value: 'custom', label: 'Custom' },
+];
+
 export function ProvidersPage() {
-  const { toast } = useToast();
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [listError, setListError] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<ProviderDTO | null>(null);
-  const [form, setForm] = useState<ProviderFormState>(emptyForm());
+  const [form, setForm] = useState<ProviderFormState>(emptyForm);
   const [saving, setSaving] = useState(false);
-  const [testingConn, setTestingConn] = useState(false);
-  const [connResult, setConnResult] = useState<string | null>(null);
+  const [formError, setFormError] = useState('');
+  const [notice, setNotice] = useState('');
+  const listRequest = useRef<AbortController | null>(null);
+  const lifetime = useRef(0);
+  const saveOperation = useRef<symbol | null>(null);
+  const opener = useRef<HTMLElement | null>(null);
 
-  const load = async () => {
-    setLoading(true);
+  const load = useCallback(async () => {
+    listRequest.current?.abort();
+    const request = new AbortController();
+    listRequest.current = request;
+    setListState('loading');
     try {
-      const res = await api.get<{ providers: ProviderDTO[] }>('/providers');
-      setProviders(res.providers);
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    } finally {
-      setLoading(false);
+      const result = await api.get<{ providers: ProviderDTO[] }>('/providers', { signal: request.signal });
+      if (request.signal.aborted) return;
+      setProviders(result.providers);
+      setListState('ready');
+      return result.providers;
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setListError((error as Error).message);
+      setListState('error');
     }
-  };
+  }, []);
 
   useEffect(() => {
     void load();
-  }, []);
+    return () => {
+      lifetime.current += 1;
+      listRequest.current?.abort();
+    };
+  }, [load]);
 
-  const openCreate = () => {
-    setEditing(null);
+  const update = <K extends keyof ProviderFormState>(field: K, value: ProviderFormState[K]) => {
+    setForm((current) => ({ ...current, [field]: value }));
+  };
+
+  const openForm = (provider: ProviderDTO | null, element: Element | null) => {
+    opener.current = element instanceof HTMLElement ? element : null;
+    setEditing(provider);
+    setForm(provider ? formFromProvider(provider) : emptyForm());
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const closeForm = () => {
+    setModalOpen(false);
     setForm(emptyForm());
-    setConnResult(null);
-    setModalOpen(true);
+    requestAnimationFrame(() => opener.current?.focus());
   };
 
-  const openEdit = (p: ProviderDTO) => {
-    setEditing(p);
-    setForm(formFromProvider(p));
-    setConnResult(null);
-    setModalOpen(true);
-  };
-
-  const toggleFormat = (fmt: WireFormat) => {
-    setForm((prev) => {
-      const has = prev.formats.includes(fmt);
-      const next = has ? prev.formats.filter((f) => f !== fmt) : [...prev.formats, fmt];
-      return { ...prev, formats: next.length ? next : prev.formats };
+  const toggleFormat = (format: WireFormat, selected: boolean) => {
+    setForm((current) => {
+      const formats = selected ? [...current.formats, format] : current.formats.filter((item) => item !== format);
+      return formats.length ? { ...current, formats } : current;
     });
   };
 
-  const handleTestConnection = async () => {
-    setTestingConn(true);
-    setConnResult(null);
-    try {
-      const res = await api.post<{ ok: boolean; count?: number; ms: number; status?: number; message?: string }>(
-        '/providers/test-connection',
-        {
-          base_url: form.base_url,
-          extra_headers: parseKeyValueLines(form.extra_headers_text, ':'),
-          keys: form.keys || undefined,
-          provider_id: editing?.id,
-        },
-      );
-      if (res.ok) {
-        setConnResult(`Connected! Found ${res.count ?? 0} models in ${res.ms}ms`);
-      } else {
-        setConnResult(`Failed (${res.status ? `HTTP ${res.status}` : 'network'}): ${res.message}`);
-      }
-    } catch (e) {
-      setConnResult(`Error: ${(e as Error).message}`);
-    } finally {
-      setTestingConn(false);
-    }
-  };
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSave = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saveOperation.current) return;
+    const generation = lifetime.current;
+    const operation = Symbol();
+    saveOperation.current = operation;
     setSaving(true);
+    setFormError('');
     try {
       const payload = {
         name: form.name,
@@ -264,434 +258,152 @@ export function ProvidersPage() {
         ...(editing ? {} : { keys: form.keys, alias_prefix: form.alias_prefix || undefined }),
       };
 
-      if (editing) {
-        await api.put(`/providers/${editing.id}`, payload);
-        toast(`Updated provider "${form.name}"`, 'success');
-      } else {
-        await api.post('/providers', payload);
-        toast(`Created provider "${form.name}"`, 'success');
+      if (editing) await api.put('/providers/' + editing.id, payload);
+      else await api.post<{ id: number }>('/providers', payload);
+      if (generation !== lifetime.current || saveOperation.current !== operation) return;
+
+      setNotice(editing ? 'Provider updated.' : 'Provider created.');
+      closeForm();
+      await load();
+    } catch (error) {
+      if (generation === lifetime.current && saveOperation.current === operation) {
+        setFormError((error as Error).message);
       }
-      setModalOpen(false);
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
     } finally {
-      setSaving(false);
+      if (generation === lifetime.current && saveOperation.current === operation) {
+        saveOperation.current = null;
+        setSaving(false);
+      }
     }
   };
 
-  const toggleEnabled = async (p: ProviderDTO) => {
+  const fetchModels = async (provider: ProviderDTO) => {
+    const generation = lifetime.current;
     try {
-      await api.put(`/providers/${p.id}`, { enabled: !p.enabled });
-      toast(`${p.name} ${p.enabled ? 'disabled' : 'enabled'}`, 'success');
+      const result = await api.post<{ models: string[] }>('/providers/' + provider.id + '/fetch-models');
+      if (generation !== lifetime.current) return;
+      setNotice('Fetched ' + result.models.length + ' models for ' + provider.name + '.');
       await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
+    } catch (error) {
+      if (generation === lifetime.current) setNotice((error as Error).message);
     }
   };
 
-  const fetchModels = async (p: ProviderDTO) => {
-    try {
-      const res = await api.post<{ models: string[] }>(`/providers/${p.id}/fetch-models`);
-      toast(`Fetched ${res.models.length} models for ${p.name}`, 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
-  };
-
-  const checkBalances = async (p: ProviderDTO) => {
-    try {
-      const res = await api.post<{ results: Array<{ balance: number | null }> }>(
-        `/providers/${p.id}/check-balances`,
-      );
-      toast(`Checked ${res.results.length} key balances on ${p.name}`, 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
-  };
-
-  const removeProvider = async (p: ProviderDTO) => {
-    if (!confirm(`Delete provider "${p.name}" and all its API keys?`)) return;
-    try {
-      await api.del(`/providers/${p.id}`);
-      toast(`Deleted provider "${p.name}"`, 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
-  };
+  const columns: ConsoleTableColumn<ProviderDTO>[] = [
+    { key: 'provider', label: 'Provider', isRowHeader: true, render: (provider) => (
+      <div className="w-48 space-y-1 wrap-anywhere">
+        <p className="font-semibold">{provider.name}</p>
+        <p className="text-sm text-muted">
+          {PROVIDER_TYPES.find((type) => type.value === provider.provider_type)?.label ?? provider.provider_type}
+        </p>
+        <p className="font-mono text-sm text-muted">{provider.base_url}</p>
+      </div>
+    ) },
+    { key: 'status', label: 'Status', render: (provider) => (
+      <Chip color={provider.enabled ? 'success' : 'default'} variant="soft">
+        {provider.enabled ? 'Enabled' : 'Disabled'}
+      </Chip>
+    ) },
+    { key: 'configuration', label: 'Configuration', render: (provider) => (
+      <div className="w-52 space-y-1 text-sm">
+        <p>{provider.key_strategy} · {provider.protocol_mode}</p>
+        <p className="wrap-anywhere font-mono text-muted">{provider.formats.join(', ')}</p>
+      </div>
+    ) },
+    { key: 'activity', label: 'Activity', render: (provider) => (
+      <div className="w-36 text-sm tabular-nums">
+        <p>{provider.keys.filter((key) => key.status === 'active').length} of {provider.keys.length} keys active</p>
+        <p>{provider.models.length} models · {fmtMs(provider.timeout_ms)}</p>
+      </div>
+    ) },
+    { key: 'actions', label: 'Actions', render: (provider) => (
+      <div className="flex gap-2">
+        <Button className="min-h-11" onPress={() => void fetchModels(provider)} variant="outline">Models</Button>
+        <ConsoleActionsMenu
+          accessibleLabel={'More actions for ' + provider.name}
+          actions={[{ id: 'edit', label: 'Edit' }]}
+          label="More"
+          onAction={() => openForm(provider, document.activeElement as HTMLElement)}
+        />
+      </div>
+    ) },
+  ];
 
   return (
-    <div>
-      <PageHeader
+    <div className="space-y-4">
+      <ConsolePageHeader
         title="Providers"
-        description="Configure upstream AI providers, relays, model mappings, timeouts, circuit breakers, and key strategies."
+        description="Configure upstream connections, model mappings, and key selection."
         actions={
           <>
-            <Button variant="outline" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
-            </Button>
-            <Button onClick={openCreate}>
-              <Plus className="h-4 w-4" />
-              Add Provider
-            </Button>
+            <Button className="min-h-11" onPress={() => void load()} variant="outline">Refresh</Button>
+            <Button className="min-h-11" onPress={(event) => openForm(null, event.target)}>Add Provider</Button>
           </>
         }
       />
-
-      {providers.length === 0 ? (
-        <Card className="p-10 text-center">
-          <Server className="mx-auto h-10 w-10 text-[var(--muted)]" />
-          <h3 className="mt-3 text-base font-semibold">No providers yet</h3>
-          <p className="mt-1 text-sm text-[var(--muted)]">
-            Add an OpenAI, Anthropic, Responses API, or third-party relay provider to start routing traffic.
-          </p>
-          <Button className="mt-4" onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Add First Provider
-          </Button>
-        </Card>
-      ) : (
-        <div className="space-y-4">
-          {providers.map((p) => {
-            const activeKeys = p.keys.filter((k) => k.status === 'active').length;
-            return (
-              <Card key={p.id} className="p-5">
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-base font-semibold">{p.name}</h3>
-                      <StatusBadge status={p.enabled ? 'active' : 'disabled'} />
-                      {p.circuit && p.circuit.state !== 'closed' && (
-                        <StatusBadge status={`circuit:${p.circuit.state}`} />
-                      )}
-                      <Badge tone="info">{p.key_strategy}</Badge>
-                      {p.protocol_mode === 'translate' && <Badge tone="warning">translate</Badge>}
-                      {p.model_allowlist && <Badge tone="neutral">allowlist</Badge>}
-                    </div>
-                    <div className="mt-1 font-mono text-xs text-[var(--muted)] truncate">{p.base_url}</div>
-                    <div className="mt-3 flex flex-wrap gap-2 text-xs text-[var(--muted)]">
-                      <span>Formats: {p.formats.join(', ')}</span>
-                      <span>·</span>
-                      <span>
-                        Keys: <strong className="text-[var(--fg)]">{activeKeys}</strong>/{p.keys.length} active
-                      </span>
-                      <span>·</span>
-                      <span>Models: {p.models.length}</span>
-                      <span>·</span>
-                      <span>Timeout: {fmtMs(p.timeout_ms)}</span>
-                      {p.routes.length > 0 && (
-                        <>
-                          <span>·</span>
-                          <span>Routes: {p.routes.join(', ')}</span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button variant="outline" size="sm" onClick={() => void fetchModels(p)}>
-                      <Download className="h-3.5 w-3.5" />
-                      Models
-                    </Button>
-                    {p.balance_mode !== 'none' && (
-                      <Button variant="outline" size="sm" onClick={() => void checkBalances(p)}>
-                        <Wallet className="h-3.5 w-3.5" />
-                        Balances
-                      </Button>
-                    )}
-                    <Button variant="outline" size="sm" onClick={() => void toggleEnabled(p)}>
-                      {p.enabled ? 'Disable' : 'Enable'}
-                    </Button>
-                    <Button variant="outline" size="sm" onClick={() => openEdit(p)}>
-                      <Edit3 className="h-3.5 w-3.5" />
-                      Edit
-                    </Button>
-                    <Button variant="ghost" size="icon" onClick={() => void removeProvider(p)} aria-label="Delete">
-                      <Trash2 className="h-4 w-4 text-red-500" />
-                    </Button>
-                  </div>
-                </div>
-              </Card>
-            );
-          })}
-        </div>
-      )}
-
-      <Modal
+      {notice ? <p className="wrap-anywhere text-sm" role="status">{notice}</p> : null}
+      <ConsoleDataRegion
+        label="Providers"
+        state={listState}
+        columns={columns}
+        rows={providers}
+        rowKey={(provider) => provider.id}
+        emptyState={{
+          kind: 'empty',
+          title: 'No providers yet',
+          description: 'Add an upstream provider to start routing traffic.',
+          action: <Button onPress={(event) => openForm(null, event.target)} variant="outline">Add First Provider</Button>,
+        }}
+        statusMessage={listState === 'error' ? listError : undefined}
+        onRetry={() => void load()}
+      />
+      <ConsoleModal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
-        title={editing ? `Edit Provider — ${editing.name}` : 'Add Provider'}
-        maxWidth="max-w-3xl"
+        onOpenChange={(open) => { if (!open && !saveOperation.current) closeForm(); }}
+        dismissable={!saving}
+        title={editing ? 'Edit provider' : 'Add Provider'}
       >
-        <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="Provider Name">
-              <Input
-                required
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="e.g. anthropic-main or relay-sg"
-              />
-            </Field>
-            <Field label="Provider Type">
-              <Select
-                value={form.provider_type}
-                onChange={(e) => setForm({ ...form, provider_type: e.target.value })}
-              >
-                <option value="relay">Third-Party Relay</option>
-                <option value="openai">OpenAI Compatible</option>
-                <option value="anthropic">Anthropic Compatible</option>
-                <option value="openai-responses">OpenAI Responses</option>
-                <option value="custom">Custom</option>
-              </Select>
-            </Field>
-          </div>
-
-          <Field label="Upstream Base URL" hint="Accepts base URL with or without trailing /v1. Protected by SSRF validation.">
-            <div className="flex gap-2">
-              <Input
-                required
-                value={form.base_url}
-                onChange={(e) => setForm({ ...form, base_url: e.target.value })}
-                placeholder="https://api.openai.com/v1"
-              />
-              <Button type="button" variant="outline" onClick={handleTestConnection} disabled={testingConn || !form.base_url}>
-                <Wifi className="h-4 w-4" />
-                {testingConn ? 'Testing…' : 'Test'}
-              </Button>
+        <ConsoleForm
+          onSubmit={(event) => void handleSave(event)}
+          submitLabel={editing ? 'Save Changes' : 'Create Provider'}
+          isPending={saving}
+          cancelAction={<Button isDisabled={saving} onPress={closeForm} variant="tertiary">Cancel</Button>}
+        >
+          {formError ? <ConsoleFeedback state="error" title="Couldn't save provider. Your edits are still available." description={formError} /> : null}
+          <ConsoleTextField label="Provider name" isRequired value={form.name} onChange={(value) => update('name', value)} />
+          <ConsoleSelect
+            label="Provider type"
+            options={PROVIDER_TYPES}
+            value={form.provider_type}
+            onChange={(value) => update('provider_type', value)}
+          />
+          <ConsoleTextField
+            label="Upstream base URL"
+            description="Use the upstream base URL, with or without a trailing /v1."
+            isRequired
+            type="url"
+            value={form.base_url}
+            onChange={(value) => update('base_url', value)}
+          />
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-semibold">Wire formats</legend>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {ALL_FORMATS.map((format) => (
+                <Checkbox
+                  className="min-h-11"
+                  isDisabled={form.formats.length === 1 && form.formats.includes(format)}
+                  isSelected={form.formats.includes(format)}
+                  key={format}
+                  onChange={(selected) => toggleFormat(format, selected)}
+                >
+                  <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                  <Checkbox.Content><Label className="font-mono">{format}</Label></Checkbox.Content>
+                </Checkbox>
+              ))}
             </div>
-            {connResult && (
-              <div className="mt-1 flex items-center gap-1.5 text-xs text-[var(--muted)]">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {connResult}
-              </div>
-            )}
-          </Field>
-
-          {!editing && (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <Field label="Initial API Keys" hint="One per line or comma-separated. Encrypted with AES-256-GCM at rest.">
-                  <Textarea
-                    rows={3}
-                    value={form.keys}
-                    onChange={(e) => setForm({ ...form, keys: e.target.value })}
-                    placeholder="sk-..."
-                    className="font-mono text-xs"
-                  />
-                </Field>
-              </div>
-              <Field label="Alias Prefix (optional)">
-                <Input
-                  value={form.alias_prefix}
-                  onChange={(e) => setForm({ ...form, alias_prefix: e.target.value })}
-                  placeholder="acct"
-                />
-              </Field>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <Field label="Wire Formats">
-              <div className="flex flex-wrap gap-2 pt-1">
-                {ALL_FORMATS.map((fmt) => (
-                  <button
-                    key={fmt}
-                    type="button"
-                    onClick={() => toggleFormat(fmt)}
-                    className={`rounded-md border px-2 py-1 text-xs cursor-pointer ${
-                      form.formats.includes(fmt)
-                        ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--accent)] font-medium'
-                        : 'border-[var(--border)] text-[var(--muted)]'
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                ))}
-              </div>
-            </Field>
-            <Field label="Key Selection Strategy">
-              <Select
-                value={form.key_strategy}
-                onChange={(e) => setForm({ ...form, key_strategy: e.target.value as KeyStrategy })}
-              >
-                <option value="sequential">Sequential (drain #1 first)</option>
-                <option value="round_robin">Round-Robin</option>
-                <option value="weighted">Weighted</option>
-              </Select>
-            </Field>
-            <Field label="Protocol Mode">
-              <Select
-                value={form.protocol_mode}
-                onChange={(e) => setForm({ ...form, protocol_mode: e.target.value as ProtocolMode })}
-              >
-                <option value="passthrough">Passthrough (recommended)</option>
-                <option value="translate">Translate (OpenAI ↔ Anthropic)</option>
-              </Select>
-            </Field>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Field label="Model Mapping (client=upstream per line)" hint="Supports exact names and globs (* and ?).">
-              <Textarea
-                rows={3}
-                value={form.model_map_text}
-                onChange={(e) => setForm({ ...form, model_map_text: e.target.value })}
-                placeholder="claude-3-7-sonnet-*=claude-3-7-sonnet-20250219"
-                className="font-mono text-xs"
-              />
-            </Field>
-            <Field label="Custom HTTP Headers (Name: Value per line)">
-              <Textarea
-                rows={3}
-                value={form.extra_headers_text}
-                onChange={(e) => setForm({ ...form, extra_headers_text: e.target.value })}
-                placeholder="X-Custom-Header: value"
-                className="font-mono text-xs"
-              />
-            </Field>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <Field label="Timeout (ms)">
-              <Input type="number" value={form.timeout_ms} onChange={(e) => setForm({ ...form, timeout_ms: e.target.value })} />
-            </Field>
-            <Field label="Stream Idle (ms)">
-              <Input
-                type="number"
-                value={form.stream_idle_timeout_ms}
-                onChange={(e) => setForm({ ...form, stream_idle_timeout_ms: e.target.value })}
-              />
-            </Field>
-            <Field label="Max Concurrency">
-              <Input
-                type="number"
-                value={form.max_concurrency}
-                onChange={(e) => setForm({ ...form, max_concurrency: e.target.value })}
-              />
-            </Field>
-            <Field label="CB Threshold">
-              <Input
-                type="number"
-                value={form.cb_failure_threshold}
-                onChange={(e) => setForm({ ...form, cb_failure_threshold: e.target.value })}
-              />
-            </Field>
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <Field label="Balance Mode">
-              <Select
-                value={form.balance_mode}
-                onChange={(e) => setForm({ ...form, balance_mode: e.target.value as BalanceMode })}
-              >
-                <option value="standard">Standard OpenAI/new-api</option>
-                <option value="custom">Custom JSON Endpoint</option>
-                <option value="none">None</option>
-              </Select>
-            </Field>
-            <Field label="Recheck Mode">
-              <Select
-                value={form.recheck_mode}
-                onChange={(e) => setForm({ ...form, recheck_mode: e.target.value as RecheckMode })}
-              >
-                <option value="auto">Auto (balance → 1-token test)</option>
-                <option value="balance">Balance Only</option>
-                <option value="manual">Manual Only</option>
-              </Select>
-            </Field>
-            <Field label="Test Model">
-              <Input
-                value={form.test_model}
-                onChange={(e) => setForm({ ...form, test_model: e.target.value })}
-                placeholder="gpt-4o-mini"
-              />
-            </Field>
-          </div>
-
-          {form.balance_mode === 'custom' && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <Field label="Balance Path">
-                <Input
-                  value={form.balance_path}
-                  onChange={(e) => setForm({ ...form, balance_path: e.target.value })}
-                  placeholder="/api/usage/token"
-                />
-              </Field>
-              <Field label="JSON Field Path">
-                <Input
-                  value={form.balance_field}
-                  onChange={(e) => setForm({ ...form, balance_field: e.target.value })}
-                  placeholder="data.total_available"
-                />
-              </Field>
-              <Field label="Divisor">
-                <Input
-                  value={form.balance_divisor}
-                  onChange={(e) => setForm({ ...form, balance_divisor: e.target.value })}
-                  placeholder="500000"
-                />
-              </Field>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Auto-Drop HTTP Status Codes" hint="Optional: drop key permanently on e.g. 401,403">
-              <Input
-                value={form.drop_codes}
-                onChange={(e) => setForm({ ...form, drop_codes: e.target.value })}
-                placeholder="403"
-              />
-            </Field>
-            <Field label="Auto-Drop Body Substring (optional)">
-              <Input
-                value={form.drop_message}
-                onChange={(e) => setForm({ ...form, drop_message: e.target.value })}
-                placeholder="account suspended"
-              />
-            </Field>
-          </div>
-
-          <div className="flex flex-wrap gap-6 pt-1 text-sm">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={form.model_allowlist}
-                onChange={(e) => setForm({ ...form, model_allowlist: e.target.checked })}
-              />
-              Strict Model Allowlist
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={form.parse_usage}
-                onChange={(e) => setForm({ ...form, parse_usage: e.target.checked })}
-              />
-              Parse Token Usage
-            </label>
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={form.enabled}
-                onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
-              />
-              Enabled
-            </label>
-          </div>
-
-          <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-4">
-            <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={saving}>
-              {saving ? 'Saving…' : editing ? 'Save Changes' : 'Create Provider'}
-            </Button>
-          </div>
-        </form>
-      </Modal>
+          </fieldset>
+        </ConsoleForm>
+      </ConsoleModal>
     </div>
   );
 }
