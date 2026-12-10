@@ -23,8 +23,8 @@
 - [x] **CONF-01**: An admin can create, edit, enable, disable, and delete providers through the existing workflows, retaining all wire formats, protocol and key strategy, model mapping and allowlist, balance and recovery, timeouts, concurrency and circuit controls, usage, headers, drop rules, and initial key options.
 - [x] **CONF-02**: An admin can test a provider connection from its form, fetch available models, and check provider balances with the existing responses and status feedback.
 - [x] **CONF-03**: An admin can filter upstream keys by provider and status, bulk-add keys with duplicate feedback, edit alias, priority, weight and concurrency, activate or disable keys, test, check balances, recheck, and delete them. Existing key hints, runtime status, and secret handling are preserved.
-- [ ] **CONF-04**: An admin can inspect and create, edit, or delete routes where supported. They can set model patterns and route position and add, reorder and remove providers from the failover chain using a keyboard. Default-route restrictions and route precedence are preserved.
-- [ ] **CONF-05**: An admin can create, edit, disable, and revoke gateway keys with optional route binding, rate and concurrency limits. The generated secret remains a one-time reveal with a copy action. Prefix, status, last use, and Claude Code, Codex, OpenAI SDK and OpenCode examples remain available.
+- [x] **CONF-04**: An admin can inspect and create, edit, or delete routes where supported. They can set model patterns and route position and add, reorder and remove providers from the failover chain using a keyboard. Default-route restrictions and route precedence are preserved.
+- [x] **CONF-05**: An admin can create, edit, disable, and revoke gateway keys with optional route binding, rate and concurrency limits. The generated secret remains a one-time reveal with a copy action. Prefix, status, last use, and Claude Code, Codex, OpenAI SDK and OpenCode examples remain available.
 - [ ] **CONF-06**: An admin can browse and search discovered models, see provider availability and active mappings, and inspect observed upstream model price matches and candidates.
 - [ ] **CONF-07**: An admin can browse catalog, override, and effective pricing, including base and long-context tiers, sync LiteLLM or OpenRouter with the existing options, and save supported manual price overrides using USD per million tokens.
 - [ ] **CONF-08**: An admin can inspect explicit and provider drop-list rules, create, edit, enable, disable and delete explicit global or provider-scoped rules, and test error classification with existing check inputs and results.
@@ -73,8 +73,8 @@ None identified. Each existing frontend capability is in scope for this mileston
 | CONF-01 | Phase 2 | Complete |
 | CONF-02 | Phase 2 | Complete |
 | CONF-03 | Phase 2 | Complete |
-| CONF-04 | Phase 2 | Pending |
-| CONF-05 | Phase 2 | Pending |
+| CONF-04 | Phase 2 | Complete |
+| CONF-05 | Phase 2 | Complete |
 | CONF-06 | Phase 2 | Pending |
 | CONF-07 | Phase 2 | Pending |
 | CONF-08 | Phase 2 | Pending |
