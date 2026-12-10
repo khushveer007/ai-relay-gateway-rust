@@ -317,10 +317,10 @@ Use HeroUI v3's CSS-driven default themes and compound component APIs. The selec
 |---|---|---|
 | A1 | [ASSUMED] The selected packages will integrate cleanly with the current Vite build and existing `manualChunks` after the dependency install. | Compile the exact imports, run a clean build, and open the built console in the browser before building the shell. Lock-only resolution and released declarations establish the peer and API starting point. [VERIFIED: web/vite.config.ts:22-32] `manualChunks`. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-- Select a Rust-capable runner or Docker host for embedded acceptance. The tested development fallback allows frontend checks while that fixture is arranged. [VERIFIED: command -v cargo/rustc and docker info, scratch preview probe]
-- Verify the packaged drawer's final focus behavior with two controlled openers, animation, and reduced motion. Treat the focus handoff as an acceptance test. [CITED: heroui.com/docs/react/components/drawer] [VERIFIED: .planning/phases/01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md:129-130] `Track the actual opener (header or More).`
+- **RESOLVED — Embedded acceptance:** Build the current checkout on a Rust-capable runner after building the frontend. Use the existing Docker runtime build on an authorized Docker host if a native runner is unavailable. Both paths require a running isolated gateway and a byte check of the served assets. Use the tested preview for development while arranging the fixture and record missing runner access as an execution blocker if neither build path is available. [VERIFIED: command -v cargo/rustc and docker info, scratch preview probe]
+- **RESOLVED — Drawer focus:** Track the actual opener and let the native drawer finish releasing focus before applying the route or resize destination. Verify both openers, dismissal and route outcomes, and reduced motion against the installed drawer in browser acceptance. [CITED: heroui.com/docs/react/components/drawer] [VERIFIED: .planning/phases/01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md:129-130] `Track the actual opener (header or More).`
 
 ## Sources
 

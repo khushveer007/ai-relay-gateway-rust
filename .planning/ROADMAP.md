@@ -37,9 +37,14 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
 **UI hint**: yes
 
 Plans:
-- [ ] 01-01: Make the official `https://heroui.com/react/DESIGN.md` concretely available to implementation agents by vendoring its contents without paraphrase to repository-root `DESIGN.md`, then add a concise pointer to that file in root `AGENTS.md` while preserving its existing guidance. Link to `DESIGN.md` and require reading it in the relevant `UI-SPEC.md` files. Run `/gsd-ui-phase 1` and review its `UI-SPEC.md` before code. Use the official guidance to specify information architecture, density, type and surface hierarchy, native components, responsive layouts, state and focus behavior, and browser checks. Define what the later per-view contracts must cover.
-- [ ] 01-02: With the spec accepted, set up compatible HeroUI v3 packages and the default themes. Establish native HeroUI compositions for controls, forms, tables, dialogs, and feedback. Scope temporary legacy styles to unmigrated views and keep them off HeroUI overlays. Use `web/package.json`, `web/src/main.tsx`, `web/src/index.css`, and `web/src/components/ui.tsx` as the migration entry points.
-- [ ] 01-03: Rebuild interactive sign-in and the shell in `web/src/App.tsx` using the shared foundation. Preserve `web/src/lib/api.ts` session and CSRF behavior, hash links, theme preference, and the authenticated `EventSource`. Check keyboard focus and mobile navigation on the local gateway. This plan wires navigation to the existing views. Their redesigns are assigned in Phases 2 and 3.
+**Wave 1**
+- [ ] 01-01: Verify the vendored HeroUI guide, its pointers in `AGENTS.md` and the approved UI spec, and the contract checklist for the 12 views in Phases 2 and 3.
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 01-02: Review the pinned HeroUI v3 packages before installing them. Establish the default themes and shared native compositions for controls, forms, tables, dialogs, and feedback. Scope legacy styles to their remaining consumers.
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 01-03: Rebuild sign-in and navigation using the shared foundation. Preserve the existing session, CSRF, hash routes, theme preference, view workflows, and authenticated live stream. Verify the new shell in a browser against the current embedded console on an isolated gateway.
 
 ### Phase 2: Relay Configuration
 
@@ -123,7 +128,7 @@ Plans:
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 1. Design Foundation, Sign-In and Navigation | v1.0 | 0/3 | Not started | - |
+| 1. Design Foundation, Sign-In and Navigation | v1.0 | 0/3 | Planned | - |
 | 2. Relay Configuration | v1.0 | 0/3 | Not started | - |
 | 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |
