@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Box, CloudDownload, Coins, Plus, RefreshCw } from 'lucide-react';
+import { Button, Tabs } from '@heroui/react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { CloudDownload, Coins, Plus, RefreshCw } from 'lucide-react';
 import {
   api,
   type ModelPriceResolutionDTO,
@@ -9,15 +10,182 @@ import {
 import { fmtRelative } from '@/lib/format';
 import {
   Badge,
-  Button,
+  Button as LegacyButton,
   Card,
   Field,
   Input,
   Modal,
-  PageHeader,
   Select,
   useToast,
 } from '@/components/ui';
+
+import { ConsoleDataRegion, ConsoleFeedback, ConsolePageHeader, ConsoleTextField, type ConsoleTableColumn } from '@/components/console-ui';
+
+interface ModelPriceResolutionPageDTO {
+  models: ModelPriceResolutionDTO[];
+  next_after: string | null;
+}
+
+type CatalogRead<T> = { data: T | null; loading: boolean; error: string | null };
+
+function useCatalogRead<T>(fetchData: (signal: AbortSignal) => Promise<T>) {
+  const [result, setResult] = useState<CatalogRead<T>>({ data: null, loading: true, error: null });
+  const active = useRef<AbortController | null>(null);
+
+  const reload = useCallback(async () => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setResult((previous) => ({ ...previous, loading: true, error: null }));
+    try {
+      const data = await fetchData(controller.signal);
+      if (!controller.signal.aborted) setResult({ data, loading: false, error: null });
+      return data;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setResult((previous) => ({ ...previous, loading: false, error: (error as Error).message }));
+      }
+      return null;
+    }
+  }, [fetchData]);
+
+  useEffect(() => {
+    void reload();
+    return () => active.current?.abort();
+  }, [reload]);
+
+  return { ...result, reload };
+}
+
+async function fetchModels(signal: AbortSignal) {
+  const models: ModelPriceResolutionDTO[] = [];
+  const seen = new Set<string>();
+  let after: string | null = null;
+  do {
+    const path = after === null ? '/prices/models' : '/prices/models?' + new URLSearchParams({ after });
+    const page: ModelPriceResolutionPageDTO = await api.get(path, { signal });
+    models.push(...page.models);
+    after = page.next_after;
+    if (after !== null) {
+      if (seen.has(after)) throw new Error('The gateway returned a repeated model cursor.');
+      seen.add(after);
+    }
+  } while (after !== null);
+  return models;
+}
+
+async function fetchProviders(signal: AbortSignal) {
+  const result = await api.get<{ providers: ProviderDTO[] }>('/providers', { signal });
+  return result.providers;
+}
+
+function tableState(result: CatalogRead<unknown>) {
+  if (result.loading) return 'loading';
+  if (result.error) return 'error';
+  return 'ready';
+}
+
+interface CatalogModel {
+  id: string;
+  providers: Array<{ id: number; name: string }>;
+  mappings: Array<{ providerId: number; pattern: string; provider: string }>;
+}
+
+const technicalText = 'block min-w-32 max-w-64 whitespace-normal break-all font-mono text-xs';
+
+const modelColumns: ConsoleTableColumn<CatalogModel>[] = [
+  { key: 'model', label: 'Model ID', isRowHeader: true, render: (model) => <code className={technicalText}>{model.id}</code> },
+  {
+    key: 'providers',
+    label: 'Available providers',
+    render: (model) => model.providers.length ? (
+      <ul className="min-w-32 max-w-56 space-y-1">
+        {model.providers.map((provider) => <li className="wrap-anywhere" key={provider.id}>{provider.name}</li>)}
+      </ul>
+    ) : <span className="text-foreground/80">None advertised</span>,
+  },
+  {
+    key: 'mappings',
+    label: 'Active mappings',
+    render: (model) => model.mappings.length ? (
+      <ul className="min-w-40 max-w-64 space-y-1">
+        {model.mappings.map((mapping) => (
+          <li className="wrap-anywhere" key={JSON.stringify([mapping.providerId, mapping.pattern])}>
+            <span>{mapping.provider}</span>{' · '}<code className="font-mono text-xs">{mapping.pattern}</code>
+          </li>
+        ))}
+      </ul>
+    ) : <span className="text-foreground/80">None</span>,
+  },
+];
+
+function collectModels(providers: ProviderDTO[], resolutions: ModelPriceResolutionDTO[]) {
+  const models = new Map<string, CatalogModel>();
+  const getModel = (id: string) => {
+    const model = models.get(id) ?? { id, providers: [], mappings: [] };
+    models.set(id, model);
+    return model;
+  };
+
+  for (const resolution of resolutions) getModel(resolution.upstream_model);
+  for (const provider of providers) {
+    if (!provider.enabled) continue;
+    for (const id of new Set(provider.models)) {
+      getModel(id).providers.push({ id: provider.id, name: provider.name });
+    }
+    for (const [pattern, id] of Object.entries(provider.model_map)) {
+      getModel(id).mappings.push({ providerId: provider.id, pattern, provider: provider.name });
+    }
+  }
+  return [...models.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
+export function ModelsPricingPage() {
+  const modelsRead = useCatalogRead(fetchModels);
+  const providersRead = useCatalogRead(fetchProviders);
+  const [search, setSearch] = useState('');
+  const models = collectModels(providersRead.data ?? [], modelsRead.data ?? []);
+  const query = search.trim();
+  const visible = models.some((model) => model.id === query)
+    ? models.filter((model) => model.id === query)
+    : models.filter((model) => model.id.toLowerCase().includes(query.toLowerCase()));
+
+  return (
+    <div className="min-w-0">
+      <ConsolePageHeader title="Models & Pricing" description="Inspect discovered models, provider mappings and token prices." />
+      <Tabs defaultSelectedKey="models" className="min-w-0">
+        <Tabs.ListContainer>
+          <Tabs.List aria-label="Models & Pricing">
+            <Tabs.Tab id="models">Models<Tabs.Indicator /></Tabs.Tab>
+            <Tabs.Tab id="pricing">Pricing<Tabs.Indicator /></Tabs.Tab>
+          </Tabs.List>
+        </Tabs.ListContainer>
+        <Tabs.Panel id="models" className="min-w-0 space-y-4 pt-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-full max-w-sm">
+              <ConsoleTextField label="Search models" value={search} onChange={setSearch} type="search" />
+            </div>
+            <Button type="button" variant="outline" onPress={() => { void modelsRead.reload(); void providersRead.reload(); }}
+              isDisabled={modelsRead.loading || providersRead.loading}>
+              Refresh models
+            </Button>
+          </div>
+          {providersRead.error ? (
+            <ConsoleFeedback state={providersRead.data ? 'stale' : 'partial'} title="Couldn't refresh provider availability and mappings."
+              description={providersRead.error} onRetry={() => void providersRead.reload()} retryLabel="Retry providers" />
+          ) : null}
+          <ConsoleDataRegion label="Models" state={tableState(modelsRead)} statusMessage={modelsRead.error ?? undefined}
+            onRetry={modelsRead.error ? () => void modelsRead.reload() : undefined} rows={visible} columns={modelColumns}
+            rowKey={(model) => model.id} emptyState={query ? { kind: 'filtered-empty', title: 'No models match your search.' } : {
+              kind: 'empty', title: 'No models discovered yet.',
+              description: 'Fetch a catalog from the Providers page.',
+            }} />
+        </Tabs.Panel>
+        <Tabs.Panel id="pricing" className="min-w-0 pt-4"><LegacyPricing resolutions={modelsRead.data ?? []} /></Tabs.Panel>
+      </Tabs>
+    </div>
+  );
+}
 
 function picoToUsdPerMillion(pico: number | null): string {
   if (pico === null || pico === undefined) return '—';
@@ -32,19 +200,13 @@ function usdPerMillionToPico(input: string): number | null {
   return Math.round(n * 1_000_000);
 }
 
-export function ModelsPricingPage() {
+function LegacyPricing({ resolutions }: { resolutions: ModelPriceResolutionDTO[] }) {
   const { toast } = useToast();
-  const [tab, setTab] = useState<'models' | 'pricing'>('models');
-  const [providers, setProviders] = useState<ProviderDTO[]>([]);
   const [prices, setPrices] = useState<PriceDTO[]>([]);
   const [syncedAt, setSyncedAt] = useState<number | null>(null);
   const [syncSource, setSyncSource] = useState<'litellm' | 'openrouter'>('litellm');
   const [includePopular, setIncludePopular] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [resolutions, setResolutions] = useState<ModelPriceResolutionDTO[]>([]);
-  const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(true);
-
   const [priceModalOpen, setPriceModalOpen] = useState(false);
   const [modelName, setModelName] = useState('');
   const [inputRate, setInputRate] = useState('');
@@ -53,44 +215,17 @@ export function ModelsPricingPage() {
   const [cacheWriteRate, setCacheWriteRate] = useState('');
 
   const load = async () => {
-    setLoading(true);
     try {
-      const [pRes, prRes, modRes] = await Promise.all([
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
-        api.get<{ prices: PriceDTO[]; synced_at?: number | null; sync_source?: string | null }>('/prices'),
-        api.get<{ models: ModelPriceResolutionDTO[] }>('/prices/models'),
-      ]);
-      setProviders(pRes.providers);
-      setPrices(prRes.prices);
-      setSyncedAt(prRes.synced_at ?? null);
-      if (prRes.sync_source === 'openrouter' || prRes.sync_source === 'litellm') {
-        setSyncSource(prRes.sync_source);
-      }
-      setResolutions(modRes.models);
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    } finally {
-      setLoading(false);
+      const response = await api.get<{ prices: PriceDTO[]; synced_at: number | null; sync_source: string | null }>('/prices');
+      setPrices(response.prices);
+      setSyncedAt(response.synced_at);
+      if (response.sync_source === 'openrouter' || response.sync_source === 'litellm') setSyncSource(response.sync_source);
+    } catch (error) {
+      toast((error as Error).message, 'error');
     }
   };
 
-  useEffect(() => {
-    void load();
-  }, []);
-
-  // Build merged catalog
-  const modelProviders = new Map<string, string[]>();
-  for (const p of providers) {
-    if (!p.enabled) continue;
-    for (const m of p.models) {
-      const list = modelProviders.get(m) ?? [];
-      list.push(p.name);
-      modelProviders.set(m, list);
-    }
-  }
-  const mergedModels = [...modelProviders.entries()]
-    .filter(([m]) => !search.trim() || m.toLowerCase().includes(search.toLowerCase()))
-    .sort((a, b) => a[0].localeCompare(b[0]));
+  useEffect(() => { void load(); }, []);
 
   const handleAutoSync = async () => {
     setSyncing(true);
@@ -140,125 +275,18 @@ export function ModelsPricingPage() {
   };
 
   return (
-    <div>
-      <PageHeader
-        title="Models & Pricing Catalog"
-        description="Inspect discovered models, per-provider model mappings, and exact nanodollar token pricing rates."
-        actions={
-          <>
-            <div className="flex rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5">
-              <button
-                onClick={() => setTab('models')}
-                className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
-                  tab === 'models' ? 'bg-[var(--accent)] text-white' : 'text-[var(--muted)]'
-                }`}
-              >
-                Models ({mergedModels.length})
-              </button>
-              <button
-                onClick={() => setTab('pricing')}
-                className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
-                  tab === 'pricing' ? 'bg-[var(--accent)] text-white' : 'text-[var(--muted)]'
-                }`}
-              >
-                Pricing ({prices.length})
-              </button>
-            </div>
-            <Button variant="outline" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
-            {tab === 'pricing' && (
-              <Button
-                onClick={() => {
-                  setModelName('');
-                  setInputRate('');
-                  setOutputRate('');
-                  setCacheReadRate('');
-                  setCacheWriteRate('');
-                  setPriceModalOpen(true);
-                }}
-              >
-                <Plus className="h-4 w-4" />
-                Add Model Price
-              </Button>
-            )}
-          </>
-        }
-      />
-
-      {tab === 'models' ? (
-        <div className="space-y-6">
-          <div className="max-w-sm">
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter discovered models…"
-            />
-          </div>
-          <Card className="overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-xs text-[var(--muted)]">
-                  <tr>
-                    <th className="px-4 py-3">Model ID</th>
-                    <th className="px-4 py-3">Available Providers</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border)]">
-                  {mergedModels.length === 0 ? (
-                    <tr>
-                      <td colSpan={2} className="px-4 py-8 text-center text-[var(--muted)]">
-                        <Box className="mx-auto mb-2 h-6 w-6 opacity-50" />
-                        No models discovered yet. Click &ldquo;Models&rdquo; on any provider to fetch its catalog.
-                      </td>
-                    </tr>
-                  ) : (
-                    mergedModels.map(([model, provs]) => (
-                      <tr key={model} className="hover:bg-[var(--surface-2)]/50">
-                        <td className="px-4 py-2.5 font-mono text-xs">{model}</td>
-                        <td className="px-4 py-2.5">
-                          <div className="flex flex-wrap gap-1.5">
-                            {provs.map((name) => (
-                              <Badge key={name} tone="info">
-                                {name}
-                              </Badge>
-                            ))}
-                          </div>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </Card>
-
-          <Card className="p-5">
-            <h3 className="mb-3 text-sm font-semibold">Active Model Mappings</h3>
-            <div className="space-y-2 text-xs">
-              {providers.filter((p) => Object.keys(p.model_map).length > 0).length === 0 ? (
-                <p className="text-[var(--muted)]">No model mappings configured on any provider.</p>
-              ) : (
-                providers
-                  .filter((p) => Object.keys(p.model_map).length > 0)
-                  .map((p) => (
-                    <div key={p.id} className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3">
-                      <div className="font-semibold mb-1.5">{p.name}</div>
-                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                        {Object.entries(p.model_map).map(([from, to]) => (
-                          <div key={from} className="font-mono text-[var(--muted)]">
-                            <span className="text-[var(--fg)]">{from}</span> →{' '}
-                            <span className="text-[var(--accent)]">{to}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ))
-              )}
-            </div>
-          </Card>
-        </div>
-      ) : (
+    <div className="legacy-view min-w-0 space-y-4">
+      <div className="flex flex-wrap justify-end gap-2">
+        <LegacyButton variant="outline" onClick={() => void load()} aria-label="Refresh prices"><RefreshCw className="h-4 w-4" /></LegacyButton>
+        <LegacyButton onClick={() => {
+          setModelName('');
+          setInputRate('');
+          setOutputRate('');
+          setCacheReadRate('');
+          setCacheWriteRate('');
+          setPriceModalOpen(true);
+        }}><Plus className="h-4 w-4" />Add Model Price</LegacyButton>
+      </div>
         <div className="space-y-6">
           <Card className="p-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
@@ -288,10 +316,10 @@ export function ModelsPricingPage() {
                   />
                   Include flagship models
                 </label>
-                <Button onClick={() => void handleAutoSync()} disabled={syncing}>
+                <LegacyButton onClick={() => void handleAutoSync()} disabled={syncing}>
                   <CloudDownload className={`h-4 w-4 ${syncing ? 'animate-pulse' : ''}`} />
                   {syncing ? 'Syncing…' : 'Sync Prices Now'}
-                </Button>
+                </LegacyButton>
               </div>
             </div>
           </Card>
@@ -326,7 +354,7 @@ export function ModelsPricingPage() {
                         <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.cache_read)}</td>
                         <td className="px-4 py-2.5 font-mono text-xs">{picoToUsdPerMillion(p.effective_base.cache_write)}</td>
                         <td className="px-4 py-2.5 text-right">
-                          <Button
+                          <LegacyButton
                             variant="outline"
                             size="sm"
                             onClick={() => {
@@ -351,7 +379,7 @@ export function ModelsPricingPage() {
                             }}
                           >
                             Edit
-                          </Button>
+                          </LegacyButton>
                         </td>
                       </tr>
                     ))
@@ -380,8 +408,6 @@ export function ModelsPricingPage() {
             </Card>
           )}
         </div>
-      )}
-
       <Modal open={priceModalOpen} onClose={() => setPriceModalOpen(false)} title="Configure Model Price (USD / 1M tokens)" maxWidth="max-w-md">
         <form onSubmit={handleSavePrice} className="space-y-4">
           <Field label="Model Name">
@@ -402,10 +428,10 @@ export function ModelsPricingPage() {
             </Field>
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setPriceModalOpen(false)}>
+            <LegacyButton type="button" variant="outline" onClick={() => setPriceModalOpen(false)}>
               Cancel
-            </Button>
-            <Button type="submit">Save Price</Button>
+            </LegacyButton>
+            <LegacyButton type="submit">Save Price</LegacyButton>
           </div>
         </form>
       </Modal>

@@ -553,9 +553,9 @@ export default function App() {
           {view === 'keys' && <ApiKeysPage />}
           {view === 'routes' && <RoutesPage />}
           {view === 'gateway-keys' && <GatewayKeysPage />}
+          {view === 'models' && <ModelsPricingPage />}
           <div className="legacy-view min-w-0">
             {view === 'overview' && <OverviewPage liveTick={liveTick} />}
-            {view === 'models' && <ModelsPricingPage />}
             {view === 'rules' && <ErrorRulesPage />}
             {view === 'logs' && <LogsPage liveLogs={liveLogs} sseConnected={sseConnected} />}
             {view === 'analytics' && <AnalyticsPage />}
