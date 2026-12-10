@@ -5,16 +5,16 @@ milestone_name: HeroUI v3 Console Redesign
 current_phase: 02
 current_phase_name: Relay Configuration
 status: executing
-stopped_at: Phase 2 context gathered
-last_updated: "2026-12-10T21:35:32.583Z"
+stopped_at: Completed 02-01-PLAN.md
+last_updated: "2026-12-10T22:21:44.987Z"
 last_activity: 2026-12-10
-last_activity_desc: Phase 01 complete, transitioned to Phase 2
-state_head: a314e196891501c88fdf54b92180a18a31860de6
+last_activity_desc: Phase 02 execution started
+state_head: c46f3abb28be3da3374b15337a00ad0d806483b2
 progress:
   total_phases: 4
   completed_phases: 1
   total_plans: 6
-  completed_plans: 3
+  completed_plans: 4
   percent: 25
 ---
 
@@ -25,15 +25,15 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-10)
 
 **Core value:** Operators can configure, observe, and maintain the real gateway through a dense, accessible HeroUI console without losing any existing capability.
-**Current focus:** Phase 2 — Relay Configuration
+**Current focus:** Phase 02 — Relay Configuration
 
 ## Current Position
 
 Milestone: v1.0 HeroUI v3 Console Redesign
-Phase: 02 (Relay Configuration) — READY TO EXECUTE
-Plan: Not started
+Phase: 02 (Relay Configuration) — EXECUTING
+Plan: 2 of 3
 Status: Ready to execute
-Last activity: 2026-12-10 — Phase 01 complete, transitioned to Phase 2
+Last activity: 2026-12-10 — Phase 02 execution started
 
 Progress: [███░░░░░░░] 25%
 
@@ -59,6 +59,7 @@ Progress: [███░░░░░░░] 25%
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 01 P01 | 1min | 2 tasks | 0 files |
+| Phase 02 P01 | 30min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -69,6 +70,8 @@ See the Key Decisions table in PROJECT.md.
 - Use HeroUI v3's default light and dark themes and check the GSD UI spec before implementation of sign-in, the shell, and each authenticated view.
 - Keep the existing hashes, page logic, typed API, sessions, and authenticated live events. Verify with the real gateway and an isolated database.
 - Remove retired frontend styles and controls after every consumer migrates. Verify embedded assets in the Rust binary and Docker runtime image.
+- [Phase 02]: Use the HeroUI theme's eclipse token for accent button text and foreground labels for readable table headers in both themes.
+- [Phase 02]: Display the persisted upstream concurrency cap when the gateway retains it after a blank edit.
 
 ### Pending Todos
 
@@ -86,6 +89,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-10T20:15:12.546Z
-Stopped at: Phase 2 context gathered
-Resume file: .planning/phases/02-relay-configuration/02-CONTEXT.md
+Last session: 2026-12-10T22:21:44.934Z
+Stopped at: Completed 02-01-PLAN.md
+Resume file: None

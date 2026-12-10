@@ -20,9 +20,9 @@
 
 ### Relay configuration
 
-- [ ] **CONF-01**: An admin can create, edit, enable, disable, and delete providers through the existing workflows, retaining all wire formats, protocol and key strategy, model mapping and allowlist, balance and recovery, timeouts, concurrency and circuit controls, usage, headers, drop rules, and initial key options.
-- [ ] **CONF-02**: An admin can test a provider connection from its form, fetch available models, and check provider balances with the existing responses and status feedback.
-- [ ] **CONF-03**: An admin can filter upstream keys by provider and status, bulk-add keys with duplicate feedback, edit alias, priority, weight and concurrency, activate or disable keys, test, check balances, recheck, and delete them. Existing key hints, runtime status, and secret handling are preserved.
+- [x] **CONF-01**: An admin can create, edit, enable, disable, and delete providers through the existing workflows, retaining all wire formats, protocol and key strategy, model mapping and allowlist, balance and recovery, timeouts, concurrency and circuit controls, usage, headers, drop rules, and initial key options.
+- [x] **CONF-02**: An admin can test a provider connection from its form, fetch available models, and check provider balances with the existing responses and status feedback.
+- [x] **CONF-03**: An admin can filter upstream keys by provider and status, bulk-add keys with duplicate feedback, edit alias, priority, weight and concurrency, activate or disable keys, test, check balances, recheck, and delete them. Existing key hints, runtime status, and secret handling are preserved.
 - [ ] **CONF-04**: An admin can inspect and create, edit, or delete routes where supported. They can set model patterns and route position and add, reorder and remove providers from the failover chain using a keyboard. Default-route restrictions and route precedence are preserved.
 - [ ] **CONF-05**: An admin can create, edit, disable, and revoke gateway keys with optional route binding, rate and concurrency limits. The generated secret remains a one-time reveal with a copy action. Prefix, status, last use, and Claude Code, Codex, OpenAI SDK and OpenCode examples remain available.
 - [ ] **CONF-06**: An admin can browse and search discovered models, see provider availability and active mappings, and inspect observed upstream model price matches and candidates.
@@ -70,9 +70,9 @@ None identified. Each existing frontend capability is in scope for this mileston
 | SHELL-01 | Phase 1 | Complete |
 | SHELL-02 | Phase 1 | Complete |
 | SHELL-03 | Phase 1 | Complete |
-| CONF-01 | Phase 2 | Pending |
-| CONF-02 | Phase 2 | Pending |
-| CONF-03 | Phase 2 | Pending |
+| CONF-01 | Phase 2 | Complete |
+| CONF-02 | Phase 2 | Complete |
+| CONF-03 | Phase 2 | Complete |
 | CONF-04 | Phase 2 | Pending |
 | CONF-05 | Phase 2 | Pending |
 | CONF-06 | Phase 2 | Pending |
