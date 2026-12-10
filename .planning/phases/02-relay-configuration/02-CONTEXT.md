@@ -17,17 +17,17 @@ Migrate Providers, API Keys, Routes, Gateway Keys, Models & Pricing, and Error R
 
 ### Mobile data collections
 
-- **D-01.** Keep wide tables as semantic tables on phones. Give each table a named, keyboard-reachable horizontal scroll region and let the entire table scroll together, including the identifying column. Retain the flat section layout for Routes and its keyboard-operable failover chain.
-- **D-02.** Put secondary actions in an accessible **More** menu on phones where a row has multiple actions. Give the trigger a row-specific accessible name. Keep a commonly used action directly visible where it helps the workflow. Destructive actions use the approved confirmation dialog.
-- **D-03.** Show a short **Scroll table horizontally** hint when the table overflows. Keep the hint by the scroll region so operators can find it on devices that hide scrollbars.
+- **D-01:** Keep wide tables as semantic tables on phones. Give each table a named, keyboard-reachable horizontal scroll region and let the entire table scroll together, including the identifying column. Retain the flat section layout for Routes and its keyboard-operable failover chain.
+- **D-02:** Put secondary actions in an accessible **More** menu on phones where a row has multiple actions. Give the trigger a row-specific accessible name. Keep a commonly used action directly visible where it helps the workflow. Destructive actions use the approved confirmation dialog.
+- **D-03:** Show a short **Scroll table horizontally** hint when the table overflows. Keep the hint by the scroll region so operators can find it on devices that hide scrollbars.
 
 ### API key diagnostics
 
-- **D-04.** Show the latest Test, Check balance, or Recheck result in the affected key's Details cell. Label the operation and keep its pending state, returned details, or request error readable there. Track the result by key ID so a list refresh preserves its association. Use the key alias or hint when identifying the row to the operator.
+- **D-04:** Show the latest Test, Check balance, or Recheck result in the affected key's Details cell. Label the operation and keep its pending state, returned details, or request error readable there. Track the result by key ID so a list refresh preserves its association. Use the key alias or hint when identifying the row to the operator.
 
 ### Models and Pricing
 
-- **D-05.** Use local HeroUI tabs with keyboard navigation for the existing Models and Pricing views. Keep Models as the initial selection and keep the existing page hash.
+- **D-05:** Use local HeroUI tabs with keyboard navigation for the existing Models and Pricing views. Keep Models as the initial selection and keep the existing page hash.
 
 ### Agent discretion
 

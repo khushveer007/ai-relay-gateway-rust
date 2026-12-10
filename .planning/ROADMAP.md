@@ -68,8 +68,13 @@ Plans:
 Run `/gsd-ui-phase 2` and check that the phase `UI-SPEC.md` covers each view's forms, tables, overlays, responsive states, and interactions before its code changes. Refine the shared contract where these views need a common pattern. Preserve existing typed payloads, select options and empty values, and numeric defaults, units, validation, and null versus zero semantics. Verify saves and readback against the local gateway.
 
 Plans:
+**Wave 1**
 - [ ] 02-01: Migrate Providers (`#/providers`) and API Keys (`#/keys`). Keep provider wire formats, advanced settings, initial keys, and diagnostics. Verify key filters, bulk-add feedback, status, and nullable concurrency controls. See `web/src/pages/ProvidersPage.tsx` and `web/src/pages/ApiKeysPage.tsx`.
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 02-02: Migrate Routes (`#/routes`) and Gateway Keys (`#/gateway-keys`). Verify keyboard failover reordering and default-route restrictions before testing key binding, nullable limits, and revocation. Preserve the one-time copyable key reveal and existing client setup examples. See `web/src/pages/RoutesPage.tsx` and `web/src/pages/GatewayKeysPage.tsx`.
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 02-03: Migrate Models & Pricing (`#/models`) and Error Rules (`#/rules`). Keep price provenance, sync choices, override units, and inherited rule semantics. Verify scoped rule editing and classification feedback using the existing endpoints. See `web/src/pages/ModelsPricingPage.tsx` and `web/src/pages/ErrorRulesPage.tsx`.
 
 ### Phase 3: Monitoring and Administration
