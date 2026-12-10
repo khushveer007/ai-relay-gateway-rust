@@ -22,7 +22,7 @@ const emptyDraft: RouteDraft = { name: '', patternText: '', position: '10', prov
 
 function ProviderStatus({ provider }: { provider: ProviderDTO | undefined }) {
   return (
-    <Chip size="sm" variant="soft" color={provider?.enabled ? 'success' : 'default'}>
+    <Chip className="[--chip-fg:var(--foreground)]" size="sm" variant="soft" color={provider?.enabled ? 'success' : 'default'}>
       {provider ? (provider.enabled ? 'Enabled' : 'Disabled') : 'Status unavailable'}
     </Chip>
   );
