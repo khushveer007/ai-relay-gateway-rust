@@ -297,17 +297,27 @@ export class ApiError extends Error {
 }
 
 let csrfToken = '';
-let onUnauthorized: (() => void) | null = null;
+let sessionGeneration = 0;
+let unauthorizedOwner: { generation: number; callback: () => void } | null = null;
 
 export function setCsrfToken(token: string) {
   csrfToken = token;
 }
 
-export function setUnauthorizedHandler(fn: () => void) {
-  onUnauthorized = fn;
+export function setSessionGeneration(generation: number) {
+  sessionGeneration = generation;
+}
+
+export function setUnauthorizedHandler(fn: () => void, generation = sessionGeneration) {
+  const owner = { generation, callback: fn };
+  unauthorizedOwner = owner;
+  return () => {
+    if (unauthorizedOwner === owner) unauthorizedOwner = null;
+  };
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const requestGeneration = sessionGeneration;
   const headers: Record<string, string> = {};
   const init: RequestInit = { method, credentials: 'same-origin', headers };
   if (method !== 'GET' && method !== 'HEAD') {
@@ -334,9 +344,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       ? (data as { error: string }).error
       : '';
 
-  if (res.status === 401 && path !== '/login') {
-    if (path !== '/session') onUnauthorized?.();
-    throw new ApiError(401, errMsg || 'Session expired');
+  if (res.status === 401) {
+    const isAuthEndpoint = path === '/session' || path === '/login' || path === '/logout';
+    if (!isAuthEndpoint && requestGeneration === sessionGeneration && unauthorizedOwner?.generation === requestGeneration) {
+      unauthorizedOwner.callback();
+    }
+    throw new ApiError(401, errMsg || (path === '/login' ? 'Incorrect admin password' : 'Session expired'));
   }
   if (!res.ok) {
     throw new ApiError(res.status, errMsg || `HTTP ${res.status}`);
