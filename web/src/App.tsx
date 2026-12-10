@@ -76,7 +76,6 @@ export default function App() {
       setSseEverConnected(false);
       setMobileMenu(false);
       setSigningOut(false);
-      requestInFlight.current = false;
     }
   }, [clearNotifications]);
 
@@ -330,20 +329,25 @@ export default function App() {
 
   const handleSignOut = async () => {
     if (requestInFlight.current || signingOut) return;
+    const activeGeneration = generation.current;
     requestInFlight.current = true;
     setSigningOut(true);
     setSignOutError('');
     try {
       const response: unknown = await api.post('/logout');
+      if (generation.current !== activeGeneration) return;
       if (!isLogoutResponse(response)) throw new Error('Invalid logout response');
       setCsrfToken('');
       setPassword('');
       setAuthNotice('signed-out');
       setAuth('signed-out');
     } catch {
+      if (generation.current === activeGeneration) {
+        setSigningOut(false);
+        setSignOutError("Couldn't sign out. Check the connection, then try again.");
+      }
+    } finally {
       requestInFlight.current = false;
-      setSigningOut(false);
-      setSignOutError("Couldn't sign out. Check the connection, then try again.");
     }
   };
 
@@ -453,7 +457,7 @@ export default function App() {
               <FieldError>{passwordError || undefined}</FieldError>
             </TextField>
             {loginError ? <Alert role="alert" status="danger"><Alert.Indicator /><Alert.Content><Alert.Title>{loginError}</Alert.Title></Alert.Content></Alert> : null}
-            <NativeButton type="submit" className="w-full text-eclipse" isDisabled={loggingIn} isPending={loggingIn}>
+            <NativeButton type="submit" className="w-full text-[color:var(--eclipse)]" isDisabled={loggingIn} isPending={loggingIn}>
               {loggingIn ? 'Signing in...' : 'Sign in to console'}
             </NativeButton>
           </Form>
@@ -499,7 +503,7 @@ export default function App() {
           event.preventDefault();
           mainContent.current?.focus({ preventScroll: true });
         }}
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-accent focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-accent-foreground"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-accent focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-[color:var(--eclipse)]"
       >
         Skip to main content
       </a>
@@ -567,12 +571,12 @@ export default function App() {
               const item = NAV_ITEMS.find((candidate) => candidate.id === id)!;
               const Icon = item.icon;
               return (
-                <a key={id} href={hashForView(id)} aria-current={view === id ? 'page' : undefined} onClick={(event) => selectRoute(event, id)} className={`flex min-h-12 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 text-center text-[11px] ${view === id ? 'text-foreground' : 'text-muted'} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`}>
+                <a key={id} href={hashForView(id)} aria-label={item.label} aria-current={view === id ? 'page' : undefined} onClick={(event) => selectRoute(event, id)} className={`flex min-h-12 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg px-0.5 text-center text-[11px] ${view === id ? 'border-t-2 border-accent bg-default font-semibold text-foreground' : 'text-muted'} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent`}>
                   <Icon aria-hidden="true" className="size-4 shrink-0" /><span className="break-words">{item.shortLabel}</span>
                 </a>
               );
             })}
-            <NativeButton ref={moreOpener} variant="tertiary" aria-label="More pages" onPress={() => openDrawer('more', moreOpener.current)} className={`min-h-12 min-w-0 flex-col gap-0.5 px-0.5 text-[11px] ${!MOBILE_BOTTOM_IDS.includes(view) ? 'text-foreground' : 'text-muted'}`}>
+            <NativeButton ref={moreOpener} variant="tertiary" aria-label="More pages" aria-expanded={mobileMenu} onPress={() => openDrawer('more', moreOpener.current)} className={`min-h-12 w-full min-w-0 flex-col gap-0.5 px-0.5 text-[11px] text-foreground ${!MOBILE_BOTTOM_IDS.includes(view) ? 'border-t-2 border-accent bg-default font-semibold' : ''}`}>
               <Menu aria-hidden="true" className="size-4" /><span>More</span>
             </NativeButton>
           </div>
@@ -582,7 +586,7 @@ export default function App() {
       <Drawer.Root>
         <Drawer.Backdrop isOpen={mobileMenu} onOpenChange={handleDrawerChange} isDismissable>
           <Drawer.Content placement="left" className="h-dvh w-[288px] max-w-[calc(100vw-16px)] bg-surface text-surface-foreground">
-            <Drawer.Dialog className="flex h-full min-h-0 flex-col">
+            <Drawer.Dialog aria-label="All pages" className="flex h-full min-h-0 flex-col">
               <Drawer.Header className="flex min-h-14 items-center justify-between border-b border-border px-4 py-2">
                 <Drawer.Heading>All pages</Drawer.Heading>
                 <Drawer.CloseTrigger autoFocus aria-label="Close all pages"><X aria-hidden="true" className="size-5" /></Drawer.CloseTrigger>
