@@ -1,185 +1,511 @@
-import { Button } from '@heroui/react';
-import { RefreshCw } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  ConsoleChart, ConsoleMetric, ConsoleTimeChart, RankedBars, costSeries, formatShare,
-  hoursLabel, milliseconds, monitoringRanges, nanoUsd,
-} from '@/components/console-chart';
-import { ConsoleDataRegion, ConsoleFeedback, ConsolePageHeader, ConsoleSelect } from '@/components/console-ui';
-import type { ProviderDTO, StatsDTO } from '@/lib/api';
-import { useMonitoringRead } from '@/lib/use-monitoring-read';
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { Coins, RefreshCw, Sparkles, Timer, TrendingUp } from 'lucide-react';
+import { api, type ProviderDTO, type StatsDTO } from '@/lib/api';
+import { fmtBucketLabel, fmtMs, fmtNanoUsd, fmtNumber } from '@/lib/format';
+import { Badge, Button, Card, PageHeader, Select, useToast } from '@/components/ui';
 
-function count(value: number | null | undefined) {
-  return value == null ? 'Unavailable' : value.toLocaleString();
+const COLORS = ['#3b82f6', '#f97316', '#10b981', '#8b5cf6', '#ec4899', '#14b8a6', '#eab308'];
+
+function fmtUsd(usd: number): string {
+  if (usd === 0) return '$0.00';
+  if (usd < 0.001) return `$${usd.toFixed(5)}`;
+  if (usd < 0.1) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
 }
 
 export function AnalyticsPage() {
-  const [range, setRange] = useState('24h');
-  const { data: stats, failed: statsFailed, reload: loadStats } =
-    useMonitoringRead<StatsDTO>(`/stats?range=${range}`);
-  const { data: providerResult, failed: providersFailed, reload: loadProviders } =
-    useMonitoringRead<{ providers: ProviderDTO[] }>('/providers');
+  const { toast } = useToast();
+  const [range, setRange] = useState<'1h' | '24h' | '7d' | '30d'>('24h');
+  const [stats, setStats] = useState<StatsDTO | null>(null);
+  const [providers, setProviders] = useState<ProviderDTO[]>([]);
+  const [loading, setLoading] = useState(true);
 
-  const requestedHours = monitoringRanges.find((option) => option.value === range)?.hours ?? 24;
-  const hours = stats?.hours ?? requestedHours;
-  const displayedRange = `Last ${hoursLabel(hours)}`;
-  const staleRange = stats !== null && hours !== requestedHours;
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [s, p] = await Promise.all([
+        api.get<StatsDTO>(`/stats?range=${range}`),
+        api.get<{ providers: ProviderDTO[] }>('/providers'),
+      ]);
+      setStats(s);
+      setProviders(p.providers);
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, [range]);
+
+  const providerMap = new Map(providers.map((p) => [p.id, p.name]));
   const totals = stats?.totals;
-  const spend = totals?.cost_nano_usd;
-  const savings = totals?.cache_savings_nano_usd;
-  const savingsShare = spend != null && savings != null && spend + savings > 0
-    ? formatShare(savings / (spend + savings) * 100)
-    : null;
-  const series = stats ? [...stats.series].sort((left, right) => left.bucket - right.bucket) : [];
-  const modelSpend = stats?.by_model.some((model) => model.cost_nano_usd > 0) ?? false;
-  const modelRows = stats?.by_model.map((model) => ({
-    ...model, id: model.model, name: model.model, value: modelSpend ? model.cost_nano_usd : model.requests, share: 0,
-  })).sort((left, right) => right.value - left.value || left.name.localeCompare(right.name)) ?? [];
+  const hours = stats?.hours ?? 24;
 
-  const providers = providerResult?.providers ?? [];
-  const providerNames = new Map(providers.map((provider) => [provider.id, provider.name]));
-  const keyNames = new Map(providers.flatMap((provider) => provider.keys.map((key) => [key.id, key.alias || key.key_hint])));
-  const providerSpend = stats?.by_provider.some((provider) => provider.cost_nano_usd > 0) ?? false;
-  const providerValue = (provider: StatsDTO['by_provider'][number]) =>
-    providerSpend ? provider.cost_nano_usd : provider.requests;
-  const providerTotal = stats?.by_provider.reduce((sum, provider) => sum + providerValue(provider), 0) ?? 0;
-  const providerRows = stats?.by_provider.map((provider) => ({
-    ...provider,
-    id: provider.provider_id,
-    name: providerNames.get(provider.provider_id) || `Provider #${provider.provider_id}`,
-    value: providerValue(provider),
-    share: providerTotal > 0 ? providerValue(provider) / providerTotal * 100 : 0,
-  })).sort((left, right) => right.value - left.value || left.name.localeCompare(right.name) || left.id - right.id) ?? [];
-  const chartMessage = (empty: string) => stats ? empty : statsFailed
-    ? 'Analytics statistics unavailable.'
-    : 'Loading analytics statistics…';
+  const totalCostUsd = (totals?.cost_nano_usd ?? 0) / 1_000_000_000;
+  const totalSavingsUsd = (totals?.cache_savings_nano_usd ?? 0) / 1_000_000_000;
+  const projectedMonthlyUsd = hours > 0 ? (totalCostUsd / hours) * 24 * 30 : 0;
+  const avgPer1kReqUsd =
+    totals && totals.requests > 0 ? (totalCostUsd / totals.requests) * 1000 : 0;
+  const grossCostUsd = totalCostUsd + totalSavingsUsd;
+  const savingsPct = grossCostUsd > 0 ? Math.round((totalSavingsUsd / grossCostUsd) * 100) : 0;
+
+  const series = (stats?.series ?? []).map((pt) => ({
+    label: fmtBucketLabel(pt.bucket, hours),
+    input: pt.input_tokens,
+    output: pt.output_tokens,
+    cache: pt.cache_tokens ?? 0,
+    costUsd: Number(((pt.cost_nano_usd ?? 0) / 1_000_000_000).toFixed(6)),
+    savingsUsd: Number(((pt.cache_savings_nano_usd ?? 0) / 1_000_000_000).toFixed(6)),
+    avgLatency: pt.avg_latency ?? 0,
+    avgTtfb: pt.avg_ttfb ?? 0,
+  }));
+
+  const modelCostBars = (stats?.by_model ?? [])
+    .slice(0, 8)
+    .map((m) => ({
+      model: m.model.length > 26 ? `${m.model.slice(0, 24)}…` : m.model,
+      fullModel: m.model,
+      costUsd: Number((m.cost_nano_usd / 1_000_000_000).toFixed(6)),
+      requests: m.requests,
+    }));
+
+  const providerPie = (stats?.by_provider ?? []).map((p) => ({
+    name: providerMap.get(p.provider_id) ?? `Provider #${p.provider_id}`,
+    value:
+      totalCostUsd > 0 ? Number((p.cost_nano_usd / 1_000_000_000).toFixed(6)) : p.requests,
+    costNano: p.cost_nano_usd,
+    requests: p.requests,
+  }));
 
   return (
-    <div className="min-w-0">
-      <ConsolePageHeader
-        title="Analytics & Cost"
+    <div>
+      <PageHeader
+        title="Usage Analytics & Cost Estimations"
+        description="Real-time spend projections, cache read savings, latency trends, token consumption, and model cost attribution."
         actions={
           <>
-            <div className="min-w-40">
-              <ConsoleSelect label="Time range" value={range} onChange={setRange} options={[...monitoringRanges]} />
-            </div>
-            <Button className="min-h-11 self-end" variant="outline" onPress={() => {
-              void loadStats();
-              void loadProviders();
-            }}>
-              <RefreshCw aria-hidden="true" className="size-4" /> Refresh analytics
+            <Select
+              aria-label="Analytics time range"
+              value={range}
+              onChange={(e) => setRange(e.target.value as '1h' | '24h' | '7d' | '30d')}
+            >
+              <option value="1h">Last 1 hour</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </Select>
+            <Button variant="outline" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
             </Button>
           </>
         }
       />
-      <div className="space-y-5">
-        <section className="space-y-3" aria-labelledby="analytics-metrics">
-          <h2 className="font-semibold text-foreground" id="analytics-metrics">Metrics · {displayedRange}</h2>
-          {statsFailed ? (
-            <ConsoleFeedback state={stats ? 'stale' : 'error'} title="Could not load analytics statistics."
-              description={stats ? `Showing data for the last ${hoursLabel(hours)}.` : undefined}
-              onRetry={() => void loadStats()} retryLabel="Retry statistics" />
-          ) : !stats || staleRange ? (
-            <ConsoleFeedback state="loading" title={`Loading statistics for the last ${hoursLabel(requestedHours)}…`}
-              description={staleRange ? `Showing data for the last ${hoursLabel(hours)}.` : undefined} />
-          ) : null}
-          {totals ? (
-            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
-              <ConsoleMetric label="Estimated spend" value={nanoUsd(spend)} detail={`${count(totals.requests)} requests`} />
-              <ConsoleMetric label="30-day spend estimate" value={nanoUsd(spend == null ? null : spend / hours * 720)} />
-              <ConsoleMetric label="Cost per 1,000 requests"
-                value={nanoUsd(spend == null || totals.requests === 0 ? null : spend / totals.requests * 1_000)} />
-              <ConsoleMetric label="Cache read savings" value={nanoUsd(savings)} detail={savingsShare ? `${savingsShare} of spend before savings` : undefined} />
-              <ConsoleMetric label="Input tokens" value={count(totals.input_tokens)}
-                detail={`${count(totals.output_tokens)} output · ${count(totals.cache_tokens)} cache read`} />
-              <ConsoleMetric label="Average TTFB" value={milliseconds(totals.avg_ttfb)} detail={`Total latency ${milliseconds(totals.avg_latency)}`} />
-            </dl>
-          ) : null}
-        </section>
 
-        <div className="grid min-w-0 gap-5 xl:grid-cols-2">
-          <ConsoleTimeChart
-            title="Estimated spend and cache read savings" rows={series} series={costSeries} hours={hours}
-            unit="USD" format={nanoUsd} emptyMessage={chartMessage('No spend or savings samples in this time range.')}
-          />
-          <ConsoleTimeChart
-            title="Latency and TTFB" rows={series} hours={hours} unit="Milliseconds" format={milliseconds}
-            series={[{ key: 'avg_latency', label: 'Average total latency (ms)' }, { key: 'avg_ttfb', label: 'Average TTFB (ms)' }]}
-            emptyMessage={chartMessage('No latency samples in this time range.')}
-          />
-        </div>
-        <ConsoleTimeChart
-          title="Token consumption" rows={series} hours={hours} unit="Tokens" format={count}
-          series={[{ key: 'input_tokens', label: 'Input tokens' }, { key: 'output_tokens', label: 'Output tokens' }, { key: 'cache_tokens', label: 'Cache read tokens' }]}
-          emptyMessage={chartMessage('No token usage in this time range.')}
+      {/* Cost Estimation KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <MetricBox
+          label={`Spend (${range})`}
+          value={fmtNanoUsd(totals?.cost_nano_usd)}
+          sub={`${fmtNumber(totals?.requests)} requests`}
         />
-        {providersFailed ? (
-          <ConsoleFeedback state={providerResult ? 'stale' : 'partial'}
-            title={providerResult ? 'Showing the last loaded provider and key names.' : 'Could not load provider and key names.'}
-            description={providerResult ? undefined : 'Showing provider and key IDs where available.'}
-            onRetry={() => void loadProviders()} retryLabel="Retry providers" />
-        ) : !providerResult ? <ConsoleFeedback state="loading" title="Loading provider and key names…" /> : null}
-        <div className="grid min-w-0 gap-5 xl:grid-cols-2">
-          <ConsoleChart
-            title="Model breakdown"
-            description={`${displayedRange}. ${modelSpend ? 'Estimated spend (USD).' : 'Showing request counts when model spend is unavailable.'}`}
-            rows={modelRows}
-            columns={[
-              { key: 'model', label: 'Model', render: (row) => row.name },
-              { key: 'requests', label: 'Requests', render: (row) => count(row.requests) },
-              { key: 'tokens', label: 'Input and output tokens', render: (row) => count(row.input_tokens + row.output_tokens) },
-              { key: 'spend', label: 'Estimated spend (USD)', render: (row) => nanoUsd(row.cost_nano_usd) },
-            ]}
-            rowKey={(row) => row.id}
-            chart={<RankedBars rows={modelRows} formatValue={modelSpend ? nanoUsd : count} />}
-            emptyMessage={chartMessage('No model usage in this time range.')}
-          />
-          <ConsoleChart
-            title="Provider breakdown"
-            description={`${displayedRange}. ${providerSpend ? 'Estimated spend (USD) and share of provider spend.' : 'Showing request counts and share of provider requests when spend is unavailable.'}`}
-            rows={providerRows}
-            columns={[
-              { key: 'provider', label: 'Provider', render: (row) => row.name },
-              { key: 'requests', label: 'Requests', render: (row) => count(row.requests) },
-              { key: 'ok', label: 'Successful requests', render: (row) => count(row.ok) },
-              { key: 'spend', label: 'Estimated spend (USD)', render: (row) => nanoUsd(row.cost_nano_usd) },
-              { key: 'share', label: providerSpend ? 'Spend share' : 'Request share', render: (row) => formatShare(row.share) },
-              { key: 'ttfb', label: 'Average TTFB (ms)', render: (row) => milliseconds(row.avg_ttfb) },
-            ]}
-            rowKey={(row) => row.id}
-            chart={<RankedBars rows={providerRows} formatValue={providerSpend ? nanoUsd : count} showShare scaleByShare />}
-            emptyMessage={chartMessage('No provider traffic in this time range.')}
-          />
-        </div>
-
-        <div className="grid min-w-0 gap-5 xl:grid-cols-2">
-          <section aria-labelledby="analytics-attempts" className="min-w-0 space-y-3">
-            <h2 className="font-semibold text-foreground" id="analytics-attempts">Attempt outcomes · {displayedRange}</h2>
-            <ConsoleDataRegion
-              label="Attempt outcomes" state={stats || statsFailed ? 'ready' : 'loading'}
-              rows={stats?.actions ?? []} rowKey={(row) => row.action}
-              columns={[
-                { key: 'action', label: 'Action', isRowHeader: true, render: (row) => <span className="wrap-anywhere">{row.action || 'Unavailable'}</span> },
-                { key: 'count', label: 'Attempts', render: (row) => count(row.count) },
-              ]}
-              emptyState={{ kind: 'empty', title: chartMessage('No attempt outcomes in this time range.') }}
-            />
-          </section>
-          <section aria-labelledby="analytics-failures" className="min-w-0 space-y-3">
-            <h2 className="font-semibold text-foreground" id="analytics-failures">Key failures · {displayedRange}</h2>
-            <ConsoleDataRegion
-              label="Key failures" state={stats || statsFailed ? 'ready' : 'loading'}
-              rows={stats?.key_failures ?? []} rowKey={(row) => `${row.key_id}:${row.action}`}
-              columns={[
-                { key: 'key', label: 'Key', isRowHeader: true, render: (row) => <span className="wrap-anywhere font-mono">{keyNames.get(row.key_id) || (row.key_id > 0 ? `Key #${row.key_id}` : 'Unavailable')}</span> },
-                { key: 'action', label: 'Action', render: (row) => <span className="wrap-anywhere">{row.action || 'Unavailable'}</span> },
-                { key: 'count', label: 'Failures', render: (row) => count(row.count) },
-              ]}
-              emptyState={{ kind: 'empty', title: chartMessage('No key failures in this time range.') }}
-            />
-          </section>
-        </div>
+        <MetricBox
+          label="Monthly Run-Rate"
+          value={`${fmtUsd(projectedMonthlyUsd)}/mo`}
+          sub="30-day projection"
+          accent="text-amber-500"
+        />
+        <MetricBox
+          label="Avg / 1k Req"
+          value={fmtUsd(avgPer1kReqUsd)}
+          sub="blended cost"
+        />
+        <MetricBox
+          label="Cache Savings"
+          value={fmtNanoUsd(totals?.cache_savings_nano_usd)}
+          sub={savingsPct > 0 ? `${savingsPct}% saved` : `${fmtNumber(totals?.cache_tokens)} cached`}
+          accent="text-emerald-500"
+        />
+        <MetricBox
+          label="Input / Output"
+          value={`${fmtNumber(totals?.input_tokens)}`}
+          sub={`Out: ${fmtNumber(totals?.output_tokens)}`}
+        />
+        <MetricBox
+          label="Avg TTFB"
+          value={fmtMs(totals?.avg_ttfb)}
+          sub={`Total: ${fmtMs(totals?.avg_latency)}`}
+        />
       </div>
+
+      {/* Row 1: Cost Over Time + Latency/TTFB Trends */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Coins className="h-4 w-4 text-amber-500" />
+              <h2 className="text-sm font-semibold">Estimated Cost &amp; Cache Savings (USD)</h2>
+            </div>
+            <Badge tone="warning">{range}</Badge>
+          </div>
+          <div className="h-60 sm:h-64 w-full">
+            {series.length === 0 ? (
+              <EmptyChart text="No cost data in this range yet. Sync model prices to capture exact spend." />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={series} margin={{ top: 4, right: 8, left: -8, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="aCostGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#f97316" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#f97316" stopOpacity={0.02} />
+                    </linearGradient>
+                    <linearGradient id="aSaveGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
+                  <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} tickFormatter={(v) => fmtUsd(Number(v))} />
+                  <Tooltip
+                    formatter={(v: unknown) => [fmtUsd(Number(v ?? 0))]}
+                    contentStyle={{
+                      backgroundColor: 'var(--surface)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '11px' }} />
+                  <Area type="monotone" dataKey="costUsd" stroke="#f97316" strokeWidth={2} fill="url(#aCostGrad)" name="Estimated Spend" />
+                  <Area type="monotone" dataKey="savingsUsd" stroke="#10b981" strokeWidth={2} fill="url(#aSaveGrad)" name="Cache Read Savings" />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Timer className="h-4 w-4 text-violet-500" />
+              <h2 className="text-sm font-semibold">Latency &amp; Time-to-First-Token (ms)</h2>
+            </div>
+            <Badge tone="info">Avg ms</Badge>
+          </div>
+          <div className="h-60 sm:h-64 w-full">
+            {series.length === 0 ? (
+              <EmptyChart text="No latency samples recorded in this window." />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={series} margin={{ top: 4, right: 8, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
+                  <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} />
+                  <Tooltip
+                    formatter={(v: unknown) => [fmtMs(Number(v ?? 0))]}
+                    contentStyle={{
+                      backgroundColor: 'var(--surface)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '11px' }} />
+                  <Line type="monotone" dataKey="avgLatency" stroke="#8b5cf6" strokeWidth={2} dot={false} name="Total Latency" />
+                  <Line type="monotone" dataKey="avgTtfb" stroke="#3b82f6" strokeWidth={2} dot={false} name="TTFB" />
+                </LineChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Row 2: Token Consumption Stacked Bar */}
+      <Card className="mt-5 p-4 sm:p-5">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex items-center gap-1.5">
+            <Sparkles className="h-4 w-4 text-blue-500" />
+            <h2 className="text-sm font-semibold">Token Consumption Breakdown (Input / Output / Cache Read)</h2>
+          </div>
+        </div>
+        <div className="h-60 sm:h-64 w-full">
+          {series.length === 0 ? (
+            <EmptyChart text="No token usage recorded in this window." />
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={series} margin={{ top: 4, right: 8, left: -8, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
+                <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} tickFormatter={(v) => fmtNumber(Number(v))} />
+                <Tooltip
+                  formatter={(v: unknown) => [fmtNumber(Number(v ?? 0))]}
+                  contentStyle={{
+                    backgroundColor: 'var(--surface)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '10px',
+                    fontSize: '12px',
+                  }}
+                />
+                <Legend wrapperStyle={{ fontSize: '11px' }} />
+                <Bar dataKey="input" stackId="tok" fill="#3b82f6" name="Input Tokens" />
+                <Bar dataKey="output" stackId="tok" fill="#10b981" name="Output Tokens" />
+                <Bar dataKey="cache" stackId="tok" fill="#8b5cf6" name="Cache Read" radius={[3, 3, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </Card>
+
+      {/* Row 3: Cost by Model Bar + Cost by Provider Donut */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              <TrendingUp className="h-4 w-4 text-orange-500" />
+              <h2 className="text-sm font-semibold">
+                {totalCostUsd > 0 ? 'Estimated Spend by Model (USD)' : 'Top Models by Requests'}
+              </h2>
+            </div>
+          </div>
+          <div className="h-64 w-full">
+            {modelCostBars.length === 0 ? (
+              <EmptyChart text="No model data yet." />
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={modelCostBars} layout="vertical" margin={{ top: 4, right: 16, left: 8, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis
+                    type="number"
+                    tick={{ fontSize: 10, fill: 'var(--muted)' }}
+                    tickFormatter={(v) => (totalCostUsd > 0 ? fmtUsd(Number(v)) : fmtNumber(Number(v)))}
+                  />
+                  <YAxis type="category" dataKey="model" width={115} tick={{ fontSize: 10, fill: 'var(--muted)' }} />
+                  <Tooltip
+                    formatter={(v: unknown) => [
+                      totalCostUsd > 0 ? fmtUsd(Number(v ?? 0)) : fmtNumber(Number(v ?? 0)),
+                    ]}
+                    contentStyle={{
+                      backgroundColor: 'var(--surface)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar
+                    dataKey={totalCostUsd > 0 ? 'costUsd' : 'requests'}
+                    fill="#f97316"
+                    radius={[0, 4, 4, 0]}
+                    name={totalCostUsd > 0 ? 'Cost ($)' : 'Requests'}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold">
+              {totalCostUsd > 0 ? 'Spend Share by Provider' : 'Request Share by Provider'}
+            </h2>
+          </div>
+          {providerPie.length === 0 ? (
+            <EmptyChart text="No provider data yet." />
+          ) : (
+            <div className="flex flex-col items-center gap-4 sm:flex-row">
+              <div className="h-52 w-52 shrink-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={providerPie}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={50}
+                      outerRadius={82}
+                      paddingAngle={2}
+                    >
+                      {providerPie.map((_, i) => (
+                        <Cell key={i} fill={COLORS[i % COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      formatter={(v: unknown) => [
+                        totalCostUsd > 0 ? fmtUsd(Number(v ?? 0)) : fmtNumber(Number(v ?? 0)),
+                      ]}
+                      contentStyle={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="w-full min-w-0 flex-1 space-y-2.5">
+                {providerPie.map((p, i) => (
+                  <div key={p.name} className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: COLORS[i % COLORS.length] }}
+                      />
+                      <span className="truncate font-medium">{p.name}</span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[var(--muted)]">
+                      {fmtNanoUsd(p.costNano)} · {fmtNumber(p.requests)} req
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Row 4: Detailed Tables */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card className="overflow-hidden">
+          <div className="border-b border-[var(--border)] px-4 py-3 text-sm font-semibold sm:px-5">
+            Top Models Breakdown
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
+                <tr>
+                  <th className="px-4 py-2.5">Model</th>
+                  <th className="px-4 py-2.5 text-right">Requests</th>
+                  <th className="px-4 py-2.5 text-right">Tokens</th>
+                  <th className="px-4 py-2.5 text-right">Est. Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {(stats?.by_model ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-6 text-center text-[var(--muted)]">
+                      No model usage yet.
+                    </td>
+                  </tr>
+                ) : (
+                  stats!.by_model.map((m) => (
+                    <tr key={m.model}>
+                      <td className="px-4 py-2.5 font-mono">{m.model}</td>
+                      <td className="px-4 py-2.5 text-right font-mono">{fmtNumber(m.requests)}</td>
+                      <td className="px-4 py-2.5 text-right font-mono">
+                        {fmtNumber(m.input_tokens + m.output_tokens)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono">{fmtNanoUsd(m.cost_nano_usd)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+
+        <Card className="overflow-hidden">
+          <div className="border-b border-[var(--border)] px-4 py-3 text-sm font-semibold sm:px-5">
+            Provider Breakdown &amp; Attempt Outcomes
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
+                <tr>
+                  <th className="px-4 py-2.5">Provider</th>
+                  <th className="px-4 py-2.5 text-right">Req / OK</th>
+                  <th className="px-4 py-2.5 text-right">Avg TTFB</th>
+                  <th className="px-4 py-2.5 text-right">Est. Cost</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {(stats?.by_provider ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-6 text-center text-[var(--muted)]">
+                      No provider stats yet.
+                    </td>
+                  </tr>
+                ) : (
+                  stats!.by_provider.map((p) => (
+                    <tr key={p.provider_id}>
+                      <td className="px-4 py-2.5 font-medium">
+                        {providerMap.get(p.provider_id) ?? `#${p.provider_id}`}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono">
+                        {fmtNumber(p.requests)} / {fmtNumber(p.ok)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono">{fmtMs(p.avg_ttfb)}</td>
+                      <td className="px-4 py-2.5 text-right font-mono">{fmtNanoUsd(p.cost_nano_usd)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          {(stats?.actions ?? []).length > 0 && (
+            <div className="border-t border-[var(--border)] p-4">
+              <div className="mb-2 text-xs font-medium text-[var(--muted)]">Attempt Classification Counts</div>
+              <div className="flex flex-wrap gap-2">
+                {stats!.actions.map((a) => (
+                  <Badge key={a.action} tone={a.action === 'OK' ? 'success' : 'warning'}>
+                    {a.action}: {fmtNumber(a.count)}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function MetricBox({
+  label,
+  value,
+  sub,
+  accent,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  accent?: string;
+}) {
+  return (
+    <Card className="p-3.5 sm:p-4">
+      <div className="truncate text-[11px] sm:text-xs text-[var(--muted)]">{label}</div>
+      <div className={`mt-1 text-base sm:text-xl font-semibold font-mono truncate ${accent ?? ''}`}>
+        {value}
+      </div>
+      {sub && <div className="mt-0.5 truncate text-[11px] text-[var(--muted)]">{sub}</div>}
+    </Card>
+  );
+}
+
+function EmptyChart({ text }: { text: string }) {
+  return (
+    <div className="flex h-full items-center justify-center px-4 text-center text-sm text-[var(--muted)]">
+      {text}
     </div>
   );
 }

@@ -1,254 +1,435 @@
-import { Alert, Button, Chip, Link } from '@heroui/react';
-import { RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  ConsoleChart, ConsoleMetric, ConsoleTimeChart, RankedBars, costSeries, formatShare,
-  hoursLabel, milliseconds, monitoringRanges, nanoUsd,
-} from '@/components/console-chart';
-import { ConsoleFeedback, ConsolePageHeader, ConsoleSelect } from '@/components/console-ui';
-import type { HealthDTO, KeyStatus, ProviderDTO, StatsDTO } from '@/lib/api';
-import { fmtUptime } from '@/lib/format';
-import { useMonitoringRead } from '@/lib/use-monitoring-read';
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Coins,
+  RefreshCw,
+  ShieldAlert,
+  TrendingUp,
+  Zap,
+} from 'lucide-react';
+import { api, type HealthDTO, type ProviderDTO, type StatsDTO } from '@/lib/api';
+import { fmtBucketLabel, fmtMs, fmtNanoUsd, fmtNumber, fmtUptime } from '@/lib/format';
+import { Badge, Button, Card, PageHeader, Select, StatusBadge } from '@/components/ui';
 
-const rangeOptions = monitoringRanges.slice(0, 3);
-const keyColors: Record<KeyStatus, 'success' | 'warning' | 'danger' | 'default'> = {
-  active: 'success',
-  rate_limited: 'warning',
-  exhausted: 'warning',
-  invalid: 'danger',
-  disabled: 'default',
-};
+const CHART_COLORS = ['#3b82f6', '#f97316', '#10b981', '#8b5cf6', '#ec4899', '#14b8a6', '#eab308'];
 
-function providerName(provider: ProviderDTO) {
-  return provider.name || `Provider #${provider.id}`;
-}
-
-function count(value: number | null | undefined) {
-  return value == null ? 'Unavailable' : value.toLocaleString();
+function fmtUsdShort(usd: number): string {
+  if (usd === 0) return '$0';
+  if (usd < 0.001) return `$${usd.toFixed(5)}`;
+  if (usd < 0.1) return `$${usd.toFixed(4)}`;
+  if (usd < 10) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(0)}`;
 }
 
 export function OverviewPage({ liveTick }: { liveTick: number }) {
-  const [range, setRange] = useState('24h');
-  const { data: stats, failed: statsFailed, reload: loadStats } =
-    useMonitoringRead<StatsDTO>(`/stats?range=${range}`);
-  const { data: health, failed: healthFailed, reload: loadHealth } = useMonitoringRead<HealthDTO>('/health');
-  const { data: providerResult, failed: providersFailed, reload: loadProviders } =
-    useMonitoringRead<{ providers: ProviderDTO[] }>('/providers');
-  const lastTick = useRef(liveTick);
-  const needsTrailingRefresh = useRef(false);
-  const trailingRefresh = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const maximumWait = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [range, setRange] = useState<'1h' | '24h' | '7d'>('24h');
+  const [stats, setStats] = useState<StatsDTO | null>(null);
+  const [health, setHealth] = useState<HealthDTO | null>(null);
+  const [providers, setProviders] = useState<ProviderDTO[]>([]);
+  const [loading, setLoading] = useState(true);
 
-  const refresh = useCallback((afterCurrent = false) => {
-    void loadStats(afterCurrent);
-    void loadHealth(afterCurrent);
-    void loadProviders(afterCurrent);
-  }, [loadStats, loadHealth, loadProviders]);
-
-  useEffect(() => () => {
-    if (trailingRefresh.current !== null) clearTimeout(trailingRefresh.current);
-    if (maximumWait.current !== null) clearTimeout(maximumWait.current);
-    trailingRefresh.current = null;
-    maximumWait.current = null;
-  }, [refresh]);
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [s, h, p] = await Promise.all([
+        api.get<StatsDTO>(`/stats?range=${range}`),
+        api.get<HealthDTO>('/health'),
+        api.get<{ providers: ProviderDTO[] }>('/providers'),
+      ]);
+      setStats(s);
+      setHealth(h);
+      setProviders(p.providers);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (lastTick.current !== liveTick) {
-      lastTick.current = liveTick;
-      needsTrailingRefresh.current = true;
-    }
-    if (!needsTrailingRefresh.current) return;
+    void load();
+  }, [range, liveTick]);
 
-    // The event arrives before the 100 ms log flush. Refresh after the last
-    // event can persist, and also refresh periodically during sustained traffic.
-    if (trailingRefresh.current !== null) clearTimeout(trailingRefresh.current);
-    trailingRefresh.current = setTimeout(() => {
-      needsTrailingRefresh.current = false;
-      trailingRefresh.current = null;
-      if (maximumWait.current !== null) clearTimeout(maximumWait.current);
-      maximumWait.current = null;
-      refresh(true);
-    }, 250);
-    if (maximumWait.current === null) {
-      maximumWait.current = setTimeout(() => {
-        maximumWait.current = null;
-        refresh(true);
-      }, 1_000);
-    }
-  }, [liveTick, refresh]);
-
-  const requestedHours = rangeOptions.find((option) => option.value === range)?.hours ?? 24;
-  const hours = stats?.hours ?? requestedHours;
-  const staleRange = stats !== null && hours !== requestedHours;
   const totals = stats?.totals;
-  const providers = providerResult?.providers ?? [];
-  const providerNames = new Map(providers.map((provider) => [provider.id, providerName(provider)]));
-  const openCircuits = health?.providers.filter((provider) => provider.circuit.state !== 'closed') ?? [];
-  const problemKeys = providers.flatMap((provider) => provider.keys
-    .filter((key) => key.status === 'invalid' || key.status === 'exhausted')
-    .map((key) => ({ provider, key })));
-  const series = stats ? [...stats.series].sort((left, right) => left.bucket - right.bucket) : [];
-  const modelSpend = stats?.by_model.some((model) => model.cost_nano_usd > 0) ?? false;
-  const modelRows = stats?.by_model.map((model) => ({
-    ...model, id: model.model, name: model.model, value: modelSpend ? model.cost_nano_usd : model.requests, share: 0,
-  })).sort((left, right) => right.value - left.value || left.name.localeCompare(right.name)) ?? [];
-  const providerRequests = stats?.by_provider.reduce((sum, provider) => sum + provider.requests, 0) ?? 0;
-  const providerRows = stats?.by_provider.map((provider) => ({
-    ...provider,
-    id: provider.provider_id,
-    name: providerNames.get(provider.provider_id) ?? `Provider #${provider.provider_id}`,
-    value: provider.requests,
-    share: providerRequests > 0 ? (provider.requests / providerRequests) * 100 : 0,
-  })).sort((left, right) => right.value - left.value || left.name.localeCompare(right.name) || left.id - right.id) ?? [];
-  const chartMessage = (empty: string) => stats ? empty : statsFailed
-    ? 'Overview statistics unavailable.'
-    : 'Loading overview statistics…';
+  const hours = stats?.hours ?? 24;
+  const successRate =
+    totals && totals.requests > 0 ? ((totals.ok / totals.requests) * 100).toFixed(1) : '—';
+  const windowCostUsd = (totals?.cost_nano_usd ?? 0) / 1_000_000_000;
+  const monthlyProjectedUsd = hours > 0 ? (windowCostUsd / hours) * 24 * 30 : 0;
+
+  const providerMap = new Map(providers.map((p) => [p.id, p]));
+  const openCircuits = health?.providers.filter((p) => p.circuit.state !== 'closed') ?? [];
+  const brokenKeys = providers.flatMap((p) =>
+    p.keys
+      .filter((k) => k.status === 'invalid' || k.status === 'exhausted')
+      .map((k) => ({ provider: p.name, key: k })),
+  );
+
+  const seriesData = (stats?.series ?? []).map((pt) => ({
+    label: fmtBucketLabel(pt.bucket, hours),
+    requests: pt.requests,
+    errors: pt.errors,
+    failovers: pt.failovers,
+    costUsd: Number(((pt.cost_nano_usd ?? 0) / 1_000_000_000).toFixed(6)),
+    savingsUsd: Number(((pt.cache_savings_nano_usd ?? 0) / 1_000_000_000).toFixed(6)),
+  }));
+
+  const hasModelCosts = (stats?.by_model ?? []).some((m) => m.cost_nano_usd > 0);
+  const modelPieData = (stats?.by_model ?? []).slice(0, 6).map((m) => ({
+    name: m.model,
+    value: hasModelCosts ? m.cost_nano_usd / 1_000_000_000 : m.requests,
+    requests: m.requests,
+    costNano: m.cost_nano_usd,
+  }));
 
   return (
-    <div className="min-w-0">
-      <ConsolePageHeader
-        title="Overview"
-        description={health ? `Gateway v${health.version} · Uptime ${fmtUptime(health.uptime_s)} · ${count(health.total_requests_since_boot)} requests since boot` : undefined}
+    <div>
+      <PageHeader
+        title="Overview & System Status"
+        description={
+          health
+            ? `v${health.version} · Uptime ${fmtUptime(health.uptime_s)} · ${fmtNumber(health.total_requests_since_boot)} requests since boot`
+            : 'Real-time gateway performance, cost estimations, and key health.'
+        }
         actions={
           <>
-            <div className="min-w-40">
-              <ConsoleSelect label="Time range" value={range} onChange={setRange} options={rangeOptions} />
-            </div>
-            <Button className="min-h-11 self-end" variant="outline" onPress={() => refresh()}>
-              <RefreshCw aria-hidden="true" className="size-4" /> Refresh overview
+            <Select
+              aria-label="Time range"
+              value={range}
+              onChange={(e) => setRange(e.target.value as '1h' | '24h' | '7d')}
+            >
+              <option value="1h">Last 1 hour</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+            </Select>
+            <Button variant="outline" onClick={() => void load()} disabled={loading}>
+              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
             </Button>
           </>
         }
       />
-      <div className="space-y-5">
-        {healthFailed ? (
-          <ConsoleFeedback state={health ? 'stale' : 'error'} title={health ? 'Showing the last loaded gateway health.' : 'Could not load gateway health.'}
-            onRetry={() => void loadHealth()} retryLabel="Retry health" />
-        ) : !health ? <ConsoleFeedback state="loading" title="Loading gateway health…" /> : null}
-        {openCircuits.length > 0 || problemKeys.length > 0 ? (
-          <Alert status="warning">
-            <Alert.Indicator />
-            <Alert.Content>
-              <Alert.Title>Needs attention</Alert.Title>
-              <ul className="list-inside list-disc space-y-1 text-sm">
-                  {openCircuits.map((provider) => (
-                    <li className="wrap-anywhere" key={provider.provider_id}>
-                      {provider.name || `Provider #${provider.provider_id}`} circuit is {provider.circuit.state.replaceAll('_', ' ')} ({count(provider.circuit.consecutive_failures)} consecutive failures).
-                    </li>
-                  ))}
-                  {problemKeys.map(({ provider, key }) => (
-                    <li className="wrap-anywhere" key={key.id}>
-                      {key.alias || key.key_hint || `Key #${key.id}`} on {providerName(provider)} is {key.status}{key.status_reason ? ` · ${key.status_reason}` : ''}
-                    </li>
-                  ))}
-              </ul>
-            </Alert.Content>
-          </Alert>
-        ) : null}
 
-        <section className="space-y-3" aria-labelledby="overview-metrics">
-          <h2 className="font-semibold text-foreground" id="overview-metrics">Metrics · Last {hoursLabel(hours)}</h2>
-          {statsFailed ? (
-            <ConsoleFeedback state={stats ? 'stale' : 'error'} title="Could not load overview statistics."
-              description={stats ? `Showing data for the last ${hoursLabel(hours)}.` : undefined}
-              onRetry={() => void loadStats()} retryLabel="Retry statistics" />
-          ) : !stats || staleRange ? (
-            <ConsoleFeedback state="loading" title={`Loading statistics for the last ${hoursLabel(requestedHours)}…`}
-              description={staleRange ? `Showing data for the last ${hoursLabel(hours)}.` : undefined} />
-          ) : null}
-          {totals ? (
-            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
-              <ConsoleMetric label="Requests" value={count(totals.requests)} detail={`${count(totals.failovered)} with failover`} />
-              <ConsoleMetric label="Success rate"
-                value={totals.requests > 0 ? formatShare((totals.ok / totals.requests) * 100) : 'Unavailable'}
-                detail={`${count(totals.ok)} successful · ${count(totals.requests - totals.ok)} failed`} />
-              <ConsoleMetric label="Average latency" value={milliseconds(totals.avg_latency)}
-                detail={`TTFB ${milliseconds(totals.avg_ttfb)} · Gateway overhead ${milliseconds(totals.avg_gateway_overhead)}`} />
-              <ConsoleMetric label="Estimated spend" value={nanoUsd(totals.cost_nano_usd)}
-                detail={`Cache read savings ${nanoUsd(totals.cache_savings_nano_usd)}`} />
-              <ConsoleMetric label="30-day spend estimate" value={nanoUsd(totals.cost_nano_usd == null ? null : totals.cost_nano_usd / hours * 720)} />
-            </dl>
-          ) : null}
-        </section>
-
-        <ConsoleTimeChart
-          title="Traffic, failovers, and errors" rows={series} hours={hours} unit="Counts" format={count}
-          series={[{ key: 'requests', label: 'Requests' }, { key: 'failovers', label: 'Failovers' }, { key: 'errors', label: 'Errors' }]}
-          emptyMessage={chartMessage('No traffic in this time range. Choose another range or send a request through the gateway.')}
-        />
-        <ConsoleTimeChart
-          title="Estimated spend and cache read savings" rows={series} series={costSeries} hours={hours} unit="USD" format={nanoUsd}
-          emptyMessage={chartMessage('No spend or savings samples in this time range.')}
-        />
-        <div className="grid min-w-0 gap-5 xl:grid-cols-2">
-          <ConsoleChart
-            title="Model breakdown"
-            description={`Last ${hoursLabel(hours)}. ${modelSpend ? 'Estimated spend (USD).' : 'Showing request counts when model spend is unavailable.'}`}
-            rows={modelRows}
-            columns={[
-              { key: 'model', label: 'Model', render: (row) => row.name },
-              { key: 'requests', label: 'Requests', render: (row) => count(row.requests) },
-              { key: 'spend', label: 'Estimated spend (USD)', render: (row) => nanoUsd(row.cost_nano_usd) },
-            ]}
-            rowKey={(row) => row.id}
-            chart={<RankedBars rows={modelRows} formatValue={modelSpend ? nanoUsd : count} />}
-            emptyMessage={chartMessage('No model usage in this time range.')}
-          />
-          <ConsoleChart
-            title="Provider request share"
-            description={`Last ${hoursLabel(hours)}. Share of requests attributed to providers.`}
-            rows={providerRows}
-            columns={[
-              { key: 'provider', label: 'Provider', render: (row) => row.name },
-              { key: 'requests', label: 'Requests', render: (row) => count(row.requests) },
-              { key: 'share', label: 'Request share', render: (row) => formatShare(row.share) },
-              { key: 'spend', label: 'Estimated spend (USD)', render: (row) => nanoUsd(row.cost_nano_usd) },
-              { key: 'ttfb', label: 'Average TTFB (ms)', render: (row) => milliseconds(row.avg_ttfb) },
-            ]}
-            rowKey={(row) => row.id}
-            chart={<RankedBars rows={providerRows} formatValue={count} showShare scaleByShare />}
-            emptyMessage={chartMessage('No provider traffic in this time range.')}
-          />
-        </div>
-
-        <section className="space-y-3" aria-labelledby="overview-pools">
-          <h2 className="font-semibold text-foreground" id="overview-pools">Provider key pools</h2>
-          {providersFailed ? (
-            <ConsoleFeedback state={providerResult ? 'stale' : 'error'} title={providerResult ? 'Showing the last loaded provider and key status.' : 'Could not load provider and key status.'}
-              onRetry={() => void loadProviders()} retryLabel="Retry providers" />
-          ) : !providerResult ? <ConsoleFeedback state="loading" title="Loading provider key pools…" /> : null}
-          {providerResult && providers.length === 0 ? (
-            <p className="text-sm text-foreground/80">No providers configured. <Link href="#/providers">Open Providers</Link></p>
-          ) : null}
-          <div className="grid min-w-0 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {providers.map((provider) => (
-              <section key={provider.id} className="min-w-0 space-y-3 rounded-xl border border-border bg-surface p-4 text-surface-foreground">
-                <div className="flex flex-wrap items-start justify-between gap-2">
-                  <h3 className="min-w-0 wrap-anywhere font-semibold">{providerName(provider)}</h3>
-                  <Chip variant="soft" color={!provider.enabled ? 'default' : provider.circuit?.state === 'closed' ? 'success' : 'warning'}>
-                    {!provider.enabled ? 'Disabled' : provider.circuit ? `Circuit ${provider.circuit.state.replaceAll('_', ' ')}` : 'Circuit unavailable'}
-                  </Chip>
+      {/* Alerts */}
+      {(openCircuits.length > 0 || brokenKeys.length > 0) && (
+        <Card className="mb-5 border-amber-500/40 bg-amber-500/5 p-3.5 sm:p-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
+            <div className="min-w-0 space-y-1 text-xs sm:text-sm">
+              <div className="font-semibold">Needs Attention</div>
+              {openCircuits.map((p) => (
+                <div key={p.provider_id} className="text-[var(--muted)]">
+                  Provider <span className="font-medium text-[var(--fg)]">{p.name}</span> circuit breaker is{' '}
+                  <StatusBadge status={p.circuit.state} /> ({p.circuit.consecutive_failures} consecutive failures)
                 </div>
-                {provider.keys.length === 0 ? (
-                  <p className="text-sm text-foreground/80">No keys for this provider. <Link href="#/keys">Open API Keys</Link></p>
-                ) : (
-                  <ul className="space-y-2">
-                    {provider.keys.map((key) => (
-                      <li key={key.id} className="space-y-1 border-t border-separator pt-2 text-sm">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="min-w-0 wrap-anywhere font-mono">{key.alias || key.key_hint || `Key #${key.id}`}</span>
-                          <Chip color={keyColors[key.status]} variant="soft" className="capitalize">{key.status.replaceAll('_', ' ')}</Chip>
-                        </div>
-                        {key.status_reason ? <p className="wrap-anywhere text-foreground/80">{key.status_reason}</p> : null}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
+              ))}
+              {brokenKeys.slice(0, 5).map(({ provider, key }) => (
+                <div key={key.id} className="text-[var(--muted)] break-words">
+                  Key <span className="font-mono text-[var(--fg)]">{key.alias || key.key_hint}</span> on{' '}
+                  <span className="font-medium text-[var(--fg)]">{provider}</span> is{' '}
+                  <StatusBadge status={key.status} /> {key.status_reason ? `— ${key.status_reason}` : ''}
+                </div>
+              ))}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {/* KPI Grid: 2x2 on mobile, 4 across on desktop */}
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <KpiCard
+          icon={<Activity className="h-4 w-4 text-blue-500" />}
+          label="Requests"
+          value={fmtNumber(totals?.requests)}
+          sub={`${fmtNumber(totals?.failovered ?? 0)} failovered`}
+        />
+        <KpiCard
+          icon={<CheckCircle2 className="h-4 w-4 text-emerald-500" />}
+          label="Success Rate"
+          value={successRate === '—' ? '—' : `${successRate}%`}
+          sub={`${fmtNumber(totals?.ok)} ok · ${fmtNumber((totals?.requests ?? 0) - (totals?.ok ?? 0))} err`}
+        />
+        <KpiCard
+          icon={<Clock className="h-4 w-4 text-violet-500" />}
+          label="Latency / TTFB"
+          value={`${fmtMs(totals?.avg_latency)} / ${fmtMs(totals?.avg_ttfb)}`}
+          sub={`GW overhead ${fmtMs(totals?.avg_gateway_overhead)}`}
+        />
+        <KpiCard
+          icon={<Coins className="h-4 w-4 text-amber-500" />}
+          label={`Est. Cost (${range})`}
+          value={fmtNanoUsd(totals?.cost_nano_usd)}
+          sub={`~${fmtUsdShort(monthlyProjectedUsd)}/mo · saved ${fmtNanoUsd(totals?.cache_savings_nano_usd)}`}
+        />
+      </div>
+
+      {/* Charts Row 1: Traffic & Cost Estimation Over Time */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Traffic, Failovers &amp; Errors</h2>
+            <Badge tone="info">{range}</Badge>
+          </div>
+          <div className="h-56 sm:h-64 w-full">
+            {seriesData.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-sm text-[var(--muted)]">
+                No traffic recorded in this time window yet.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={seriesData} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="reqFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0.02} />
+                    </linearGradient>
+                    <linearGradient id="errFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#ef4444" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#ef4444" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
+                  <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: 'var(--surface)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area type="monotone" dataKey="requests" stroke="#3b82f6" strokeWidth={2} fill="url(#reqFill)" name="Requests" />
+                  <Area type="monotone" dataKey="failovers" stroke="#f59e0b" strokeWidth={1.5} fill="#f59e0b" fillOpacity={0.14} name="Failovers" />
+                  <Area type="monotone" dataKey="errors" stroke="#ef4444" strokeWidth={1.5} fill="url(#errFill)" name="Errors" />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <TrendingUp className="h-4 w-4 text-amber-500" />
+              <h2 className="text-sm font-semibold">Cost &amp; Cache Savings Over Time</h2>
+            </div>
+            <Badge tone="success">~{fmtUsdShort(monthlyProjectedUsd)}/mo</Badge>
+          </div>
+          <div className="h-56 sm:h-64 w-full">
+            {seriesData.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-sm text-[var(--muted)]">
+                Sync model prices &amp; send requests to visualize spend.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={seriesData} margin={{ top: 4, right: 8, left: -8, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="costFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#f97316" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#f97316" stopOpacity={0.02} />
+                    </linearGradient>
+                    <linearGradient id="saveFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
+                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                  <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
+                  <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} tickFormatter={(v) => fmtUsdShort(Number(v))} />
+                  <Tooltip
+                    formatter={(value: unknown) => [fmtUsdShort(Number(value ?? 0))]}
+                    contentStyle={{
+                      backgroundColor: 'var(--surface)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '10px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Area type="monotone" dataKey="costUsd" stroke="#f97316" strokeWidth={2} fill="url(#costFill)" name="Est. Spend ($)" />
+                  <Area type="monotone" dataKey="savingsUsd" stroke="#10b981" strokeWidth={2} fill="url(#saveFill)" name="Cache Savings ($)" />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Charts Row 2: Model Spend Donut + Provider Traffic */}
+      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold">
+              {hasModelCosts ? 'Spend Share by Model' : 'Traffic Share by Model'}
+            </h2>
+            <Badge tone="neutral">{hasModelCosts ? 'USD' : 'Requests'}</Badge>
+          </div>
+          {modelPieData.length === 0 ? (
+            <div className="flex h-48 items-center justify-center text-sm text-[var(--muted)]">
+              No model usage yet.
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-4 sm:flex-row">
+              <div className="h-48 w-48 shrink-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={modelPieData}
+                      dataKey="value"
+                      nameKey="name"
+                      innerRadius={48}
+                      outerRadius={78}
+                      paddingAngle={2}
+                    >
+                      {modelPieData.map((_, i) => (
+                        <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      formatter={(val: unknown) => [
+                        hasModelCosts ? fmtUsdShort(Number(val ?? 0)) : fmtNumber(Number(val ?? 0)),
+                      ]}
+                      contentStyle={{
+                        backgroundColor: 'var(--surface)',
+                        border: '1px solid var(--border)',
+                        borderRadius: '10px',
+                        fontSize: '12px',
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="w-full min-w-0 flex-1 space-y-2">
+                {modelPieData.map((m, i) => (
+                  <div key={m.name} className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
+                      />
+                      <span className="truncate font-mono">{m.name}</span>
+                    </div>
+                    <span className="shrink-0 font-mono text-[var(--muted)]">
+                      {hasModelCosts ? fmtNanoUsd(m.costNano) : `${fmtNumber(m.requests)} req`}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold">Provider Distribution &amp; Cost</h2>
+            <Zap className="h-4 w-4 text-[var(--muted)]" />
+          </div>
+          <div className="space-y-3">
+            {(stats?.by_provider ?? []).length === 0 ? (
+              <p className="text-sm text-[var(--muted)]">No provider traffic yet.</p>
+            ) : (
+              stats!.by_provider.map((row) => {
+                const name = providerMap.get(row.provider_id)?.name ?? `Provider #${row.provider_id}`;
+                const pct = totals?.requests ? Math.round((row.requests / totals.requests) * 100) : 0;
+                return (
+                  <div key={row.provider_id} className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                      <span className="font-medium">{name}</span>
+                      <span className="font-mono text-[var(--muted)]">
+                        {fmtNumber(row.requests)} ({pct}%) · {fmtNanoUsd(row.cost_nano_usd)} · {fmtMs(row.avg_ttfb)}
+                      </span>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-[var(--surface-2)]">
+                      <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Key Health Matrix */}
+      <Card className="mt-5 p-4 sm:p-5">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-sm font-semibold">Provider &amp; Key Pool Health Matrix</h2>
+          <ShieldAlert className="h-4 w-4 text-[var(--muted)]" />
+        </div>
+        {providers.length === 0 ? (
+          <p className="text-sm text-[var(--muted)]">No providers configured yet. Go to Providers to add one.</p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {providers.map((p) => (
+              <div key={p.id} className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium">{p.name}</span>
+                  <StatusBadge status={p.enabled ? (p.circuit?.state ?? 'closed') : 'disabled'} />
+                </div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {p.keys.length === 0 ? (
+                    <span className="text-xs text-[var(--muted)]">No keys</span>
+                  ) : (
+                    p.keys.map((k) => (
+                      <span
+                        key={k.id}
+                        title={`${k.alias || k.key_hint}: ${k.status}${k.status_reason ? ` (${k.status_reason})` : ''}`}
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] ${
+                          k.status === 'active'
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                            : k.status === 'rate_limited'
+                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                              : k.status === 'disabled'
+                                ? 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]'
+                                : 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {k.alias || k.key_hint}
+                      </span>
+                    ))
+                  )}
+                </div>
+              </div>
             ))}
           </div>
-        </section>
-      </div>
+        )}
+      </Card>
     </div>
+  );
+}
+
+function KpiCard({
+  icon,
+  label,
+  value,
+  sub,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  sub: string;
+}) {
+  return (
+    <Card className="p-3.5 sm:p-4">
+      <div className="flex items-center justify-between gap-1 text-xs font-medium text-[var(--muted)]">
+        <span className="truncate">{label}</span>
+        <span className="shrink-0">{icon}</span>
+      </div>
+      <div className="mt-1.5 text-lg font-semibold tracking-tight sm:text-2xl truncate">{value}</div>
+      <div className="mt-1 text-[11px] sm:text-xs text-[var(--muted)] truncate">{sub}</div>
+    </Card>
   );
 }
