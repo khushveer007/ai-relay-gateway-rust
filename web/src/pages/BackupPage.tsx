@@ -5,6 +5,7 @@ import { ConsolePageHeader } from '@/components/console-ui';
 
 type Outcome = { kind: 'success' | 'error'; message: string; detail?: string };
 type RestoreFile = { filename: string; bundle: unknown };
+type MaintenanceResult = { report: string; completedAt: Date };
 
 function gatewayDetails(error: unknown) {
   return error instanceof ApiError ? `Gateway returned HTTP ${error.status}.` : 'Check the gateway connection.';
@@ -86,6 +87,7 @@ function BackupDownload({ label, pendingLabel, success, failure, action }: {
 
 export function BackupPage() {
   const picker = useRef<HTMLInputElement>(null);
+  const keepCurrent = useRef<HTMLButtonElement>(null);
   const pendingFile = useRef<RestoreFile | null>(null);
   const fileRead = useRef(0);
   const restoreInFlight = useRef(false);
@@ -94,8 +96,9 @@ export function BackupPage() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreOutcome, setRestoreOutcome] = useState<Outcome | null>(null);
+  const maintenanceInFlight = useRef(false);
   const [runningMaint, setRunningMaint] = useState(false);
-  const [maintReport, setMaintReport] = useState<string | null>(null);
+  const [maintenance, setMaintenance] = useState<MaintenanceResult | null>(null);
   const [maintOutcome, setMaintOutcome] = useState<Outcome | null>(null);
 
   function clearSelection() {
@@ -156,16 +159,18 @@ export function BackupPage() {
   }
 
   async function runMaintenance() {
-    if (runningMaint) return;
+    if (maintenanceInFlight.current) return;
+    maintenanceInFlight.current = true;
     setRunningMaint(true);
     setMaintOutcome(null);
     try {
       const report = await api.post<Record<string, unknown>>('/maintenance/run');
-      setMaintReport(JSON.stringify(report, null, 2));
+      setMaintenance({ report: JSON.stringify(report, null, 2), completedAt: new Date() });
       setMaintOutcome({ kind: 'success', message: 'Maintenance completed' });
     } catch (error) {
       setMaintOutcome({ kind: 'error', message: "Couldn't run maintenance. Check the gateway response and try again.", detail: gatewayDetails(error) });
     } finally {
+      maintenanceInFlight.current = false;
       setRunningMaint(false);
     }
   }
@@ -206,22 +211,47 @@ export function BackupPage() {
           </Surface>
         </div>
 
-        <Surface aria-labelledby="maintenance-heading" role="region" className="min-w-0 space-y-3 rounded-xl p-4 sm:p-5">
-          <h2 id="maintenance-heading" className="text-lg font-semibold">Maintenance</h2>
-          <Button variant="outline" isPending={runningMaint} onPress={() => void runMaintenance()}>
-            {runningMaint ? 'Running maintenance…' : 'Run maintenance'}
-          </Button>
+        <Surface aria-labelledby="maintenance-heading" role="region" className="min-w-0 space-y-4 rounded-xl p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 id="maintenance-heading" className="text-lg font-semibold">Maintenance</h2>
+            <Button variant="outline" isPending={runningMaint} onPress={() => void runMaintenance()}>
+              {runningMaint ? 'Running maintenance…' : 'Run maintenance'}
+            </Button>
+          </div>
+          {runningMaint ? <span role="status" className="sr-only">Running maintenance…</span> : null}
           <OperationFeedback outcome={maintOutcome} />
-          {maintReport ? (
-            <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-secondary p-3 font-mono text-sm">{maintReport}</pre>
-          ) : null}
+          <div>
+            <h3 id="maintenance-report-heading" className="text-sm font-semibold">Maintenance report</h3>
+            {maintenance ? (
+              <>
+                <p className="mt-1 text-sm text-foreground/80">
+                  {maintOutcome?.kind === 'error' ? 'Last successful run' : 'Completed'}{' '}
+                  <time dateTime={maintenance.completedAt.toISOString()}>{maintenance.completedAt.toLocaleString()}</time>
+                </p>
+                <div
+                  role="region"
+                  aria-labelledby="maintenance-report-heading"
+                  tabIndex={0}
+                  className="mt-2 max-h-80 overflow-auto rounded-lg bg-surface-secondary p-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                >
+                  <pre className="whitespace-pre-wrap font-mono text-sm [overflow-wrap:anywhere]">{maintenance.report}</pre>
+                </div>
+              </>
+            ) : <p className="mt-1 text-sm text-foreground/80">Run maintenance to see a report.</p>}
+          </div>
         </Surface>
       </div>
 
       <AlertDialog.Root isOpen={confirmOpen} onOpenChange={(open) => {
         if (!open && !restoreInFlight.current) clearSelection();
       }}>
-        <AlertDialog.Backdrop isDismissable={false} isKeyboardDismissDisabled={restoring}>
+        <AlertDialog.Backdrop
+          isDismissable={false}
+          isKeyboardDismissDisabled={restoring}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) keepCurrent.current?.focus();
+          }}
+        >
           <AlertDialog.Container>
             <AlertDialog.Dialog className="min-w-0">
               <AlertDialog.Header className="shrink-0">
@@ -234,7 +264,7 @@ export function BackupPage() {
               </AlertDialog.Body>
               <AlertDialog.Footer className="shrink-0">
                 {restoring ? <span role="status" className="sr-only">Restoring configuration…</span> : null}
-                <Button autoFocus isDisabled={restoring} slot="close" variant="tertiary">Keep current configuration</Button>
+                <Button ref={keepCurrent} autoFocus isDisabled={restoring} slot="close" variant="tertiary">Keep current configuration</Button>
                 <Button className="text-[color:var(--eclipse)]" isPending={restoring} onPress={() => void restore()} variant="danger">
                   {restoring ? 'Restoring configuration…' : 'Restore configuration'}
                 </Button>
