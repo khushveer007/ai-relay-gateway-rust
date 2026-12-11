@@ -5,17 +5,17 @@ milestone_name: HeroUI v3 Console Redesign
 current_phase: 04
 current_phase_name: Whole-Console Verification and Packaging
 current_plan: 04-04
-status: ready_to_execute
-stopped_at: Phase 04 gap plan ready for arm64 artifact verification and runtime smoke
-last_updated: "2026-12-11T16:41:55.357Z"
+status: verifying
+stopped_at: Completed 04-04-PLAN.md; Phase 04 verification pending
+last_updated: "2026-12-11T16:59:13.733Z"
 last_activity: 2026-12-11
-last_activity_desc: Planned QA-05 closure using the successful arm64 jobs from Release run 48818836967
-state_head: 1ad1edf8be659fddf6e323543acc27283747346a
+last_activity_desc: Verified the arm64 artifacts and smoke from Release run 48818836967
+state_head: f8f86378d7dc4fdb39e4277637b7c12d50f2ed24
 progress:
   total_phases: 4
   completed_phases: 3
   total_plans: 13
-  completed_plans: 12
+  completed_plans: 13
   percent: 75
 ---
 
@@ -31,18 +31,18 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 ## Current Position
 
 Milestone: v1.0 HeroUI v3 Console Redesign
-Phase: 04 (Whole-Console Verification and Packaging) — READY TO EXECUTE
-Current Plan: 04-04
+Phase: 04 (Whole-Console Verification and Packaging)
+Current Plan: 4
 Total Plans in Phase: 4
-Status: Ready to execute
-Last activity: 2026-12-11 — Planned QA-05 closure using the successful arm64 jobs from Release run 48818836967
+Status: Phase complete — ready for verification
+Last activity: 2026-12-11 — Verified the arm64 artifacts and smoke from Release run 48818836967
 
-Progress: [████████░░] 75% (12/13 plans)
+Progress: [████████░░] 75% (13/13 plans)
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 12
+- Total plans completed: 13
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -70,6 +70,7 @@ Progress: [████████░░] 75% (12/13 plans)
 | Phase 03 P02 | 42min | 3 tasks | 5 files |
 | Phase 03 P03 | 21min | 3 tasks | 5 files |
 | Phase 04 P01 | 3min | 3 tasks | 8 files |
+| Phase 04 P04 | 6min | 3 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -87,14 +88,15 @@ See the Key Decisions table in PROJECT.md.
 - [Phase 02]: Use theme foreground for catalog tab labels and tester field descriptions to preserve contrast in both modes.
 - [Phase 02]: Preserve saved pricing precision while applying the 0.0001 step to newly edited amounts.
 - [Phase 04]: Toast uses the D-02 fallback in console-ui.tsx (legacy 4200ms, polite, no pause-on-hover); native HeroUI toast rejected.
+- [Phase 04]: Use a read-only static QEMU mount to invoke the pinned arm64 image's gateway on the x86_64 test host.
 
 ### Pending Todos
 
-- Execute 04-04 to verify the retained arm64 artifacts, smoke-test the pinned image, and re-run Phase 04 verification.
+- Re-run Phase 04 verification with the completed 04-04 packaging evidence.
 
 ### Blockers/Concerns
 
-- QA-05 remains open pending arm64 runtime smoke against the exact image built by Release run 48818836967.
+- QA-05 awaits phase verification of the passing arm64 build and runtime smoke evidence.
 
 ## Deferred Items
 
@@ -104,6 +106,6 @@ See the Key Decisions table in PROJECT.md.
 
 ## Session Continuity
 
-Last session: 2026-12-11T16:41:55Z
-Stopped at: Phase 04 gap plan ready for arm64 artifact verification and runtime smoke
-Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-04-PLAN.md
+Last session: 2026-12-11T16:58:48.494Z
+Stopped at: Completed 04-04-PLAN.md; Phase 04 verification pending
+Resume file: None
