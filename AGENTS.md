@@ -4,6 +4,8 @@
 
 Self-hosted, single-binary Rust AI Relay Gateway built with Axum, Tokio, Reqwest (Rustls), SQLx (SQLite WAL), and an embedded React + TypeScript + Tailwind CSS admin dashboard.
 
+Before planning or implementing console UI changes, read [DESIGN.md](DESIGN.md) for HeroUI v3 default-theme guidance.
+
 ## Repository Layout
 
 - `src/main.rs` — CLI entry point (`serve`, `hash-password`, `rotate-encryption-key`, `backup`, `restore`, `import-legacy`, `migrate`).

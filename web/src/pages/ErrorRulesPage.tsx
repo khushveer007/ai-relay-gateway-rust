@@ -1,367 +1,463 @@
-import { useEffect, useState } from 'react';
-import { FlaskConical, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import { Button, Checkbox, FieldError, Form, Input, Label, TextArea, TextField } from '@heroui/react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, type ErrorAction, type ErrorRuleDTO, type ProviderDTO } from '@/lib/api';
 import {
-  Badge,
-  Button,
-  Card,
-  Field,
-  Input,
-  Modal,
-  PageHeader,
-  Select,
-  Textarea,
-  useToast,
-} from '@/components/ui';
+  ConsoleActionsMenu, ConsoleConfirmDialog, ConsoleDataRegion, ConsoleFeedback,
+  ConsoleModal, ConsolePageHeader, ConsoleSelect, ConsoleTextField, type ConsoleTableColumn,
+} from '@/components/console-ui';
 
-const ACTIONS: ErrorAction[] = [
-  'EXHAUSTED',
-  'INVALID_KEY',
-  'RATE_LIMITED',
-  'UPSTREAM_ERROR',
-  'CLIENT_ERROR',
-];
+const actions: ErrorAction[] = ['EXHAUSTED', 'INVALID_KEY', 'RATE_LIMITED', 'UPSTREAM_ERROR', 'CLIENT_ERROR'];
+const actionOptions = actions.map((action) => ({ value: action, label: action }));
+const globalScope = '0';
+
+interface RuleDraft {
+  provider: string;
+  priority: string;
+  status: string;
+  regex: string;
+  action: ErrorAction;
+  cooldown: string;
+  note: string;
+  enabled: boolean;
+}
+
+interface RuleTestResult {
+  action: ErrorAction;
+  rule_id: number | null;
+  cooldown_s: number | null;
+  reason: string;
+}
+
+type RuleErrors = Partial<Record<'priority' | 'status' | 'regex' | 'cooldown', string>>;
+type ReadKey = 'rules' | 'providers';
+type ReadError = Partial<Record<ReadKey, string>>;
+
+const defaultDraft: RuleDraft = {
+  provider: globalScope,
+  priority: '100',
+  status: '',
+  regex: '',
+  action: 'RATE_LIMITED',
+  cooldown: '60',
+  note: '',
+  enabled: true,
+};
+
+function validInteger(value: string, min: number, max: number) {
+  return value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
+}
+
+function validStatusRanges(value: string) {
+  return value.split(/[,\s]+/u).filter(Boolean).every((segment) => {
+    const parts = segment.split('-');
+    return parts.length <= 2 && parts.every((part) => /^\d{3}$/.test(part) && validInteger(part, 100, 999)) &&
+      (parts.length === 1 || Number(parts[0]) <= Number(parts[1]));
+  });
+}
+
+function payloadForRule(rule: ErrorRuleDTO) {
+  return {
+    provider_id: rule.provider_id,
+    priority: rule.priority,
+    status_codes: rule.status_codes,
+    body_regex: rule.body_regex,
+    action: rule.action,
+    cooldown_s: rule.action === 'RATE_LIMITED' ? rule.cooldown_s : null,
+    note: rule.note,
+    enabled: rule.enabled,
+  };
+}
 
 export function ErrorRulesPage() {
-  const { toast } = useToast();
-  const [rules, setRules] = useState<ErrorRuleDTO[]>([]);
-  const [providers, setProviders] = useState<ProviderDTO[]>([]);
-  const [modalOpen, setModalOpen] = useState(false);
+  const [rules, setRules] = useState<ErrorRuleDTO[] | null>(null);
+  const [providers, setProviders] = useState<ProviderDTO[] | null>(null);
+  const [loading, setLoading] = useState<Record<ReadKey, boolean>>({ rules: true, providers: true });
+  const [readErrors, setReadErrors] = useState<ReadError>({});
+  const readRequests = useRef<Partial<Record<ReadKey, AbortController>>>({});
+
+  const [draft, setDraft] = useState<RuleDraft | null>(null);
   const [editing, setEditing] = useState<ErrorRuleDTO | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<RuleErrors>({});
+  const [deleteTarget, setDeleteTarget] = useState<ErrorRuleDTO | null>(null);
+  const [pending, setPending] = useState<'save' | 'toggle' | 'delete' | null>(null);
+  const [mutationError, setMutationError] = useState('');
+  const [notice, setNotice] = useState('');
+  const writeRequest = useRef<AbortController | null>(null);
+  const createButton = useRef<HTMLButtonElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const editorForm = useRef<HTMLFormElement>(null);
+  const focusAfterClose = useRef(false);
+  const deferredFocusField = useRef<string | null>(null);
 
-  const [providerId, setProviderId] = useState('');
-  const [priority, setPriority] = useState('100');
-  const [statusCodes, setStatusCodes] = useState('');
-  const [bodyRegex, setBodyRegex] = useState('');
-  const [action, setAction] = useState<ErrorAction>('RATE_LIMITED');
-  const [cooldownS, setCooldownS] = useState('60');
-  const [note, setNote] = useState('');
-  const [enabled, setEnabled] = useState(true);
-
-  // Rule tester state
-  const [testProviderId, setTestProviderId] = useState('0');
+  const [testProvider, setTestProvider] = useState(globalScope);
   const [testStatus, setTestStatus] = useState('200');
   const [testRetryAfter, setTestRetryAfter] = useState('');
   const [testBody, setTestBody] = useState('{"error":{"message":"insufficient_quota"}}');
-  const [testResult, setTestResult] = useState<{
-    action: ErrorAction;
-    rule_id: number | null;
-    cooldown_s: number | null;
-    reason: string;
-  } | null>(null);
+  const [testStatusError, setTestStatusError] = useState('');
+  const [testError, setTestError] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<RuleTestResult | null>(null);
+  const testRequest = useRef<AbortController | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async (key: ReadKey) => {
+    readRequests.current[key]?.abort();
+    const controller = new AbortController();
+    readRequests.current[key] = controller;
+    setLoading((prior) => ({ ...prior, [key]: true }));
+    setReadErrors((prior) => ({ ...prior, [key]: undefined }));
     try {
-      const [rRes, pRes] = await Promise.all([
-        api.get<{ rules: ErrorRuleDTO[] }>('/rules'),
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
-      ]);
-      setRules(rRes.rules);
-      setProviders(pRes.providers);
-    } catch (e) {
-      toast((e as Error).message, 'error');
+      if (key === 'rules') {
+        const response = await api.get<{ rules: ErrorRuleDTO[] }>('/rules', { signal: controller.signal });
+        if (!controller.signal.aborted) setRules(response.rules);
+      } else {
+        const response = await api.get<{ providers: ProviderDTO[] }>('/providers', { signal: controller.signal });
+        if (!controller.signal.aborted) setProviders(response.providers);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setReadErrors((prior) => ({ ...prior, [key]: (error as Error).message }));
+    } finally {
+      if (!controller.signal.aborted) setLoading((prior) => ({ ...prior, [key]: false }));
     }
-  };
-
-  useEffect(() => {
-    void load();
   }, []);
 
-  const providerMap = new Map(providers.map((p) => [p.id, p.name]));
-
-  const openCreate = () => {
-    setEditing(null);
-    setProviderId('');
-    setPriority('100');
-    setStatusCodes('');
-    setBodyRegex('');
-    setAction('RATE_LIMITED');
-    setCooldownS('60');
-    setNote('');
-    setEnabled(true);
-    setModalOpen(true);
-  };
-
-  const openEdit = (r: ErrorRuleDTO) => {
-    setEditing(r);
-    setProviderId(r.provider_id ? String(r.provider_id) : '');
-    setPriority(String(r.priority));
-    setStatusCodes(r.status_codes);
-    setBodyRegex(r.body_regex ?? '');
-    setAction(r.action);
-    setCooldownS(String(r.cooldown_s ?? 60));
-    setNote(r.note ?? '');
-    setEnabled(r.enabled);
-    setModalOpen(true);
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const payload = {
-      provider_id: providerId ? Number(providerId) : null,
-      priority: Number(priority) || 100,
-      status_codes: statusCodes,
-      body_regex: bodyRegex.trim() || null,
-      action,
-      cooldown_s: action === 'RATE_LIMITED' ? Number(cooldownS) || 60 : null,
-      note: note.trim() || null,
-      enabled,
+  useEffect(() => {
+    void load('rules');
+    void load('providers');
+    return () => {
+      Object.values(readRequests.current).forEach((controller) => controller.abort());
+      testRequest.current?.abort();
+      writeRequest.current?.abort();
     };
+  }, [load]);
+
+  const providerOptions = (providers ?? []).map((provider) => ({ value: String(provider.id), label: provider.name }));
+  const scopeName = (id: number | null) => id === null ? 'Global' :
+    providerOptions.find((option) => option.value === String(id))?.label ?? 'Provider #' + id;
+  const choicesFor = (id: string, label: string) => [
+    { value: globalScope, label },
+    ...providerOptions,
+    ...(id !== globalScope && !providerOptions.some((option) => option.value === id)
+      ? [{ value: id, label: 'Provider #' + id }] : []),
+  ];
+
+  useEffect(() => {
+    if (!draft && !deleteTarget && !pending && focusAfterClose.current) {
+      focusAfterClose.current = false;
+      requestAnimationFrame(() => {
+        (opener.current?.isConnected ? opener.current : createButton.current)?.focus();
+      });
+    }
+    if (draft && !pending && deferredFocusField.current) {
+      const field = editorForm.current?.elements.namedItem(deferredFocusField.current) as HTMLElement | null;
+      deferredFocusField.current = null;
+      field?.focus();
+    }
+  }, [draft, deleteTarget, pending]);
+
+  function rememberTrigger(trigger: Element | null) {
+    opener.current = trigger instanceof HTMLElement ? trigger : null;
+  }
+
+  function openEditor(rule: ErrorRuleDTO | null, trigger: Element | null) {
+    if (writeRequest.current) return;
+    rememberTrigger(trigger);
+    setMutationError('');
+    setFieldErrors({});
+    setEditing(rule);
+    setDraft(rule ? {
+      provider: rule.provider_id === null ? globalScope : String(rule.provider_id),
+      priority: String(rule.priority),
+      status: rule.status_codes,
+      regex: rule.body_regex ?? '',
+      action: rule.action,
+      cooldown: String(rule.cooldown_s ?? 60),
+      note: rule.note ?? '',
+      enabled: rule.enabled,
+    } : defaultDraft);
+  }
+
+  function closeEditor() {
+    focusAfterClose.current = true;
+    setDraft(null);
+    setMutationError('');
+  }
+
+  function setField<K extends keyof RuleDraft>(field: K, value: RuleDraft[K]) {
+    setDraft((prior) => prior && { ...prior, [field]: value });
+    setFieldErrors((prior) => ({ ...prior, [field]: undefined }));
+  }
+
+  async function changeRule(
+    operation: NonNullable<typeof pending>,
+    write: (signal: AbortSignal) => Promise<unknown>,
+    success: string,
+    onSuccess?: () => void,
+  ) {
+    if (writeRequest.current) return;
+    const request = new AbortController();
+    writeRequest.current = request;
+    setPending(operation);
+    setMutationError('');
+    setNotice('');
     try {
-      if (editing) {
-        await api.put(`/rules/${editing.id}`, payload);
-        toast('Updated error rule', 'success');
-      } else {
-        await api.post('/rules', payload);
-        toast('Created error rule', 'success');
+      await write(request.signal);
+      if (request.signal.aborted) return;
+      onSuccess?.();
+      setNotice(success);
+      await load('rules');
+    } catch (error) {
+      if (request.signal.aborted) return;
+      const message = (error as Error).message;
+      setMutationError(message);
+      if (operation === 'save') {
+        const field = /regex/.test(message) ? 'regex' : /status_codes/.test(message) ? 'status' : 'priority';
+        if (field !== 'priority') setFieldErrors((prior) => ({ ...prior, [field]: message }));
+        deferredFocusField.current = field;
       }
-      setModalOpen(false);
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
+      if (operation === 'delete') throw error;
+    } finally {
+      if (writeRequest.current === request) writeRequest.current = null;
+      if (!request.signal.aborted) setPending(null);
     }
-  };
+  }
 
-  const removeRule = async (r: ErrorRuleDTO) => {
-    if (!confirm('Delete this error classification rule?')) return;
-    try {
-      await api.del(`/rules/${r.id}`);
-      toast('Deleted rule', 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
+  function saveRule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!draft || writeRequest.current) return;
+    const errors: RuleErrors = {};
+    const regex = draft.regex.trim();
+    const status = draft.status.split(/[,\s]+/u).filter(Boolean).join(',');
+    if (!validInteger(draft.priority, 0, 100_000)) errors.priority = 'Enter a whole number from 0 to 100,000.';
+    if (!validStatusRanges(status)) errors.status = 'Enter codes or inclusive ranges from 100 to 999.';
+    else if (!status && !regex) errors.status = 'Enter a status filter, a body regex, or both.';
+    if (new TextEncoder().encode(regex).length > 2000) errors.regex = 'Enter a body regex of up to 2,000 UTF-8 bytes.';
+    if (draft.action === 'RATE_LIMITED' && !validInteger(draft.cooldown, 1, 604_800)) {
+      errors.cooldown = 'Enter a whole number from 1 to 604,800 seconds.';
     }
-  };
+    setFieldErrors(errors);
+    const first = Object.keys(errors)[0];
+    if (first) {
+      (event.currentTarget.elements.namedItem(first) as HTMLElement | null)?.focus();
+      return;
+    }
 
-  const runTest = async (e: React.FormEvent) => {
-    e.preventDefault();
+    const payload = {
+      provider_id: draft.provider === globalScope ? null : Number(draft.provider),
+      priority: Number(draft.priority),
+      status_codes: status,
+      body_regex: regex || null,
+      action: draft.action,
+      cooldown_s: draft.action === 'RATE_LIMITED' ? Number(draft.cooldown) : null,
+      note: draft.note.trim() || null,
+      enabled: draft.enabled,
+    };
+    void changeRule('save', (signal) => editing
+      ? api.put('/rules/' + editing.id, payload, { signal })
+      : api.post('/rules', payload, { signal }),
+      editing ? 'Error rule updated.' : 'Error rule created.', closeEditor);
+  }
+
+  async function classify(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (testRequest.current) return;
+    if (!validInteger(testStatus, 100, 999)) {
+      setTestStatusError('Enter a whole HTTP status from 100 to 999.');
+      (event.currentTarget.elements.namedItem('test-status') as HTMLInputElement | null)?.focus();
+      return;
+    }
+
+    const request = new AbortController();
+    testRequest.current = request;
+    setTesting(true);
+    setTestError('');
+    setTestResult(null);
     try {
-      const res = await api.post<{
-        action: ErrorAction;
-        rule_id: number | null;
-        cooldown_s: number | null;
-        reason: string;
-      }>('/rules/test', {
-        provider_id: Number(testProviderId) || 0,
-        status: Number(testStatus) || 200,
+      const result = await api.post<RuleTestResult>('/rules/test', {
+        provider_id: Number(testProvider),
+        status: Number(testStatus),
         body: testBody,
         retry_after: testRetryAfter.trim() || null,
-      });
-      setTestResult(res);
-    } catch (err) {
-      toast((err as Error).message, 'error');
+      }, { signal: request.signal });
+      if (!request.signal.aborted) setTestResult(result);
+    } catch (error) {
+      if (!request.signal.aborted) setTestError((error as Error).message);
+    } finally {
+      if (testRequest.current === request) testRequest.current = null;
+      if (!request.signal.aborted) setTesting(false);
     }
-  };
+  }
+
+  function closeDelete() {
+    focusAfterClose.current = true;
+    setDeleteTarget(null);
+    setMutationError('');
+  }
+
+  const columns: ConsoleTableColumn<ErrorRuleDTO>[] = [
+    { key: 'scope', label: 'Scope and priority', isRowHeader: true, render: (rule) => (
+      <div className="min-w-32 max-w-44 space-y-1">
+        <p className="wrap-anywhere font-medium">{scopeName(rule.provider_id)}</p>
+        <p className="font-mono text-xs tabular-nums">#{rule.id} · Priority {rule.priority}</p>
+        <p className="text-xs text-foreground/80">{rule.origin === 'drop_list' ? 'Inherited' : 'Explicit'}</p>
+      </div>
+    ) },
+    { key: 'status', label: 'HTTP status', render: (rule) => (
+      <code className="block min-w-20 max-w-48 break-all text-xs">{rule.status_codes || 'Any'}</code>
+    ) },
+    { key: 'match', label: 'Body regex and note', render: (rule) => (
+      <div className="min-w-40 max-w-64 space-y-1">
+        {rule.body_regex ? <code className="block break-all text-xs">{rule.body_regex}</code> : <span className="text-foreground/80">Any body</span>}
+        {rule.note ? <p className="wrap-anywhere text-xs text-foreground/80">{rule.note}</p> : null}
+      </div>
+    ) },
+    { key: 'action', label: 'Classification', render: (rule) => (
+      <div className="space-y-1">
+        <code className="font-mono text-xs">{rule.action}</code>
+        {rule.cooldown_s !== null ? <p className="text-xs">Cooldown {rule.cooldown_s}s</p> : null}
+        <p className="text-xs text-foreground/80">{rule.enabled ? 'Enabled' : 'Disabled'}</p>
+      </div>
+    ) },
+    { key: 'actions', label: 'Actions', render: (rule) => (
+      rule.origin === 'drop_list' ? <span className="text-xs text-foreground/80">Managed in Provider</span> : (
+        <div className="flex min-w-max items-center gap-2">
+          <Button type="button" variant="outline" size="sm" className="min-h-11" aria-label={'Edit rule #' + rule.id}
+            isDisabled={pending !== null || loading.rules || !!readErrors.rules}
+            onPress={(event) => openEditor(rule, event.target)}>Edit</Button>
+          <ConsoleActionsMenu label="More" accessibleLabel={'More actions for rule #' + rule.id}
+            isDisabled={pending !== null || loading.rules || !!readErrors.rules}
+            actions={[
+              { id: 'toggle', label: rule.enabled ? 'Disable rule' : 'Enable rule' },
+              { id: 'delete', label: 'Delete rule', variant: 'danger' },
+            ]}
+            onAction={(action) => {
+              if (writeRequest.current) return;
+              rememberTrigger(document.querySelector('[aria-label="More actions for rule #' + rule.id + '"]'));
+              if (action === 'toggle') {
+                focusAfterClose.current = true;
+                void changeRule('toggle', (signal) => api.put('/rules/' + rule.id, {
+                  ...payloadForRule(rule), enabled: !rule.enabled,
+                }, { signal }), rule.enabled ? 'Error rule disabled.' : 'Error rule enabled.');
+              } else if (action === 'delete') {
+                setMutationError('');
+                setDeleteTarget(rule);
+              }
+            }} />
+        </div>
+      )
+    ) },
+  ];
 
   return (
-    <div>
-      <PageHeader
-        title="Error Classification Rules"
-        description="ReDoS-safe linear-time regex & HTTP status rules evaluated per-provider first, then globally by priority."
-        actions={
-          <Button onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Add Rule
+    <div className="min-w-0">
+      <ConsolePageHeader title="Error Rules" description="Configure how gateway responses are classified and test a sample."
+        actions={<Button ref={createButton} type="button" className="min-h-11 [--button-fg:var(--eclipse)]"
+          isDisabled={pending !== null} onPress={(event) => openEditor(null, event.target)}>Add Rule</Button>} />
+      <section aria-labelledby="tester-heading" className="mb-6 min-w-0 space-y-4">
+        <h2 id="tester-heading" className="text-base font-semibold">Rule tester</h2>
+        {readErrors.providers ? <ConsoleFeedback state={providers ? 'stale' : 'partial'} title="Couldn't refresh provider scopes."
+          description={readErrors.providers} onRetry={() => void load('providers')} retryLabel="Retry providers" /> : null}
+        <Form validationBehavior="aria" onSubmit={(event) => void classify(event)} className="min-w-0 space-y-3" aria-busy={testing}>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <ConsoleSelect label="Provider context" value={testProvider} options={choicesFor(testProvider, 'Global rules only')}
+              onChange={setTestProvider} isDisabled={testing} />
+            <TextField type="number" name="test-status" value={testStatus} isRequired isDisabled={testing}
+              isInvalid={!!testStatusError} onChange={(value) => { setTestStatus(value); setTestStatusError(''); }}>
+              <Label>HTTP status</Label><Input className="w-full" min={100} max={999} step={1} />
+              {testStatusError ? <FieldError>{testStatusError}</FieldError> : null}
+            </TextField>
+            <ConsoleTextField label="Retry-After header" description="Optional" value={testRetryAfter} onChange={setTestRetryAfter} isDisabled={testing} />
+          </div>
+          <TextField isDisabled={testing} value={testBody} onChange={setTestBody}>
+            <Label>Sample response body (JSON or SSE)</Label>
+            <TextArea className="w-full font-mono text-xs" spellCheck={false} rows={3} autoComplete="off" />
+          </TextField>
+          <Button type="submit" variant="secondary" className="min-h-11 text-foreground" isPending={testing} isDisabled={testing}>
+            {testing ? 'Classifying…' : 'Classify Sample'}
           </Button>
-        }
-      />
+        </Form>
+        {testError ? <ConsoleFeedback state="error" title="Couldn't classify this sample." description={testError} /> : null}
+        {testResult ? (
+          <div role="status"><dl className="grid min-w-0 gap-3 rounded-lg bg-surface-secondary p-4 text-sm sm:grid-cols-3">
+            <div><dt className="font-medium">Action</dt><dd><code className="break-all text-xs">{testResult.action}</code></dd></div>
+            <div><dt className="font-medium">Matched rule</dt><dd>{testResult.rule_id === null ? 'Default fallback' : '#' + testResult.rule_id}</dd></div>
+            <div><dt className="font-medium">Cooldown</dt><dd>{testResult.cooldown_s === null ? 'None' : testResult.cooldown_s + ' seconds'}</dd></div>
+            <div className="min-w-0 sm:col-span-3"><dt className="font-medium">Reason</dt><dd className="wrap-anywhere whitespace-pre-wrap">{testResult.reason || 'None returned'}</dd></div>
+          </dl></div>
+        ) : null}
+      </section>
 
-      {/* Interactive Rule Tester */}
-      <Card className="mb-6 p-5">
-        <div className="mb-3 flex items-center gap-2">
-          <FlaskConical className="h-4 w-4 text-[var(--accent)]" />
-          <h2 className="text-sm font-semibold">Interactive Error Rule Tester</h2>
+      <section aria-labelledby="rules-heading" className="min-w-0 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="rules-heading" className="text-base font-semibold">Classification rules</h2>
+          <Button type="button" variant="outline" isDisabled={loading.rules || pending !== null}
+            onPress={() => void load('rules')}>Refresh rules</Button>
         </div>
-        <form onSubmit={runTest} className="space-y-3">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-            <Field label="Provider Context">
-              <Select value={testProviderId} onChange={(e) => setTestProviderId(e.target.value)}>
-                <option value="0">Global rules only</option>
-                {providers.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="HTTP Status (200 = embedded)">
-              <Input type="number" value={testStatus} onChange={(e) => setTestStatus(e.target.value)} />
-            </Field>
-            <Field label="Retry-After Header">
-              <Input value={testRetryAfter} onChange={(e) => setTestRetryAfter(e.target.value)} placeholder="optional (e.g. 90)" />
-            </Field>
-            <div className="flex items-end">
-              <Button type="submit" className="w-full">
-                Classify Sample
-              </Button>
-            </div>
-          </div>
-          <Field label="Sample Response Body (JSON or SSE event)">
-            <Textarea
-              rows={2}
-              value={testBody}
-              onChange={(e) => setTestBody(e.target.value)}
-              className="font-mono text-xs"
-            />
-          </Field>
-        </form>
-        {testResult && (
-          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-4 py-3 text-sm">
-            <Badge
-              tone={
-                testResult.action === 'CLIENT_ERROR'
-                  ? 'neutral'
-                  : testResult.action === 'RATE_LIMITED'
-                    ? 'warning'
-                    : 'danger'
-              }
-            >
-              {testResult.action}
-            </Badge>
-            <span className="text-xs text-[var(--muted)]">
-              Rule: <strong className="text-[var(--fg)]">{testResult.rule_id ? `#${testResult.rule_id}` : 'default fallback'}</strong>
-            </span>
-            {testResult.cooldown_s !== null && (
-              <span className="text-xs text-[var(--muted)]">
-                Cooldown: <strong className="text-[var(--fg)]">{testResult.cooldown_s}s</strong>
-              </span>
-            )}
-            <span className="text-xs text-[var(--muted)] truncate">Reason: {testResult.reason}</span>
-          </div>
-        )}
-      </Card>
+        {pending === 'toggle' ? <ConsoleFeedback state="loading" title="Updating rule…" /> : null}
+        {notice ? <p role="status" className="text-sm">{notice}</p> : null}
+        {mutationError && !draft && !deleteTarget ? <ConsoleFeedback state="error" title="Couldn't update the rule." description={mutationError} /> : null}
+        <ConsoleDataRegion label="Error rules" state={loading.rules ? 'loading' : readErrors.rules ? 'error' : 'ready'}
+          rows={rules ?? []} columns={columns} rowKey={(rule) => rule.id} statusMessage={readErrors.rules}
+          onRetry={readErrors.rules ? () => void load('rules') : undefined}
+          emptyState={{ kind: 'empty', title: 'No error rules configured', description: 'Add a rule to classify provider responses.' }} />
+      </section>
 
-      {/* Rules Table */}
-      <Card className="overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-xs text-[var(--muted)]">
-              <tr>
-                <th className="px-4 py-3">Scope / Prio</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Body Regex / Note</th>
-                <th className="px-4 py-3">Action</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {rules.map((r) => (
-                <tr key={r.id} className={!r.enabled ? 'opacity-50' : 'hover:bg-[var(--surface-2)]/50'}>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center gap-1.5">
-                      <Badge tone={r.provider_id ? 'info' : 'neutral'}>
-                        {r.provider_id ? providerMap.get(r.provider_id) ?? `#${r.provider_id}` : 'Global'}
-                      </Badge>
-                      <span className="font-mono text-xs text-[var(--muted)]">P{r.priority}</span>
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs">{r.status_codes || 'any'}</td>
-                  <td className="px-4 py-3 max-w-md">
-                    {r.body_regex && (
-                      <code className="block truncate rounded bg-[var(--surface-2)] px-1.5 py-0.5 font-mono text-[11px]">
-                        {r.body_regex}
-                      </code>
-                    )}
-                    {r.note && <div className="mt-1 text-xs text-[var(--muted)]">{r.note}</div>}
-                  </td>
-                  <td className="px-4 py-3">
-                    <Badge
-                      tone={
-                        r.action === 'CLIENT_ERROR'
-                          ? 'neutral'
-                          : r.action === 'RATE_LIMITED'
-                            ? 'warning'
-                            : 'danger'
-                      }
-                    >
-                      {r.action}
-                      {r.cooldown_s ? ` (${r.cooldown_s}s)` : ''}
-                    </Badge>
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    {r.origin === 'drop_list' ? (
-                      <span className="text-xs text-[var(--muted)]">Managed in Provider</span>
-                    ) : (
-                      <div className="flex justify-end gap-1.5">
-                        <Button variant="outline" size="sm" onClick={() => openEdit(r)}>
-                          Edit
-                        </Button>
-                        <Button variant="ghost" size="icon" onClick={() => void removeRule(r)}>
-                          <Trash2 className="h-4 w-4 text-red-500" />
-                        </Button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+      <ConsoleModal open={!!draft} onOpenChange={(open) => { if (!open && !writeRequest.current) closeEditor(); }}
+        title={editing ? 'Edit Error Rule' : 'Add Error Rule'} dismissable={pending !== 'save'}
+        footer={<>
+          <Button type="button" variant="tertiary" isDisabled={pending === 'save'} onPress={closeEditor}>Cancel</Button>
+          <Button type="submit" form="error-rule-editor" className="[--button-fg:var(--eclipse)]" isDisabled={pending !== null}
+            isPending={pending === 'save'}>{pending === 'save' ? 'Saving…' : editing ? 'Save Rule' : 'Create Rule'}</Button>
+        </>}>
+        {draft ? (
+          <Form ref={editorForm} id="error-rule-editor" validationBehavior="aria" onSubmit={saveRule} className="min-w-0 space-y-4" aria-busy={pending === 'save'}>
+            {mutationError ? <ConsoleFeedback state="error" title="Couldn't save the rule. Your edits are still available." description={mutationError} /> : null}
+            <fieldset className="min-w-0 space-y-4" disabled={pending === 'save'}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <ConsoleSelect label="Scope" value={draft.provider} options={choicesFor(draft.provider, 'Global (all providers)')} onChange={(value) => setField('provider', value)} />
+                <TextField name="priority" type="number" value={draft.priority} isRequired isInvalid={!!fieldErrors.priority}
+                  onChange={(value) => setField('priority', value)}>
+                  <Label>Priority (lower first)</Label><Input className="w-full" min={0} max={100_000} step={1} />
+                  {fieldErrors.priority ? <FieldError>{fieldErrors.priority}</FieldError> : null}
+                </TextField>
+                <ConsoleSelect label="Action" value={draft.action} options={actionOptions} onChange={(value) => setField('action', value as ErrorAction)} />
+                {draft.action === 'RATE_LIMITED' ? (
+                  <TextField name="cooldown" type="number" value={draft.cooldown} isRequired isInvalid={!!fieldErrors.cooldown}
+                    onChange={(value) => setField('cooldown', value)}>
+                    <Label>Cooldown (seconds)</Label><Input className="w-full" min={1} max={604_800} step={1} />
+                    {fieldErrors.cooldown ? <FieldError>{fieldErrors.cooldown}</FieldError> : null}
+                  </TextField>
+                ) : null}
+              </div>
+              <TextField name="status" value={draft.status} isInvalid={!!fieldErrors.status} onChange={(value) => setField('status', value)}>
+                <Label>HTTP status codes</Label><Input className="w-full" placeholder="429, 500-599" />
+                <p className="text-xs text-foreground/80">Use single codes or inclusive ranges, separated by commas or whitespace. Leave blank for any status.</p>
+                {fieldErrors.status ? <FieldError>{fieldErrors.status}</FieldError> : null}
+              </TextField>
+              <TextField name="regex" value={draft.regex} isInvalid={!!fieldErrors.regex} onChange={(value) => setField('regex', value)}>
+                <Label>Body regex (case-insensitive)</Label>
+                <TextArea className="w-full font-mono text-xs" rows={3} spellCheck={false} />
+                {fieldErrors.regex ? <FieldError className="wrap-anywhere">{fieldErrors.regex}</FieldError> : null}
+              </TextField>
+              <ConsoleTextField label="Note" value={draft.note} onChange={(value) => setField('note', value)} />
+              <Checkbox className="min-h-11" isSelected={draft.enabled} onChange={(value) => setField('enabled', value)}>
+                <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>Enabled</Checkbox.Content>
+              </Checkbox>
+            </fieldset>
+          </Form>
+        ) : null}
+      </ConsoleModal>
 
-      <Modal open={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Edit Error Rule' : 'Add Error Rule'}>
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <Field label="Scope">
-              <Select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
-                <option value="">Global (all providers)</option>
-                {providers.map((p) => (
-                  <option key={p.id} value={String(p.id)}>
-                    {p.name}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Priority (lower first)">
-              <Input type="number" min={0} value={priority} onChange={(e) => setPriority(e.target.value)} />
-            </Field>
-            <Field label="Action">
-              <Select value={action} onChange={(e) => setAction(e.target.value as ErrorAction)}>
-                {ACTIONS.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="HTTP Status Codes" hint='Examples: "402", "401,403", "500-599", or blank for any (incl. 200)'>
-              <Input value={statusCodes} onChange={(e) => setStatusCodes(e.target.value)} placeholder="429" />
-            </Field>
-            {action === 'RATE_LIMITED' && (
-              <Field label="Cooldown (seconds)">
-                <Input type="number" min={1} value={cooldownS} onChange={(e) => setCooldownS(e.target.value)} />
-              </Field>
-            )}
-          </div>
-          <Field label="Body Regex (case-insensitive, ReDoS-safe)">
-            <Textarea
-              rows={2}
-              value={bodyRegex}
-              onChange={(e) => setBodyRegex(e.target.value)}
-              placeholder="insufficient[_ ]?quota|余额不足"
-              className="font-mono text-xs"
-            />
-          </Field>
-          <Field label="Note">
-            <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Describe what this rule matches" />
-          </Field>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-            Enabled
-          </label>
-          <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-4">
-            <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">
-              <ShieldAlert className="h-4 w-4" />
-              {editing ? 'Save Rule' : 'Create Rule'}
-            </Button>
-          </div>
-        </form>
-      </Modal>
+      <ConsoleConfirmDialog key={deleteTarget?.id ?? 'none'} open={!!deleteTarget} onOpenChange={(open) => { if (!open) closeDelete(); }}
+        title="Delete error rule?" description="Delete this error classification rule?"
+        target={deleteTarget ? 'Rule #' + deleteTarget.id : ''} effect="" confirmLabel="Delete rule" cancelLabel="Keep rule"
+        errorMessage={deleteTarget ? mutationError : undefined} isPending={pending === 'delete'}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await changeRule('delete', (signal) => api.del('/rules/' + deleteTarget.id, { signal }), 'Error rule deleted.', () => {
+            setRules((current) => current?.filter((rule) => rule.id !== deleteTarget.id) ?? null);
+            opener.current = createButton.current;
+          });
+        }} />
     </div>
   );
 }
