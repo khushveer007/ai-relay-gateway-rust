@@ -54,3 +54,24 @@ GitHub Actions canceled Release run `48818836967` overall. Prepare Release resol
 - Build Embedded Dashboard passed `npm ci`, typecheck and production build. The retained `web-dist` download supplies the frontend bundle for the standalone binary job. [Job](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150101879427) · [web-dist](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/artifacts/16538129493)
 
 `git diff 333ed95541ebed7f65e5fcb6d0f5a578ccbbfe7f cbebe20a48638f1e90ddf109006feeaeed90306f -- .github/workflows/release.yml .dockerignore Dockerfile Cargo.toml Cargo.lock benches src migrations web` showed only the `1.0.0` to `1.0.1` package version changes in `Cargo.toml`, `Cargo.lock`, `web/package.json` and `web/package-lock.json`. The Phase 04 console and runtime build inputs match the verified revision.
+
+## Arm64 runtime smoke
+
+On 2026-12-11, Docker pulled and started `ghcr.io/khushveer007/ai-relay-gateway-rust@sha256:f3ef9a656178bbb91d1036d60142329eec522f73fc7af399686bdf26d986a814` with `--platform linux/arm64`. The x86_64 host used QEMU user-mode 10.2.1 from Ubuntu's `qemu-user` package. The test mounted only the static interpreter read-only and used it to invoke the image's `/usr/local/bin/ai-relay-gateway serve` entrypoint. The harness used a direct `/healthz` probe in place of the image's Docker health command because the container had no system-wide arm64 interpreter registration.
+
+The gateway used a disposable SQLite volume, environment-only test credentials, `COOKIE_SECURE=false` and an ephemeral port bound to `127.0.0.1`. `/healthz` returned HTTP 200. The harness populated `DIST_DIR` with the safe JavaScript and CSS paths referenced by the image's own served index. `scripts/smoke-console.sh` separately fetched those paths and verified their HTTP status and content types. The retained Actions `web-dist` belongs to the standalone binary build.
+
+The smoke command exited `0` with pipefail enabled. Exact-value scans of the smoke and gateway logs passed for the fixture password, encryption key, session cookie and both login and session CSRF values. The container, SQLite volume and local fixture files were removed.
+
+```text
+ok asset /assets/charts-DtM3eeC5.js
+ok asset /assets/icons-_T9NRT9Q.js
+ok asset /assets/index-Byg-HrXY.css
+ok asset /assets/index-DiU9HDyz.js
+ok spa fallback
+ok missing asset 404
+ok login
+ok session
+ok sse
+PASS
+```
