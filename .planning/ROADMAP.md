@@ -11,7 +11,7 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
 ## Phases
 
 - [x] **Phase 1: Design Foundation, Sign-In and Navigation** - Specify the console and ship the HeroUI foundation and interactive shell. (completed 2026-12-10)
-- [ ] **Phase 2: Relay Configuration** - Migrate provider, key, routing, model, pricing, and error-rule workflows.
+- [x] **Phase 2: Relay Configuration** - Migrate provider, key, routing, model, pricing, and error-rule workflows. (completed 2026-12-11)
 - [ ] **Phase 3: Monitoring and Administration** - Migrate dashboards, request logs, health, settings, and backup workflows.
 - [ ] **Phase 4: Whole-Console Verification and Packaging** - Retire unused frontend code and verify parity, accessibility, and production packaging.
 
@@ -61,7 +61,7 @@ Plans:
   4. An operator can search discovered models and inspect provider availability, mappings, and upstream price matches and candidates. Catalog, override, and effective prices display base and long-context tiers, and the existing sync options and USD-per-million-token overrides work.
   5. An operator can inspect explicit and provider drop-list rules, manage explicit rules at their supported scopes, and see classification results from the existing check inputs.
 
-**Plans**: 3/3 plans executed
+**Plans**: 3/3 plans complete
 
 **UI hint**: yes
 
@@ -134,6 +134,6 @@ Plans:
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
-| 2. Relay Configuration | v1.0 | 3/3 | In Progress | - |
+| 2. Relay Configuration | v1.0 | 3/3 | Complete    | 2026-12-11 |
 | 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |

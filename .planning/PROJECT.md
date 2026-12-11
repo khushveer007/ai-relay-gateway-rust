@@ -20,6 +20,7 @@ These capabilities exist in the current application and establish the migration 
 - ✓ Runtime settings, admin audit history, SQLite backup, encrypted configuration export and restore, and on-demand maintenance.
 - ✓ Same-origin admin JSON and SSE with a frontend built to `web/dist` and served by the Rust gateway, including in the production container.
 - ✓ Phase 1 established the console design contract and verified the shared HeroUI foundation, sign-in, navigation, and theme switching. [Phase 1 verification](phases/01-design-foundation-sign-in-and-navigation/01-VERIFICATION.md)
+- ✓ Phase 2 migrated Providers, API Keys, Routes, Gateway Keys, Models & Pricing, and Error Rules and verified their workflows against the embedded gateway. [Phase 2 verification](phases/02-relay-configuration/02-VERIFICATION.md)
 
 ### Active
 
@@ -54,7 +55,7 @@ These capabilities exist in the current application and establish the migration 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
 | Adopt HeroUI v3 with its built-in light and dark theme | The user asked for a native HeroUI experience across the entire console. | Required |
-| Establish a shared design contract, then deliver coherent operator workflows | Shell and shared semantics come first. Relay configuration and operations can then be verified as complete workflows. | Foundation verified in Phase 1 |
+| Establish a shared design contract, then deliver coherent operator workflows | Shell and shared semantics come first. Relay configuration and operations can then be verified as complete workflows. | Foundation verified in Phase 1 and relay configuration verified in Phase 2 |
 | Preserve page data logic and the typed API client | The working Rust gateway and its contracts are the parity baseline. | Required |
 | Finish with a full-console test on Rust-served assets | Integration and packaging regressions can survive checks against the Vite dev server alone. | Planned |
 
@@ -63,4 +64,4 @@ These capabilities exist in the current application and establish the migration 
 After each phase, reconcile active requirements against verification evidence, record new decisions, and update the description if the project has changed. At milestone close, revisit the core value, scope boundaries, and current context.
 
 ---
-*Last updated: 2026-12-10 after Phase 1*
+*Last updated: 2026-12-11 after Phase 2*
