@@ -41,8 +41,11 @@ export function HealthPage() {
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Health information could not be read.';
-      if (providerId == null) setReadError(message);
-      else setActionReadErrors((previous) => ({ ...previous, [providerId]: true }));
+      if (providerId != null) {
+        setActionReadErrors((previous) => ({ ...previous, [providerId]: true }));
+      } else if (sequence >= lastSuccessfulRead.current) {
+        setReadError(message);
+      }
       return false;
     } finally {
       if (providerId == null) setLoading(false);
