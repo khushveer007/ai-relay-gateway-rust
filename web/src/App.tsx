@@ -22,7 +22,7 @@ type AuthState = 'checking' | 'check-error' | 'signed-out' | 'signed-in';
 type AuthNotice = 'expired' | 'signed-out' | null;
 type DrawerOpener = 'header' | 'more' | null;
 
-const legacyViews: readonly ViewId[] = ['health', 'settings', 'backup'];
+const legacyViews: readonly ViewId[] = ['settings', 'backup'];
 
 function isSessionResponse(value: unknown): value is { ok: true; csrf_token: string } {
   if (!value || typeof value !== 'object') return false;
@@ -562,9 +562,9 @@ export default function App() {
           {view === 'logs' && (
             <LogsPage liveLogs={liveLogs} sseConnected={sseConnected} sseEverConnected={sseEverConnected} />
           )}
+          {view === 'health' && <HealthPage />}
           {legacyViews.includes(view) ? (
             <div className="legacy-view min-w-0">
-              {view === 'health' && <HealthPage />}
               {view === 'settings' && <SettingsPage />}
               {view === 'backup' && <BackupPage />}
             </div>
