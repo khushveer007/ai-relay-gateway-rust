@@ -17,7 +17,11 @@ export default defineConfig({
   workers: 1,
   retries: 0,
   timeout: 60_000,
-  reporter: [['list'], ['json', { outputFile: 'e2e-results/results.json' }]],
+  reporter: [
+    ['list'],
+    ['json', { outputFile: 'e2e-results/results.json' }],
+    ['./e2e/credential-redacting-reporter.cjs'],
+  ],
   use: {
     baseURL: `http://127.0.0.1:${PORT}`,
     trace: 'off',

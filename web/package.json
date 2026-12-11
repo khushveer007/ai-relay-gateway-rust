@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit",
     "build": "vite build",
     "preview": "vite preview",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e-redaction": "node --test scripts/credential-redacting-reporter.spec.cjs"
   },
   "dependencies": {
     "@heroui/react": "3.2.9",
