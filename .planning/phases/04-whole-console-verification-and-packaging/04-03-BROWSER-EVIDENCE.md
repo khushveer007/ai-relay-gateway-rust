@@ -203,6 +203,39 @@ On 2026-12-11 the user confirmed that they ran the desktop checklist and all 12 
 
 ## Open issues
 
-- The provider form uses native `type=url` validation for malformed URL syntax. The resumed suite separately verifies the announcement for a gateway validation error.
-- Populated and long-value evidence covers a provider fixture in five views. The plan calls for separate populated and long-value evidence for each applicable view.
-- The resumed workflow tests cover representative high-risk paths. Fresh whole-console evidence is still needed for workflows such as upstream key diagnostics, ordered route edits, gateway-key reveal and revocation, pricing sync, rule edits, and provider health actions.
+- The provider form uses native `type=url` validation for malformed URL syntax. The suite separately verifies the announcement for a gateway validation error.
+
+## Final browser run
+
+Revision `333ed95` passed **155 Playwright tests** in 2.7 minutes with zero failures, skips, or flaky retries. The JSON report and log passed credential checks. All 78 matrix screenshots and all 48 populated and long-value screenshots were present.
+
+The state cases below verified the named fixture content, primary action visibility, and document overflow. Screenshot filenames follow `complete-{view}-{populated|long}-{width}.png` under `web/e2e-results/shots`. Settings and Backup have fixed content formats, so these checks verified saved settings and the maintenance report at both widths.
+
+| View | Populated 320px | Populated 1440px | Long values 320px | Long values 1440px |
+|---|---|---|---|---|
+| Overview | PASS | PASS | PASS | PASS |
+| Analytics & Cost | PASS | PASS | PASS | PASS |
+| Live Logs | PASS | PASS | PASS | PASS |
+| Provider Health | PASS | PASS | PASS | PASS |
+| Providers | PASS | PASS | PASS | PASS |
+| API Keys | PASS | PASS | PASS | PASS |
+| Gateway Keys | PASS | PASS | PASS | PASS |
+| Routes | PASS | PASS | PASS | PASS |
+| Models & Pricing | PASS | PASS | PASS | PASS |
+| Error Rules | PASS | PASS | PASS | PASS |
+| Settings | PASS | PASS | PASS | PASS |
+| Backup & Restore | PASS | PASS | PASS | PASS |
+
+| Workflow | Observation | Status |
+|---|---|---|
+| Sign-in | Retry after a controlled session check failure, required password, keyboard submit, pending feedback, hash preservation after login and reload, and sign-out | PASS |
+| Overview and Analytics | Real relay traffic appears in the metrics. A range change returns gateway data and keyboard activation exposes the chart data table | PASS |
+| Live Logs | Pause, resume, combined status/provider/model filters, cursor pagination, and attempt, timing, usage, and pricing details | PASS |
+| Providers and Health | Provider create, edit and activation readback, connection, model and balance checks, successful probe, circuit reset after a controlled upstream failure, and stale read recovery | PASS |
+| API Keys | Bulk add with duplicate feedback, alias and limits edit, test, balance, disable and enable, exhaustion and recheck through the real gateway, and cancel and confirm deletion | PASS |
+| Gateway Keys | Route and limits readback, one-time reveal and clipboard copy using a disposable credential, reload, disable, client examples, and cancel and confirm revocation | PASS |
+| Routes | Keyboard addition, reordering and removal, saved provider-order readback, default delete restriction, and cancel and confirm deletion | PASS |
+| Models & Pricing | Discovered model display, catalog and long-context fixture, saved precise override and effective rate, and successful LiteLLM and OpenRouter sync | PASS |
+| Error Rules | Create, edit, toggle, classified match and inherited rule affordance, and cancel and confirm deletion | PASS |
+| Settings | Invalid bounds, controlled rejected save with draft retention, retry, persisted value and config version, and audit row | PASS |
+| Backup & Restore | SQLite and JSON formats, invalid restore inputs, canceled restore readback, successful snapshot restore, and maintenance report persistence after a controlled failure | PASS |

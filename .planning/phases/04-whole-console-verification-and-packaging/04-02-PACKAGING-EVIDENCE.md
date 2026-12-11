@@ -31,7 +31,7 @@ Nothing was published from local builds (AGENTS rule 10). The workflows are unch
 
 ## QA-05 status
 
-**Unmet.** The arm64 row is OUTSTANDING. To close it: push, let release.yml run, then record the run link for that revision here.
+**Unmet.** The arm64 row is OUTSTANDING. The release workflow requires an authorized release trigger for a revision that includes Phase 4. It publishes releases and package artifacts.
 
 ## Phase 4 resume checks
 
