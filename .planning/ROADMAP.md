@@ -99,9 +99,17 @@ Plans:
 Run `/gsd-ui-phase 3` and check that the phase `UI-SPEC.md` covers each view's charts or data layouts, forms, tables, overlays, responsive states, and interactions before its code changes. Refine the shared contract where needed. Use traffic through the configured local gateway and keep the existing API queries, time ranges, and SSE behavior.
 
 Plans:
+**Wave 1**
 - [ ] 03-01: Migrate Overview (`#/overview`) and Analytics & Cost (`#/analytics`). Keep the charts in Recharts and restyle them with flat, theme-aware HeroUI semantic colors, contrast, and non-color distinctions. Provide keyboard and screen-reader access to their values. See `web/src/pages/OverviewPage.tsx` and `web/src/pages/AnalyticsPage.tsx`.
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 03-02: Migrate Live Logs (`#/logs`) and Provider Health (`#/health`). Keep the existing `App.tsx` event feed, connection state, cursor pagination, and request-ID deduplication. Verify request details, probes, and circuit reset against the gateway. See `web/src/pages/LogsPage.tsx` and `web/src/pages/HealthPage.tsx`.
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 03-03: Migrate Settings (`#/settings`) and Backup & Restore (`#/backup`). Preserve numeric bounds and units, audit and config-version data, file downloads, explicit restore confirmation, and maintenance results. Verify cancellation and restore errors on the isolated database. See `web/src/pages/SettingsPage.tsx` and `web/src/pages/BackupPage.tsx`.
+
+**Cross-cutting constraints:** <!-- gsd:generated -->
+- The console uses the existing hash routes, authenticated event feed and same-origin admin API. Browser evidence comes from a fresh embedded gateway and disposable SQLite database.
 
 ### Phase 4: Whole-Console Verification and Packaging
 
