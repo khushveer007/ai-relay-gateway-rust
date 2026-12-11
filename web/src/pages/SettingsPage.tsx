@@ -1,203 +1,299 @@
-import { useEffect, useState } from 'react';
-import { Save, Shield } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Alert, Button, Card, Chip, Description, FieldError, Form, Input, Label, TextField } from '@heroui/react';
+import { ConsoleDataRegion, ConsoleFeedback, ConsolePageHeader } from '@/components/console-ui';
+import type { ConsoleTableColumn } from '@/components/console-ui';
 import { api, type AuditLogDTO, type SettingsDTO } from '@/lib/api';
 import { fmtDateTime } from '@/lib/format';
-import { Badge, Button, Card, Field, Input, PageHeader, useToast } from '@/components/ui';
+
+type SettingKey = Exclude<keyof SettingsDTO, 'config_version'>;
+type FieldText = Partial<Record<SettingKey, string>>;
+type ReadStatus = 'loading' | 'ready' | 'error';
+type SaveStatus = 'idle' | 'invalid' | 'saving' | 'saved' | 'error';
+
+interface SettingField {
+  key: SettingKey;
+  label: string;
+  unit: string;
+  min: number;
+  max: number;
+  step: number;
+}
+
+const groups: { label: string; fields: SettingField[] }[] = [
+  {
+    label: 'Retries',
+    fields: [
+      { key: 'max_attempts', label: 'Maximum failover attempts', unit: 'attempts', min: 1, max: 40, step: 1 },
+      { key: 'retry_budget_percent', label: 'Retry budget', unit: 'percent', min: 5, max: 100, step: 1 },
+      { key: 'retry_base_backoff_ms', label: 'Retry base backoff', unit: 'ms', min: 20, max: 5000, step: 1 },
+    ],
+  },
+  {
+    label: 'Timeouts',
+    fields: [
+      { key: 'request_timeout_ms', label: 'Overall request deadline', unit: 'ms', min: 5000, max: 600000, step: 1 },
+      { key: 'stream_idle_timeout_ms', label: 'Default stream idle timeout', unit: 'ms', min: 5000, max: 600000, step: 1 },
+    ],
+  },
+  {
+    label: 'Background intervals',
+    fields: [
+      { key: 'balance_refresh_hours', label: 'Balance refresh interval', unit: 'hours', min: 0.5, max: 168, step: 0.5 },
+      { key: 'model_refresh_hours', label: 'Model cache refresh interval', unit: 'hours', min: 0.5, max: 168, step: 0.5 },
+      { key: 'health_check_interval_s', label: 'Health probe interval', unit: 'seconds', min: 30, max: 86400, step: 1 },
+    ],
+  },
+  {
+    label: 'Logs and retention',
+    fields: [
+      { key: 'log_retention_days', label: 'Log retention', unit: 'days', min: 1, max: 365, step: 1 },
+    ],
+  },
+];
+const fields = groups.flatMap((group) => group.fields);
+const range = ({ min, max, unit }: SettingField) => `${min.toLocaleString()}–${max.toLocaleString()} ${unit}`;
+
+function readableAuditText(value: string | null | undefined, mono = false) {
+  return <span className={mono ? 'font-mono [overflow-wrap:anywhere]' : 'block min-w-32 [overflow-wrap:anywhere]'}>{value?.trim() ? value : 'Unavailable'}</span>;
+}
+
+const auditColumns: ConsoleTableColumn<AuditLogDTO>[] = [
+  { key: 'time', label: 'Timestamp', render: (row) => readableAuditText(Number.isFinite(row.ts) ? fmtDateTime(row.ts) : null, true) },
+  { key: 'action', label: 'Action', isRowHeader: true, render: (row) => readableAuditText(row.action, true) },
+  { key: 'ip', label: 'IP', render: (row) => readableAuditText(row.ip_address, true) },
+  { key: 'summary', label: 'Summary', render: (row) => readableAuditText(row.summary) },
+  {
+    key: 'status',
+    label: 'Status',
+    render: ({ status }) => status === 'ok' ? <Chip color="success" size="sm" variant="soft">OK</Chip>
+      : status === 'error' || status === 'failed' || status === 'denied'
+        ? <Chip color="danger" size="sm" variant="soft">{status}</Chip>
+        : readableAuditText(status),
+  },
+];
 
 export function SettingsPage() {
-  const { toast } = useToast();
   const [settings, setSettings] = useState<SettingsDTO | null>(null);
-  const [audits, setAudits] = useState<AuditLogDTO[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [settingsStatus, setSettingsStatus] = useState<ReadStatus>('loading');
+  const [audits, setAudits] = useState<AuditLogDTO[] | null>(null);
+  const [auditStatus, setAuditStatus] = useState<ReadStatus>('loading');
+  const [draft, setDraft] = useState<FieldText>({});
+  const [errors, setErrors] = useState<FieldText>({});
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const settingsRequest = useRef<AbortController | null>(null);
+  const auditRequest = useRef<AbortController | null>(null);
+  const pendingSave = useRef(false);
+  const active = useRef(false);
 
-  const load = async () => {
+  const readSettings = useCallback(async () => {
+    settingsRequest.current?.abort();
+    const request = new AbortController();
+    settingsRequest.current = request;
+    setSettingsStatus('loading');
     try {
-      const [s, a] = await Promise.all([
-        api.get<SettingsDTO>('/settings'),
-        api.get<{ logs: AuditLogDTO[] }>('/audit-logs?limit=50'),
-      ]);
-      setSettings(s);
-      setAudits(a.logs);
-    } catch (e) {
-      toast((e as Error).message, 'error');
+      const values = await api.get<SettingsDTO>('/settings', { signal: request.signal });
+      if (request.signal.aborted) return;
+      setSettings(values);
+      setSettingsStatus('ready');
+    } catch {
+      if (!request.signal.aborted) setSettingsStatus('error');
     }
-  };
-
-  useEffect(() => {
-    void load();
   }, []);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!settings) return;
-    setSaving(true);
+  const readAudit = useCallback(async () => {
+    auditRequest.current?.abort();
+    const request = new AbortController();
+    auditRequest.current = request;
+    setAuditStatus('loading');
     try {
-      await api.put('/settings', settings);
-      toast('Saved system settings', 'success');
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
+      const result = await api.get<{ logs: AuditLogDTO[] }>('/audit-logs?limit=50', { signal: request.signal });
+      if (request.signal.aborted) return;
+      setAudits(result.logs);
+      setAuditStatus('ready');
+    } catch {
+      if (!request.signal.aborted) setAuditStatus('error');
+    }
+  }, []);
+
+  useEffect(() => {
+    active.current = true;
+    void readSettings();
+    void readAudit();
+    return () => {
+      active.current = false;
+      settingsRequest.current?.abort();
+      auditRequest.current?.abort();
+    };
+  }, [readAudit, readSettings]);
+
+  const editField = (key: SettingKey, value: string) => {
+    setDraft((current) => ({ ...current, [key]: value }));
+    setErrors((current) => ({ ...current, [key]: undefined }));
+    if (saveStatus === 'invalid' || saveStatus === 'saved') setSaveStatus('idle');
+  };
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!settings || settingsStatus === 'loading' || pendingSave.current) return;
+
+    const form = event.currentTarget;
+    const changes: Partial<Record<SettingKey, number>> = {};
+    const nextErrors: FieldText = {};
+    let firstInvalid: SettingKey | undefined;
+    for (const field of fields) {
+      const text = draft[field.key];
+      if (text === undefined) continue;
+      const value = Number(text);
+      let message: string | undefined;
+      if (!text.trim()) {
+        message = 'Enter a value.';
+      } else if (!Number.isFinite(value) || value < field.min || value > field.max) {
+        message = `Enter a number from ${range(field)}.`;
+      } else if ((value - field.min) % field.step !== 0) {
+        message = field.step === 1 ? 'Enter a whole number.' : 'Enter a value in half-hour increments.';
+      }
+      if (message) {
+        nextErrors[field.key] = message;
+        firstInvalid ??= field.key;
+      } else {
+        changes[field.key] = value;
+      }
+    }
+
+    setErrors(nextErrors);
+    if (firstInvalid) {
+      const input = form.elements.namedItem(firstInvalid);
+      setSaveStatus('invalid');
+      if (input instanceof HTMLElement) requestAnimationFrame(() => input.focus());
+      return;
+    }
+    if (Object.keys(changes).length === 0) return;
+
+    pendingSave.current = true;
+    setSaveStatus('saving');
+    try {
+      await api.put('/settings', changes);
+      if (!active.current) return;
+      setDraft({});
+      setSaveStatus('saved');
+      void readAudit();
+      await readSettings();
+    } catch {
+      if (active.current) setSaveStatus('error');
     } finally {
-      setSaving(false);
+      pendingSave.current = false;
     }
   };
 
+  const saving = saveStatus === 'saving';
+  const settingsBusy = settingsStatus === 'loading';
+  const readbackFailed = settingsStatus === 'error' && settings !== null;
+
   return (
-    <div>
-      <PageHeader
-        title="System Settings & Audit Log"
-        description="Tune global retry budgets, deadlines, stream idle timeouts, background intervals, and inspect security audit trails."
-      />
-
-      {settings && (
-        <Card className="mb-6 p-5">
-          <form onSubmit={handleSave} className="space-y-4">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <Field label="Log Retention (days)" hint="Rolled-up logs older than this are pruned daily.">
-                <Input
-                  type="number"
-                  min={1}
-                  max={365}
-                  value={settings.log_retention_days}
-                  onChange={(e) =>
-                    setSettings({ ...settings, log_retention_days: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Max Failover Attempts" hint="Maximum total attempts across keys and providers (1–40).">
-                <Input
-                  type="number"
-                  min={1}
-                  max={40}
-                  value={settings.max_attempts}
-                  onChange={(e) => setSettings({ ...settings, max_attempts: Number(e.target.value) })}
-                />
-              </Field>
-              <Field label="Retry Budget (%)" hint="Caps retries as a fraction of traffic to stop retry storms.">
-                <Input
-                  type="number"
-                  min={5}
-                  max={100}
-                  value={settings.retry_budget_percent}
-                  onChange={(e) =>
-                    setSettings({ ...settings, retry_budget_percent: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Overall Request Deadline (ms)">
-                <Input
-                  type="number"
-                  min={5000}
-                  max={600000}
-                  value={settings.request_timeout_ms}
-                  onChange={(e) =>
-                    setSettings({ ...settings, request_timeout_ms: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Default Stream Idle Timeout (ms)">
-                <Input
-                  type="number"
-                  min={5000}
-                  max={600000}
-                  value={settings.stream_idle_timeout_ms}
-                  onChange={(e) =>
-                    setSettings({ ...settings, stream_idle_timeout_ms: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Retry Base Backoff (ms)">
-                <Input
-                  type="number"
-                  min={20}
-                  max={5000}
-                  value={settings.retry_base_backoff_ms}
-                  onChange={(e) =>
-                    setSettings({ ...settings, retry_base_backoff_ms: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Balance Refresh Interval (hours)">
-                <Input
-                  type="number"
-                  step="0.5"
-                  min={0.5}
-                  max={168}
-                  value={settings.balance_refresh_hours}
-                  onChange={(e) =>
-                    setSettings({ ...settings, balance_refresh_hours: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Model Cache Refresh (hours)">
-                <Input
-                  type="number"
-                  step="0.5"
-                  min={0.5}
-                  max={168}
-                  value={settings.model_refresh_hours}
-                  onChange={(e) =>
-                    setSettings({ ...settings, model_refresh_hours: Number(e.target.value) })
-                  }
-                />
-              </Field>
-              <Field label="Health Probe Interval (seconds)">
-                <Input
-                  type="number"
-                  min={30}
-                  max={86400}
-                  value={settings.health_check_interval_s}
-                  onChange={(e) =>
-                    setSettings({ ...settings, health_check_interval_s: Number(e.target.value) })
-                  }
-                />
-              </Field>
-            </div>
-            <div className="flex items-center justify-between border-t border-[var(--border)] pt-4">
-              <span className="text-xs text-[var(--muted)]">
-                Config Version: <strong className="font-mono">#{settings.config_version}</strong>
-              </span>
-              <Button type="submit" disabled={saving}>
-                <Save className="h-4 w-4" />
-                {saving ? 'Saving…' : 'Save Settings'}
-              </Button>
-            </div>
-          </form>
+    <div className="min-w-0">
+      <ConsolePageHeader title="Settings" />
+      <div className="space-y-6">
+        <Card aria-labelledby="runtime-settings-heading" className="min-w-0 gap-4 p-4 sm:p-6">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <h2 id="runtime-settings-heading" className="text-xl font-semibold">Runtime settings</h2>
+            <p className="text-sm text-foreground/80">
+              Config version <strong className="font-mono">{settings ? `#${settings.config_version}` : 'Unavailable'}</strong>
+              {settings && settingsBusy ? ' · Checking…' : null}
+              {readbackFailed ? ' · Stale' : null}
+            </p>
+          </div>
+          {settingsBusy ? (
+            <ConsoleFeedback state="loading" title={settings ? 'Reading persisted settings…' : 'Loading runtime settings…'} />
+          ) : null}
+          {settingsStatus === 'error' ? (
+            <ConsoleFeedback
+              state={readbackFailed ? 'stale' : 'error'}
+              title="Couldn't load runtime settings."
+              description={readbackFailed ? 'Showing the last loaded runtime settings.' : 'Check the gateway connection and retry.'}
+              retryLabel={readbackFailed ? 'Retry settings readback' : 'Retry settings'}
+              onRetry={() => void readSettings()}
+            />
+          ) : null}
+          {settings ? (
+            <>
+              <Form validationBehavior="aria" aria-busy={saving || settingsBusy} className="min-w-0 space-y-5" onSubmit={save}>
+                {groups.map((group) => (
+                  <fieldset key={group.label} className="min-w-0" disabled={saving || settingsBusy}>
+                    <legend className="mb-2 font-semibold">{group.label}</legend>
+                    <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {group.fields.map((field) => (
+                        <TextField
+                          key={field.key}
+                          name={field.key}
+                          type="number"
+                          value={draft[field.key] ?? String(settings[field.key])}
+                          onChange={(value) => editField(field.key, value)}
+                          isInvalid={Boolean(errors[field.key])}
+                          isDisabled={saving || settingsBusy}
+                        >
+                          <Label>{field.label}</Label>
+                          <Input className="min-h-11 w-full text-base tabular-nums" min={field.min} max={field.max} step={field.step} />
+                          <Description className="text-foreground/80">{range(field)}{field.step === 0.5 ? ' in half-hour increments' : ''}</Description>
+                          {errors[field.key] ? <FieldError className="text-danger-soft-foreground">{errors[field.key]}</FieldError> : null}
+                        </TextField>
+                      ))}
+                    </div>
+                  </fieldset>
+                ))}
+                <Button type="submit" className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={settingsBusy || saving || Object.keys(draft).length === 0} isPending={saving}>
+                  {saving ? 'Saving settings…' : 'Save settings'}
+                </Button>
+              </Form>
+              {saveStatus === 'invalid' || saveStatus === 'error' ? (
+                <Alert role="alert" status="danger">
+                  <Alert.Indicator />
+                  <Alert.Content>
+                    <Alert.Title>Couldn't save settings.</Alert.Title>
+                    <Alert.Description className="text-foreground">
+                      {saveStatus === 'invalid' ? 'Review the highlighted values.' : 'Check the gateway connection and try saving again. Your edits are still in the form.'}
+                    </Alert.Description>
+                  </Alert.Content>
+                </Alert>
+              ) : null}
+              {saveStatus === 'saved' ? (
+                <Alert role="status" status="success">
+                  <Alert.Indicator />
+                  <Alert.Content><Alert.Title>Settings saved</Alert.Title></Alert.Content>
+                </Alert>
+              ) : null}
+            </>
+          ) : null}
         </Card>
-      )}
 
-      <Card className="overflow-hidden">
-        <div className="flex items-center gap-2 border-b border-[var(--border)] px-5 py-3.5">
-          <Shield className="h-4 w-4 text-[var(--accent)]" />
-          <h2 className="text-sm font-semibold">Security & Admin Audit Log</h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
-              <tr>
-                <th className="px-4 py-2.5">Timestamp</th>
-                <th className="px-4 py-2.5">Action</th>
-                <th className="px-4 py-2.5">IP</th>
-                <th className="px-4 py-2.5">Summary</th>
-                <th className="px-4 py-2.5">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {audits.map((a) => (
-                <tr key={a.id}>
-                  <td className="px-4 py-2 font-mono whitespace-nowrap">{fmtDateTime(a.ts)}</td>
-                  <td className="px-4 py-2 font-mono">{a.action}</td>
-                  <td className="px-4 py-2 font-mono text-[var(--muted)]">{a.ip_address ?? '—'}</td>
-                  <td className="px-4 py-2">{a.summary}</td>
-                  <td className="px-4 py-2">
-                    <Badge tone={a.status === 'ok' ? 'success' : 'danger'}>{a.status}</Badge>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+        <Card aria-labelledby="audit-history-heading" className="min-w-0 gap-4 p-4 sm:p-6">
+          <h2 id="audit-history-heading" className="text-xl font-semibold">Security and admin audit log</h2>
+          {auditStatus === 'error' ? (
+            <ConsoleFeedback
+              state={audits ? 'stale' : 'error'}
+              title="Couldn't load audit history."
+              description={audits ? 'Showing the last loaded audit history.' : 'Check the gateway connection and retry.'}
+              retryLabel="Retry audit history"
+              onRetry={() => void readAudit()}
+            />
+          ) : null}
+          {auditStatus === 'loading' && audits ? <ConsoleFeedback state="loading" title="Refreshing audit history…" /> : null}
+          {audits || auditStatus === 'loading' ? (
+            <ConsoleDataRegion
+              label="Security and admin audit history"
+              state={audits ? 'ready' : 'loading'}
+              columns={auditColumns}
+              rows={audits ?? []}
+              rowKey={(entry) => entry.id}
+              emptyState={{
+                kind: 'empty',
+                title: 'No audit entries yet',
+                description: 'Security and admin actions will appear here when recorded.',
+              }}
+            />
+          ) : null}
+        </Card>
+      </div>
     </div>
   );
 }
