@@ -92,7 +92,7 @@ Plans:
   4. An operator can read and save runtime settings with the existing bounds and units, see the config version, and inspect the existing security and admin audit history.
   5. An operator can download the SQLite backup and encrypted configuration export, select a valid JSON bundle by keyboard, and restore it after confirmation or cancel without changes. Parse and server errors are visible. A maintenance run shows progress and the returned report.
 
-**Plans**: 3 plans
+**Plans**: 1/3 plans executed
 
 **UI hint**: yes
 
@@ -100,7 +100,7 @@ Run `/gsd-ui-phase 3` and check that the phase `UI-SPEC.md` covers each view's c
 
 Plans:
 **Wave 1**
-- [ ] 03-01: Migrate Overview (`#/overview`) and Analytics & Cost (`#/analytics`). Keep the charts in Recharts and restyle them with flat, theme-aware HeroUI semantic colors, contrast, and non-color distinctions. Provide keyboard and screen-reader access to their values. See `web/src/pages/OverviewPage.tsx` and `web/src/pages/AnalyticsPage.tsx`.
+- [x] 03-01: Migrate Overview (`#/overview`) and Analytics & Cost (`#/analytics`). Keep the charts in Recharts and restyle them with flat, theme-aware HeroUI semantic colors, contrast, and non-color distinctions. Provide keyboard and screen-reader access to their values. See `web/src/pages/OverviewPage.tsx` and `web/src/pages/AnalyticsPage.tsx`.
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 03-02: Migrate Live Logs (`#/logs`) and Provider Health (`#/health`). Keep the existing `App.tsx` event feed, connection state, cursor pagination, and request-ID deduplication. Verify request details, probes, and circuit reset against the gateway. See `web/src/pages/LogsPage.tsx` and `web/src/pages/HealthPage.tsx`.
@@ -143,5 +143,5 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
 | 2. Relay Configuration | v1.0 | 3/3 | Complete    | 2026-12-11 |
-| 3. Monitoring and Administration | v1.0 | 0/3 | Not started | - |
+| 3. Monitoring and Administration | v1.0 | 1/3 | In Progress | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |
