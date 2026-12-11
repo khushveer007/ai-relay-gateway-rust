@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v1.0
 milestone_name: HeroUI v3 Console Redesign
-current_phase: 4
+current_phase: 04
 current_phase_name: Whole-Console Verification and Packaging
-current_plan: "04-03"
-status: verifying
-stopped_at: QA-01 through QA-04 verified and QA-05 awaits an arm64 release run
-last_updated: "2026-12-11T15:20:20.000Z"
+current_plan: 04-04
+status: ready_to_execute
+stopped_at: Phase 04 gap plan ready for arm64 artifact verification and runtime smoke
+last_updated: "2026-12-11T16:41:55.357Z"
 last_activity: 2026-12-11
-last_activity_desc: Recorded 155 browser passes and closed the remaining local coverage gaps
-state_head: 333ed95541ebed7f65e5fcb6d0f5a578ccbbfe7f
+last_activity_desc: Planned QA-05 closure using the successful arm64 jobs from Release run 48818836967
+state_head: 1ad1edf8be659fddf6e323543acc27283747346a
 progress:
   total_phases: 4
   completed_phases: 3
-  total_plans: 12
+  total_plans: 13
   completed_plans: 12
   percent: 75
 ---
@@ -31,13 +31,13 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 ## Current Position
 
 Milestone: v1.0 HeroUI v3 Console Redesign
-Phase: 4 — Whole-Console Verification and Packaging
-Current Plan: 04-03
-Total Plans in Phase: 3
-Status: Awaiting arm64 release evidence
-Last activity: 2026-12-11 — Whole-console browser coverage verified
+Phase: 04 (Whole-Console Verification and Packaging) — READY TO EXECUTE
+Current Plan: 04-04
+Total Plans in Phase: 4
+Status: Ready to execute
+Last activity: 2026-12-11 — Planned QA-05 closure using the successful arm64 jobs from Release run 48818836967
 
-Progress: [████████░░] 75% (11/12 plans)
+Progress: [████████░░] 75% (12/13 plans)
 
 ## Performance Metrics
 
@@ -90,11 +90,11 @@ See the Key Decisions table in PROJECT.md.
 
 ### Pending Todos
 
-- 04-02 arm64 release-matrix run for a Phase 4 revision
+- Execute 04-04 to verify the retained arm64 artifacts, smoke-test the pinned image, and re-run Phase 04 verification.
 
 ### Blockers/Concerns
 
-- QA-05 awaits arm64 release-matrix evidence for a Phase 4 revision.
+- QA-05 remains open pending arm64 runtime smoke against the exact image built by Release run 48818836967.
 
 ## Deferred Items
 
@@ -104,6 +104,6 @@ See the Key Decisions table in PROJECT.md.
 
 ## Session Continuity
 
-Last session: 2026-12-11T15:20:20Z
-Stopped at: QA-01 through QA-04 verified and QA-05 awaits an arm64 release run
-Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-VERIFICATION.md
+Last session: 2026-12-11T16:41:55Z
+Stopped at: Phase 04 gap plan ready for arm64 artifact verification and runtime smoke
+Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-04-PLAN.md

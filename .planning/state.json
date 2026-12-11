@@ -21,13 +21,13 @@
     {
       "number": "4",
       "name": "Whole-Console Verification and Packaging",
-      "status": "pending"
+      "status": "in_progress"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 4)",
-    "reason": "Phase 4 of 4 — needs a plan"
+    "command": "$gsd-execute-phase 04 --gaps-only",
+    "label": "Execute the Phase 04 gap closure plan",
+    "reason": "Plan 04-04 is ready to verify the arm64 release artifacts and run the runtime smoke test"
   },
-  "updated_at": "2026-12-11T06:05:16.085Z"
+  "updated_at": "2026-12-11T16:41:55.371Z"
 }

@@ -126,14 +126,22 @@ Plans:
   4. The shipped console uses its HeroUI compositions and default theme across all migrated views. A source comparison finds zero consumers of retired controls or styles and confirms parity with the baseline Rust source, migrations, authentication, security, API contracts, and frontend data wiring.
   5. Clean frontend, Rust, and Docker checks pass for the existing build targets. Starting the built native binary and a built runtime image serves the embedded SPA and assets with working same-origin admin API and SSE using only the gateway process.
 
-**Plans**: 3/3 plans executed
+**Plans**: 3/4 plans executed
 
 **UI hint**: yes
 
 Plans:
+**Wave 1**
 - [x] 04-01: Check the UI-SPEC artifacts from the first three phases against the delivered views. After confirming all consumers have migrated, remove retired frontend controls, duplicate theme rules, temporary compatibility classes, and unused dependencies. Review `web/src/components/ui.tsx`, `web/src/index.css`, and `web/package.json` against the actual imports and baseline contracts.
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [x] 04-02: Run `npm ci`, `npm run typecheck`, and `npm run build` in `web/` before Rust verification. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo bench --no-run`. Build and smoke-test the native Rust binary and runtime image for embedded assets, same-origin API, and SSE. Verify the existing Docker `linux/amd64` and `linux/arm64` targets through local or CI checks. Keep release publication with GitHub Actions. See `src/static_assets.rs`, `Dockerfile`, and `.github/workflows/release.yml`.
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [x] 04-03: Run the full responsive, accessibility, and workflow matrix against the embedded console in the real local gateway with an isolated database. Use a browser and actual gateway API data, record redacted evidence, and rerun the affected checks after fixes.
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 04-04: Verify the existing GitHub Actions arm64 build artifacts against the Phase 04 source, smoke-test the exact runtime image by digest, and record the remaining QA-05 evidence.
 
 ## Progress
 
@@ -144,4 +152,4 @@ Plans:
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
 | 2. Relay Configuration | v1.0 | 3/3 | Complete    | 2026-12-11 |
 | 3. Monitoring and Administration | v1.0 | 3/3 | Complete    | 2026-12-11 |
-| 4. Whole-Console Verification and Packaging | v1.0 | 3/3 | In Progress | - |
+| 4. Whole-Console Verification and Packaging | v1.0 | 3/4 | In Progress | - |
