@@ -92,7 +92,7 @@ Plans:
   4. An operator can read and save runtime settings with the existing bounds and units, see the config version, and inspect the existing security and admin audit history.
   5. An operator can download the SQLite backup and encrypted configuration export, select a valid JSON bundle by keyboard, and restore it after confirmation or cancel without changes. Parse and server errors are visible. A maintenance run shows progress and the returned report.
 
-**Plans**: 2/3 plans executed
+**Plans**: 3/3 plans executed
 
 **UI hint**: yes
 
@@ -106,7 +106,7 @@ Plans:
 - [x] 03-02: Migrate Live Logs (`#/logs`) and Provider Health (`#/health`). Keep the existing `App.tsx` event feed, connection state, cursor pagination, and request-ID deduplication. Verify request details, probes, and circuit reset against the gateway. See `web/src/pages/LogsPage.tsx` and `web/src/pages/HealthPage.tsx`.
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 03-03: Migrate Settings (`#/settings`) and Backup & Restore (`#/backup`). Preserve numeric bounds and units, audit and config-version data, file downloads, explicit restore confirmation, and maintenance results. Verify cancellation and restore errors on the isolated database. See `web/src/pages/SettingsPage.tsx` and `web/src/pages/BackupPage.tsx`.
+- [x] 03-03: Migrate Settings (`#/settings`) and Backup & Restore (`#/backup`). Preserve numeric bounds and units, audit and config-version data, file downloads, explicit restore confirmation, and maintenance results. Verify cancellation and restore errors on the isolated database. See `web/src/pages/SettingsPage.tsx` and `web/src/pages/BackupPage.tsx`.
 
 **Cross-cutting constraints:** <!-- gsd:generated -->
 - The console uses the existing hash routes, authenticated event feed and same-origin admin API. Browser evidence comes from a fresh embedded gateway and disposable SQLite database.
@@ -143,5 +143,5 @@ Plans:
 |-------|-----------|----------------|--------|-----------|
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
 | 2. Relay Configuration | v1.0 | 3/3 | Complete    | 2026-12-11 |
-| 3. Monitoring and Administration | v1.0 | 2/3 | In Progress | - |
+| 3. Monitoring and Administration | v1.0 | 3/3 | In Progress | - |
 | 4. Whole-Console Verification and Packaging | v1.0 | 0/3 | Not started | - |

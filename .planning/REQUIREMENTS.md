@@ -36,9 +36,9 @@
 - [x] **OPS-03**: An admin can read live and historical logs, pause and resume the live list, refresh, filter by status/provider/model, and load older rows using the existing cursor. The UI preserves SSE connection and reconnection feedback and merges matching live and durable rows without duplicating request IDs.
 - [x] **OPS-04**: An admin can open request details and inspect attempt order, provider and key hints, model, status and errors, end-to-end and upstream/gateway timing, token use, and pricing provenance when present.
 - [x] **OPS-05**: An admin can inspect gateway and provider health, key counts and circuit state, run provider probes, reset circuits, and see real results.
-- [ ] **OPS-06**: An admin can read and save the existing runtime settings with their limits and units, see the config version, and inspect the existing security and admin audit history.
-- [ ] **OPS-07**: An admin can download a SQLite backup, export the existing encrypted configuration bundle, and restore a valid JSON bundle through a keyboard-accessible file picker and explicit confirmation. They can cancel without altering configuration and see parse or server errors.
-- [ ] **OPS-08**: An admin can run the existing maintenance cycle and read its progress feedback and returned report.
+- [x] **OPS-06**: An admin can read and save the existing runtime settings with their limits and units, see the config version, and inspect the existing security and admin audit history.
+- [x] **OPS-07**: An admin can download a SQLite backup, export the existing encrypted configuration bundle, and restore a valid JSON bundle through a keyboard-accessible file picker and explicit confirmation. They can cancel without altering configuration and see parse or server errors.
+- [x] **OPS-08**: An admin can run the existing maintenance cycle and read its progress feedback and returned report.
 
 ### Release verification
 
@@ -83,9 +83,9 @@ None identified. Each existing frontend capability is in scope for this mileston
 | OPS-03 | Phase 3 | Complete |
 | OPS-04 | Phase 3 | Complete |
 | OPS-05 | Phase 3 | Complete |
-| OPS-06 | Phase 3 | Pending |
-| OPS-07 | Phase 3 | Pending |
-| OPS-08 | Phase 3 | Pending |
+| OPS-06 | Phase 3 | Complete |
+| OPS-07 | Phase 3 | Complete |
+| OPS-08 | Phase 3 | Complete |
 | QA-01 | Phase 4 | Pending |
 | QA-02 | Phase 4 | Pending |
 | QA-03 | Phase 4 | Pending |
