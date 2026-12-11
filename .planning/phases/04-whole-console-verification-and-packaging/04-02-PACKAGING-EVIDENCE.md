@@ -32,3 +32,15 @@ Nothing was published from local builds (AGENTS rule 10). The workflows are unch
 ## QA-05 status
 
 **Unmet.** The arm64 row is OUTSTANDING. To close it: push, let release.yml run, then record the run link for that revision here.
+
+## Phase 4 resume checks
+
+The console source at `7762463` passed the following checks on 2026-12-11. The Docker frontend stage ran a clean dependency install, typecheck, and production build. Rust formatting, Clippy, all 33 Rust tests, and benchmark compilation passed. Cargo reported the known unused `hmac` dependency warning.
+
+| Artifact | Platform | Build | Smoke |
+|---|---|---|---|
+| Native gateway | linux x86_64 | PASS | PASS for its own bundle, SPA fallback, missing asset, login, session, and SSE |
+| Docker runtime | linux/amd64 | PASS (`sha256:e6fd1a76c4c5`) | PASS for assets from its Docker frontend build and the same gateway checks |
+| GitHub Actions release matrix | linux/arm64 | OUTSTANDING | OUTSTANDING |
+
+Both smoke logs passed the credential scan. The latest successful release run still predates Phase 4. [GitHub Actions run](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48281675393)

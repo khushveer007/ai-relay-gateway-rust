@@ -5,18 +5,18 @@ milestone_name: HeroUI v3 Console Redesign
 current_phase: 4
 current_phase_name: Whole-Console Verification and Packaging
 current_plan: "04-03"
-status: executing
-stopped_at: 04-02 summary recovered; 04-03 has verification gaps
-last_updated: "2026-12-11T08:55:03.691Z"
+status: verifying
+stopped_at: Phase 4 verification found gaps after the manual accessibility checkpoint passed
+last_updated: "2026-12-11T11:37:13.378Z"
 last_activity: 2026-12-11
-last_activity_desc: Recovered the 04-02 summary from aabf61c and reviewed the 04-03 checkpoint
-state_head: 5bd74637e5937a262f5a06e1f370ab14ffd2ec86
+last_activity_desc: Recorded 148 browser passes, 12 manual accessibility passes, and the Phase 4 verification gaps
+state_head: 82495a31376ac5ffbcf582042274ad7e3aa0892b
 progress:
   total_phases: 4
   completed_phases: 3
   total_plans: 12
-  completed_plans: 11
-  percent: 92
+  completed_plans: 12
+  percent: 75
 ---
 
 # Project State
@@ -34,15 +34,15 @@ Milestone: v1.0 HeroUI v3 Console Redesign
 Phase: 4 — Whole-Console Verification and Packaging
 Current Plan: 04-03
 Total Plans in Phase: 3
-Status: Executing (sequential, ISOLATION=none)
-Last activity: 2026-12-11 — 04-02 summary recovered and 04-03 checkpoint identified
+Status: Verification gaps found
+Last activity: 2026-12-11 — Manual accessibility passed and Phase 4 verification recorded
 
-Progress: [█████████░] 92% (11/12 plans)
+Progress: [████████░░] 75% (11/12 plans)
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 11
+- Total plans completed: 12
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -91,13 +91,13 @@ See the Key Decisions table in PROJECT.md.
 ### Pending Todos
 
 - 04-02 arm64 release-matrix run for a Phase 4 revision
-- 04-03 manual Orca and keyboard checks on the desktop
+- Phase 4 populated and long-value cases for the remaining applicable views
+- Phase 4 combined-run evidence for the remaining operator workflows
 
 ### Blockers/Concerns
 
 - QA-05 awaits arm64 release-matrix evidence for a Phase 4 revision.
-- QA-02 awaits the blocking manual accessibility checkpoint in 04-03.
-- QA-03 still needs evidence for session expiry, settings persistence, and relay log arrival and deduplication, among other checks in the plan.
+- QA-01 and QA-03 have partial coverage. See [Phase 4 verification](phases/04-whole-console-verification-and-packaging/04-VERIFICATION.md).
 
 ## Deferred Items
 
@@ -107,6 +107,6 @@ See the Key Decisions table in PROJECT.md.
 
 ## Session Continuity
 
-Last session: 2026-12-11T08:55:03.691Z
-Stopped at: 04-02 summary recovered; 04-03 has partial browser evidence in 9ed66bc
-Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-03-PLAN.md
+Last session: 2026-12-11T11:34:42Z
+Stopped at: Phase 4 verification found gaps after the user confirmed all 12 manual accessibility checks passed
+Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-VERIFICATION.md

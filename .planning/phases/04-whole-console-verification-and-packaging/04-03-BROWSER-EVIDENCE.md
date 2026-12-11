@@ -14,7 +14,9 @@
 | Provider dialog / mobile drawer contrast | Test timing | axe waits for open animation to finish |
 | Sign-in error, URL validation, delete flow | Test selectors | match field-error slot, native type=url validity, row More menu + confirm dialog |
 
-## Results
+## Original run
+
+The table below records the initial suite. Its heading and overflow assertions covered the responsive matrix. Some state and workflow labels reflected the intended scenario. See the resumed run for the assertions that verify displayed loading and failure states, API responses, and stored readback.
 
 | Revision | Route | Theme | Width | Case | Expected | Observed | Status | Evidence |
 |---|---|---|---|---|---|---|---|---|
@@ -161,14 +163,46 @@
 | aabf61c | - | - | - | QA-03 backup downloads by name | as named | as expected | PASS | results.json |
 | aabf61c | - | - | - | QA-03 live events connect and reconnect | as named | as expected | PASS | results.json |
 
-## Manual assistive-technology checks
+## Resumed run
 
-| Check | Status |
-|---|---|
-| Orca screen-reader navigation of sign-in, shell and each view | OUTSTANDING (needs Orca and the user at the desktop) |
-| Keyboard-only walkthrough with a screen reader | OUTSTANDING |
+- Test revision `82495a3` passed all **148 Playwright cases** in 2.5 minutes with zero failures, skips, or flaky retries. All 78 named matrix screenshots were present. The generated report and logs passed the fixture credential scan.
+- The production bundle `index-DiU9HDyz.js` was embedded in the rebuilt local gateway. The frontend typecheck and production build passed.
+- The matrix checks heading and primary action visibility and document overflow on all 13 surfaces in both themes and all three widths. The nine list views received separate checks for initial, loading, and controlled failure states at 320px and 1440px.
+- A shared HeroUI error surface now exposes an alert role. Playwright receives disposable credentials through the inherited environment so its JSON reporter can serialize the test configuration without them.
+
+| Route / workflow | Case | Expected | Observed | Status | Evidence |
+|---|---|---|---|---|---|
+| Sign-in and providers | Session loss | Removing the browser session cookie produces a gateway 401 and returns the operator to sign-in | Expiry message appeared and reauthentication returned to Providers | PASS | `e2e/console.spec.ts` session expiry test |
+| Providers | Server-side invalid URL | The provider form announces a real HTTP 400 and retains the draft | The gateway rejected the FTP URL, the error appeared in an alert, and the field retained its value | PASS | `e2e/console.spec.ts` server rejection test |
+| Providers | Controlled list failure | A controlled HTTP 500 is announced and a retry can read real records | The error alert appeared and retry recovered the seeded provider | PASS | `e2e/console.spec.ts` failed read test |
+| Providers | Destructive action | Cancel issues zero deletes and leaves the provider visible. Confirm removes it | Cancel preserved the row. Confirm sent one DELETE and the row disappeared | PASS | `e2e/console.spec.ts` destructive cancel test |
+| Settings | Persisted edit | A valid setting survives a reload | Maximum failover attempts read back with the saved value | PASS | `e2e/console.spec.ts` settings persistence test |
+| Backup and Restore | Downloads and restore | SQLite and JSON formats are recognized, invalid bundles are rejected, cancel preserves a provider, and confirm restores the snapshot | SQLite magic bytes and JSON version validated. Bad JSON and a schema rejection reported errors. Cancel made zero restore requests and preserved the provider. Confirm removed it through snapshot readback | PASS | `e2e/console.spec.ts` backup and restore test |
+| Backup and Restore | Maintenance | The gateway returns a report and the console preserves it after a controlled failure | The first call displayed a report. A controlled HTTP 500 displayed an error with the prior report still visible | PASS | `e2e/console.spec.ts` maintenance test |
+| Live Logs | Controlled stream closure | The browser retries a closed event stream and connects to the gateway | The console displayed Reconnecting followed by Live | PASS | `e2e/console.spec.ts` reconnect test |
+| Live Logs and proxy | Real relay traffic | A successful relay request appears via SSE and remains a single row after durable history loads | The mock handled one chat request. The request ID appeared in the live table, was read back from gateway history, and had one row after refresh | PASS | `e2e/console.spec.ts` relay traffic test |
+
+## Manual verification checklist
+
+On 2026-12-11 the user confirmed that they ran the desktop checklist and all 12 rows passed. Each result below reflects that confirmation.
+
+| Check | Observed | Status |
+|---|---|---|
+| Sign-in labels, password error, visible focus, and keyboard submit | User confirmed expected behavior | PASS |
+| Shell navigation names, current route, skip link, and route focus handoff | User confirmed expected behavior | PASS |
+| All-pages drawer from header and More, focus containment, Escape, and focus return | User confirmed expected behavior | PASS |
+| Provider dialog labels, validation announcement, cancel, and focus return | User confirmed expected behavior | PASS |
+| Destructive dialogs start on the safe action, cancel with Escape, and return focus | User confirmed expected behavior | PASS |
+| Wide tables and chart data alternatives are keyboard reachable without a pointer | User confirmed expected behavior | PASS |
+| Restore file picker and configuration confirmation are keyboard accessible | User confirmed expected behavior | PASS |
+| Toast is announced politely, dismissible by name, and clears on auth exit | User confirmed expected behavior | PASS |
+| Reduced motion removes nonessential transitions | User confirmed expected behavior | PASS |
+| 200% and 400% zoom retain reachable content and local overflow | User confirmed expected behavior | PASS |
+| Touch targets meet 44px minimum on the phone layout | User confirmed expected behavior | PASS |
+| Orca navigation covers sign-in, shell, and each authenticated view | User confirmed expected behavior | PASS |
 
 ## Open issues
 
-- The provider form uses native `type=url` validation (browser bubble), unlike the other forms that use `validationBehavior="aria"`. Recorded only; outside this plan.
-- Secret grep: see the commit step.
+- The provider form uses native `type=url` validation for malformed URL syntax. The resumed suite separately verifies the announcement for a gateway validation error.
+- Populated and long-value evidence covers a provider fixture in five views. The plan calls for separate populated and long-value evidence for each applicable view.
+- The resumed workflow tests cover representative high-risk paths. Fresh whole-console evidence is still needed for workflows such as upstream key diagnostics, ordered route edits, gateway-key reveal and revocation, pricing sync, rule edits, and provider health actions.
