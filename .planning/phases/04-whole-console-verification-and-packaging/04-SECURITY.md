@@ -24,7 +24,7 @@ created: "2026-12-11"
 
 | Threat ID | Category | Component | Severity | Disposition | Mitigation | Status |
 |-----------|----------|-----------|----------|-------------|------------|--------|
-| T-04-01 | Information disclosure | Smoke and browser evidence | high | mitigate | Environment-provided secrets, temporary cookie jars, masked screenshots, and credential scans in `scripts/smoke-console.sh`, `web/playwright.config.ts`, `web/e2e/console.spec.ts`, and phase evidence | closed |
+| T-04-01 | Information disclosure | Smoke and browser evidence | high | mitigate | Environment-provided secrets, temporary cookie jars, masked screenshots, and credential scans in `scripts/smoke-console.sh`, `web/playwright.config.ts`, `web/e2e/console.spec.ts`, and phase evidence. The Playwright JSON reporter redacts `ADMIN_PASSWORD` before being written | closed |
 | T-04-02 | Spoofing / session boundary | Gateway admin workflows | high | mitigate | Login, CSRF, authenticated session, expiry, and SSE boundaries exercised by native smoke and Playwright workflows | closed |
 | T-04-03 | SSRF / unsafe upstream scope | Browser mock upstream fixture | medium | mitigate | `ALLOW_PRIVATE_UPSTREAMS=true` is scoped to disposable local mock-upstream tests | closed |
 | T-04-04 | Supply-chain / release integrity | Packaging and release process | high | mitigate | Release publication remains GitHub Actions-only and packaging evidence records no local publishing | closed |
