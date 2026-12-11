@@ -12,6 +12,12 @@ const statusOptions = [
   { value: 'failover', label: 'Failovers only' },
 ];
 const blankFilters = { status: 'all', provider: 'all', model: '' };
+const foldModel = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+const detailCurrency = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  maximumFractionDigits: 9,
+});
 
 function logIdentity(row: LogRowDTO) {
   if (row.request_id) return `request-${row.request_id}`;
@@ -29,8 +35,11 @@ function matchesFilters(row: LogRowDTO, filters: typeof blankFilters) {
   if (filters.status === 'error' && (row.status == null || isSuccess(row.status))) return false;
   if (filters.status === 'failover' && row.failovers <= 0) return false;
   // SQLite lower() folds ASCII only.
-  const fold = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
-  return !filters.model || fold(row.model ?? '').includes(fold(filters.model));
+  return !filters.model || foldModel(row.model ?? '').includes(foldModel(filters.model));
+}
+
+function unavailable(value: string | number | null | undefined) {
+  return value == null || value === '' ? 'Unavailable' : value;
 }
 
 function mergeLogs(live: LogRowDTO[], durable: LogRowDTO[], filters: typeof blankFilters) {
@@ -45,7 +54,8 @@ function mergeLogs(live: LogRowDTO[], durable: LogRowDTO[], filters: typeof blan
   for (const row of durable) {
     const key = logIdentity(row);
     if (key && !seen.has(key)) {
-      merged.set(key, row);
+      if (matchesFilters(row, filters)) merged.set(key, row);
+      else merged.delete(key);
       seen.add(key);
     }
   }
@@ -79,6 +89,7 @@ export function LogsPage({
     logRequest.current = controller;
     setLoading(true);
     setFailedRead(null);
+    if (before == null) setHistory((previous) => previous && { ...previous, next_before: null });
 
     const query = new URLSearchParams({ limit: '50' });
     if (before != null) query.set('before', String(before));
@@ -128,6 +139,7 @@ export function LogsPage({
     void readHistory(next);
   };
   const providerNames = new Map(providers.map((provider) => [provider.id, provider.name]));
+  const keyHints = new Map(providers.flatMap((provider) => provider.keys.map((key) => [key.id, key.alias || key.key_hint] as const)));
   const rows = mergeLogs(pausedLogs ?? liveLogs, history?.logs ?? [], applied);
   const filtered = applied.status !== 'all' || applied.provider !== 'all' || Boolean(applied.model);
   const connection = sseConnected ? 'Live' : sseEverConnected ? 'Reconnecting to live updates…' : 'Connecting to live updates…';
@@ -171,7 +183,7 @@ export function LogsPage({
         ]} value={draft.provider} onChange={(provider) => setDraft({ ...draft, provider })} />
         <ConsoleTextField label="Model" value={draft.model} onChange={(model) => setDraft({ ...draft, model })} />
         <div className="flex flex-wrap gap-2 sm:col-span-3 xl:col-span-1">
-          <Button type="submit" variant="primary">Apply filters</Button>
+          <Button className="[--button-fg:var(--eclipse)]" type="submit" variant="primary">Apply filters</Button>
           <Button type="button" variant="tertiary" onPress={() => {
             setDraft(blankFilters);
             applyFilters(blankFilters);
@@ -266,19 +278,55 @@ export function LogsPage({
                                 <ol className="list-decimal space-y-2 pl-5">
                                   {row.attempts.map((attempt, index) => (
                                     <li key={index}>
-                                      <span>{attempt.provider} / {attempt.key} · {attempt.action} · HTTP {attempt.status} · {fmtMs(attempt.ms)}</span>
-                                      {attempt.reason && <p className="text-foreground/80">{attempt.reason}</p>}
+                                      <p><span className="font-medium">{attempt.provider}</span> / {attempt.key} · {attempt.model}</p>
+                                      <p>{attempt.action} · HTTP {attempt.status} · {fmtMs(attempt.ms)}</p>
+                                      <p className="text-foreground/80">Reason: {unavailable(attempt.reason)}</p>
                                     </li>
                                   ))}
                                 </ol>
                               ) : <p className="text-foreground/80">No attempts recorded</p>}
-                              <dl className="grid gap-3 sm:grid-cols-2">
-                                <div><dt className="font-medium">Request ID</dt><dd className="font-mono">{row.request_id ?? 'Unavailable'}</dd></div>
-                                <div><dt className="font-medium">Log ID</dt><dd className="font-mono">{row.id ?? 'Pending history'}</dd></div>
-                                <div><dt className="font-medium">Upstream model</dt><dd className="font-mono">{row.upstream_model ?? 'Unavailable'}</dd></div>
-                                <div><dt className="font-medium">Cache read / cache write</dt><dd>{fmtNumber(row.cache_tokens)} / {fmtNumber(row.cache_write_tokens)}</dd></div>
-                                {row.error && <div className="sm:col-span-2"><dt className="font-medium">Error</dt><dd>{row.error}</dd></div>}
-                              </dl>
+                              <section aria-label="Request context" className="space-y-2">
+                                <h3 className="font-semibold">Request context</h3>
+                                <dl className="grid gap-3 sm:grid-cols-2">
+                                  <div><dt className="font-medium">Request ID</dt><dd className="font-mono">{unavailable(row.request_id)}</dd></div>
+                                  <div><dt className="font-medium">Log ID</dt><dd className="font-mono">{row.id ?? 'Pending history'}</dd></div>
+                                  <div><dt className="font-medium">Requested model</dt><dd className="font-mono">{unavailable(row.model)}</dd></div>
+                                  <div><dt className="font-medium">Upstream model</dt><dd className="font-mono">{unavailable(row.upstream_model)}</dd></div>
+                                  <div><dt className="font-medium">Provider</dt><dd>{providerName}</dd></div>
+                                  <div><dt className="font-medium">Key</dt><dd>{row.key_id == null ? 'Unavailable' : keyHints.get(row.key_id) ?? `Key #${row.key_id}`}</dd></div>
+                                  <div><dt className="font-medium">Status</dt><dd>{row.status == null ? 'Unavailable' : `HTTP ${row.status}`}</dd></div>
+                                  <div><dt className="font-medium">Error</dt><dd>{unavailable(row.error)}</dd></div>
+                                </dl>
+                              </section>
+                              <section aria-label="Timing" className="space-y-2">
+                                <h3 className="font-semibold">Timing</h3>
+                                <dl className="grid gap-3 sm:grid-cols-2">
+                                  <div><dt className="font-medium">Client time to first byte</dt><dd>{row.ttfb_ms == null ? 'Unavailable' : `${row.ttfb_ms} ms`}</dd></div>
+                                  <div><dt className="font-medium">Upstream time to first byte</dt><dd>{row.upstream_ttfb_ms == null ? 'Unavailable' : `${row.upstream_ttfb_ms} ms`}</dd></div>
+                                  <div><dt className="font-medium">Total latency</dt><dd>{row.latency_ms == null ? 'Unavailable' : `${row.latency_ms} ms`}</dd></div>
+                                  <div><dt className="font-medium">Gateway overhead</dt><dd>{row.gateway_overhead_ms == null ? 'Unavailable' : `${row.gateway_overhead_ms} ms`}</dd></div>
+                                </dl>
+                              </section>
+                              <section aria-label="Usage" className="space-y-2">
+                                <h3 className="font-semibold">Usage</h3>
+                                <dl className="grid gap-3 sm:grid-cols-2">
+                                  <div><dt className="font-medium">Input tokens</dt><dd>{row.input_tokens?.toLocaleString() ?? 'Unavailable'}</dd></div>
+                                  <div><dt className="font-medium">Output tokens</dt><dd>{row.output_tokens?.toLocaleString() ?? 'Unavailable'}</dd></div>
+                                  <div><dt className="font-medium">Cache read tokens</dt><dd>{row.cache_tokens?.toLocaleString() ?? 'Unavailable'}</dd></div>
+                                  <div><dt className="font-medium">Cache write tokens</dt><dd>{row.cache_write_tokens?.toLocaleString() ?? 'Unavailable'}</dd></div>
+                                </dl>
+                              </section>
+                              <section aria-label="Pricing" className="space-y-2">
+                                <h3 className="font-semibold">Pricing</h3>
+                                <dl className="grid gap-3 sm:grid-cols-2">
+                                  <div><dt className="font-medium">Estimated cost</dt><dd>{row.cost_nano_usd == null ? 'Unavailable' : detailCurrency.format(row.cost_nano_usd / 1e9)}</dd></div>
+                                  <div><dt className="font-medium">Cache read savings</dt><dd>{row.cache_read_savings_nano_usd == null ? 'Unavailable' : detailCurrency.format(row.cache_read_savings_nano_usd / 1e9)}</dd></div>
+                                  <div><dt className="font-medium">Priced model</dt><dd className="font-mono">{unavailable(row.priced_model)}</dd></div>
+                                  <div><dt className="font-medium">Pricing reason</dt><dd>{unavailable(row.cost_reason)}</dd></div>
+                                  <div><dt className="font-medium">Price match type</dt><dd>{unavailable(row.price_match_type)}</dd></div>
+                                  <div><dt className="font-medium">Tier threshold</dt><dd>{row.price_tier_threshold_tokens == null ? 'Unavailable' : `${row.price_tier_threshold_tokens.toLocaleString()} tokens`}</dd></div>
+                                </dl>
+                              </section>
                             </div>
                           </td>
                         </tr>
@@ -295,7 +343,7 @@ export function LogsPage({
               <p className="mt-1 text-sm text-foreground/80">{filtered ? 'Change or clear the filters.' : 'Send a request through the gateway, then refresh logs.'}</p>
             </div>
           )}
-          {history && (history.next_before != null || rows.size > 0) && (
+          {history && (history.next_before != null || (!loading && !failedRead && rows.size > 0)) && (
             <div className="border-t border-separator p-3">
               {history.next_before != null ? (
                 <Button aria-disabled={loading} variant="outline" onPress={() => {

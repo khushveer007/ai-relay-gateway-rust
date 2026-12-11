@@ -160,6 +160,9 @@ export interface LogRowDTO {
   cost_nano_usd: number | null;
   cost_reason: string | null;
   priced_model: string | null;
+  price_match_type?: string | null;
+  price_tier_threshold_tokens?: number | null;
+  cache_read_savings_nano_usd?: number | null;
   failovers: number;
   attempts: AttemptDTO[];
   error: string | null;
