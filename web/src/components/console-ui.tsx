@@ -98,7 +98,7 @@ export function ConsoleFeedback({
   const status = state === 'error' ? 'danger' : state === 'partial' ? 'warning' : 'default';
 
   return (
-    <Alert status={status}>
+    <Alert role={state === 'error' ? 'alert' : undefined} status={status}>
       <Alert.Indicator />
       <Alert.Content>
         <Alert.Title>{title}</Alert.Title>
