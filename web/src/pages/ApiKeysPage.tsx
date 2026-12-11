@@ -496,7 +496,7 @@ export function ApiKeysPage() {
         </Button>
         <Button className="min-h-11 [--button-fg:var(--eclipse)]" ref={addButton} isDisabled={!providerOptions.length} onPress={openAdd}>Add Keys</Button>
       </div>
-      {!providerOptions.length && providers.state === 'ready' ? <p className="text-sm text-muted">Add a provider before adding API keys.</p> : null}
+      {!providerOptions.length && providers.state === 'ready' ? <p className="text-sm text-foreground">Add a provider before adding API keys.</p> : null}
       {providers.state === 'error' || providers.state === 'stale' ? (
         <ConsoleFeedback
           state={providers.loaded ? 'partial' : 'error'}

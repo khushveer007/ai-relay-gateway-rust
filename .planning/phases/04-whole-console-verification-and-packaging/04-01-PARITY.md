@@ -87,18 +87,18 @@ The views come from the `NAV_GROUPS` entries in `web/src/routes.tsx`: there are 
 
 | Row | Route | UI-SPEC section | Visual parity (04-03) |
 |---|---|---|---|
-| Sign-in | (signed out) | 01-UI-SPEC §Sign-In and Session; §Navigation and Responsive Layout | |
-| View 1 | `#/overview` | 03-UI-SPEC §View Contracts → Overview (OPS-01) | |
-| View 2 | `#/analytics` | 03-UI-SPEC §View Contracts → Analytics & Cost (OPS-02) | |
-| View 3 | `#/logs` | 03-UI-SPEC §View Contracts → Live Logs (OPS-03, OPS-04) | |
-| View 4 | `#/health` | 03-UI-SPEC §View Contracts → Provider Health (OPS-05) | |
-| View 5 | `#/providers` | 02-UI-SPEC §View Contracts → Providers | |
-| View 6 | `#/keys` | 02-UI-SPEC §View Contracts → API Keys | |
-| View 7 | `#/gateway-keys` | 02-UI-SPEC §View Contracts → Gateway Keys | |
-| View 8 | `#/routes` | 02-UI-SPEC §View Contracts → Routes | |
-| View 9 | `#/models` | 02-UI-SPEC §View Contracts → Models & Pricing | |
-| View 10 | `#/rules` | 02-UI-SPEC §View Contracts → Error Rules | |
-| View 11 | `#/settings` | 03-UI-SPEC §View Contracts → Settings (OPS-06) | |
-| View 12 | `#/backup` | 03-UI-SPEC §View Contracts → Backup & Restore (OPS-07, OPS-08) | |
+| Sign-in | (signed out) | 01-UI-SPEC §Sign-In and Session; §Navigation and Responsive Layout | PASS: card, brand, theme toggle, required marker, primary action (light+dark, 320/768/1440; 04-03 shots) |
+| View 1 | `#/overview` | 03-UI-SPEC §View Contracts → Overview (OPS-01) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 2 | `#/analytics` | 03-UI-SPEC §View Contracts → Analytics & Cost (OPS-02) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 3 | `#/logs` | 03-UI-SPEC §View Contracts → Live Logs (OPS-03, OPS-04) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 4 | `#/health` | 03-UI-SPEC §View Contracts → Provider Health (OPS-05) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 5 | `#/providers` | 02-UI-SPEC §View Contracts → Providers | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 6 | `#/keys` | 02-UI-SPEC §View Contracts → API Keys | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 7 | `#/gateway-keys` | 02-UI-SPEC §View Contracts → Gateway Keys | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 8 | `#/routes` | 02-UI-SPEC §View Contracts → Routes | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 9 | `#/models` | 02-UI-SPEC §View Contracts → Models & Pricing | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 10 | `#/rules` | 02-UI-SPEC §View Contracts → Error Rules | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 11 | `#/settings` | 03-UI-SPEC §View Contracts → Settings (OPS-06) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
+| View 12 | `#/backup` | 03-UI-SPEC §View Contracts → Backup & Restore (OPS-07, OPS-08) | PASS: shell, header, actions, table/cards and empty state match spec in light+dark; 320 mobile nav + table scroll checked on keys (04-03 shots) |
 
 The shared contracts for every row are in 01-UI-SPEC §Theme, Legacy Styling and Shared States and §Per-View Contract Checklist, in 02-UI-SPEC §Responsive and Data States, and in 03-UI-SPEC §Shared Layout and Interaction.
