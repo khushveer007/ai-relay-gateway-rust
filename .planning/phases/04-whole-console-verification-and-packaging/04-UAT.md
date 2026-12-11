@@ -5,6 +5,7 @@ source:
   - 04-01-SUMMARY.md
   - 04-02-SUMMARY.md
   - 04-03-SUMMARY.md
+  - 04-04-SUMMARY.md
 started: 2026-12-11T16:17:41Z
 updated: 2026-12-11T16:22:08.350Z
 ---
@@ -38,6 +39,7 @@ result: pass
 ### 6. Arm64 release packaging
 expected: The GitHub Actions release matrix proves that a Phase 4 revision builds and packages the linux/arm64 artifact successfully.
 result: pass
+evidence: Release run `48818836967` was canceled overall. Both arm64 jobs succeeded for `cbebe20a48638f1e90ddf109006feeaeed90306f`, which matches verified Phase 04 build inputs apart from package versions. The retained AArch64 binary checksum and OCI digest passed verification. [Build evidence](./04-02-PACKAGING-EVIDENCE.md#arm64-release-packaging) · [Build Linux (arm64)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150102240028) · [Build Docker (arm64)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150101879455)
 
 ### 7. Visual parity and source cleanliness
 expected: The shared console contract remains intact across the 12 views, backend and route baselines remain unchanged, and no imports or dependencies remain for the retired legacy UI layer.

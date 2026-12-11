@@ -1,8 +1,12 @@
 # 04-02 Packaging Evidence (QA-05)
 
-Recorded: 2026-12-11. Revision: f1a95fc (not yet pushed).
+Recorded 2026-12-11. The initial gates below were run at revision `f1a95fc`.
 
-## Gates
+## Current packaging status
+
+Native x86_64 and Docker amd64 build and smoke evidence passed. The Actions-built arm64 package and image passed their build checks, and the pinned arm64 runtime image passed the console smoke and credential scan. [Native and amd64 rerun](#phase-4-resume-checks) · [Arm64 build](#arm64-release-packaging) · [Arm64 smoke](#arm64-runtime-smoke)
+
+## Initial gates
 
 | Gate | Result |
 |---|---|
@@ -14,7 +18,7 @@ Recorded: 2026-12-11. Revision: f1a95fc (not yet pushed).
 | cargo build --release | pass (13,378,864 bytes) |
 | git diff fb4d82b -- Cargo.toml | empty |
 
-## Artifacts
+## Initial artifacts
 
 | Artifact | Platform | Revision | Build | Smoke | Notes |
 |---|---|---|---|---|---|
@@ -31,7 +35,7 @@ Nothing was published from local builds (AGENTS rule 10). The workflows are unch
 
 ## Initial QA-05 status
 
-**Unmet.** The arm64 row is OUTSTANDING. The release workflow requires an authorized release trigger for a revision that includes Phase 4. It publishes releases and package artifacts.
+The arm64 build and smoke were outstanding at the initial checkpoint. The latest successful release available then predated Phase 4.
 
 ## Phase 4 resume checks
 
