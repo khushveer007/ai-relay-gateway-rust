@@ -1,8 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Button as HeroButton } from '@heroui/react';
+import { ConsoleChart } from '@/components/console-chart';
+import { ConsoleFeedback, ConsolePageHeader, ConsoleSelect } from '@/components/console-ui';
 import {
   Area,
   AreaChart,
   CartesianGrid,
+  Legend,
+  Line,
+  LineChart,
   Cell,
   Pie,
   PieChart,
@@ -23,8 +29,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, type HealthDTO, type ProviderDTO, type StatsDTO } from '@/lib/api';
-import { fmtBucketLabel, fmtMs, fmtNanoUsd, fmtNumber, fmtUptime } from '@/lib/format';
-import { Badge, Button, Card, PageHeader, Select, StatusBadge } from '@/components/ui';
+import { fmtBucketLabel, fmtDateTime, fmtMs, fmtNanoUsd, fmtNumber, fmtUptime } from '@/lib/format';
+import { Badge, Card, StatusBadge } from '@/components/ui';
 
 const CHART_COLORS = ['#3b82f6', '#f97316', '#10b981', '#8b5cf6', '#ec4899', '#14b8a6', '#eab308'];
 
@@ -36,33 +42,95 @@ function fmtUsdShort(usd: number): string {
   return `$${usd.toFixed(0)}`;
 }
 
+type Range = '1h' | '24h' | '7d';
+const rangeHours = { '1h': 1, '24h': 24, '7d': 168 };
+const rangeOptions = [
+  { value: '1h', label: 'Last 1 hour' },
+  { value: '24h', label: 'Last 24 hours' },
+  { value: '7d', label: 'Last 7 days' },
+];
+const chartAxis = { fill: 'var(--foreground)', fontSize: 14 };
+const tooltipStyle = { backgroundColor: 'var(--overlay)', color: 'var(--overlay-foreground)', border: '1px solid var(--border)', borderRadius: '8px' };
+
+function hoursLabel(hours: number) {
+  return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+}
+
+type TrafficRow = StatsDTO['series'][number];
+const trafficColumns = [
+  { key: 'bucket', label: 'Time bucket', render: (row: TrafficRow) => <time dateTime={new Date(row.bucket).toISOString()}>{fmtDateTime(row.bucket)}</time> },
+  { key: 'requests', label: 'Requests', render: (row: TrafficRow) => row.requests.toLocaleString() },
+  { key: 'failovers', label: 'Failovers', render: (row: TrafficRow) => row.failovers.toLocaleString() },
+  { key: 'errors', label: 'Errors', render: (row: TrafficRow) => row.errors.toLocaleString() },
+];
+
 export function OverviewPage({ liveTick }: { liveTick: number }) {
-  const [range, setRange] = useState<'1h' | '24h' | '7d'>('24h');
+  const [range, setRange] = useState<Range>('24h');
   const [stats, setStats] = useState<StatsDTO | null>(null);
   const [health, setHealth] = useState<HealthDTO | null>(null);
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const lastTick = useRef(liveTick);
+  const trailingRefresh = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const maximumWait = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const signal = controller.signal;
     setLoading(true);
-    try {
-      const [s, h, p] = await Promise.all([
-        api.get<StatsDTO>(`/stats?range=${range}`),
-        api.get<HealthDTO>('/health'),
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
-      ]);
-      setStats(s);
-      setHealth(h);
-      setProviders(p.providers);
-    } finally {
-      setLoading(false);
-    }
-  };
+    setLoadError(false);
+    const [statsResult, healthResult, providersResult] = await Promise.allSettled([
+      api.get<StatsDTO>(`/stats?range=${range}`, { signal }).then((data) => {
+        if (!signal.aborted) setStats(data);
+      }),
+      api.get<HealthDTO>('/health', { signal }),
+      api.get<{ providers: ProviderDTO[] }>('/providers', { signal }),
+    ]);
+    if (signal.aborted) return;
+    setLoadError(statsResult.status === 'rejected');
+    if (healthResult.status === 'fulfilled') setHealth(healthResult.value);
+    if (providersResult.status === 'fulfilled') setProviders(providersResult.value.providers);
+    setLoading(false);
+  }, [range]);
 
   useEffect(() => {
     void load();
-  }, [range, liveTick]);
+    return () => {
+      active.current?.abort();
+      if (trailingRefresh.current !== null) clearTimeout(trailingRefresh.current);
+      if (maximumWait.current !== null) clearTimeout(maximumWait.current);
+      trailingRefresh.current = null;
+      maximumWait.current = null;
+    };
+  }, [load]);
 
+  useEffect(() => {
+    if (lastTick.current === liveTick) return;
+    lastTick.current = liveTick;
+    // Events precede the 100 ms log flush. Wait for the last event to become
+    // durable, and still update periodically during continuous traffic.
+    if (trailingRefresh.current !== null) clearTimeout(trailingRefresh.current);
+    trailingRefresh.current = setTimeout(() => {
+      trailingRefresh.current = null;
+      if (maximumWait.current !== null) clearTimeout(maximumWait.current);
+      maximumWait.current = null;
+      void load();
+    }, 250);
+
+    if (maximumWait.current === null) {
+      maximumWait.current = setTimeout(() => {
+        maximumWait.current = null;
+        void load();
+      }, 1_000);
+    }
+  }, [liveTick, load]);
+
+  const trafficRows = stats?.series ?? [];
+  const displayedRange = stats ? `${stats.hours}h` : range;
   const totals = stats?.totals;
   const hours = stats?.hours ?? 24;
   const successRate =
@@ -97,32 +165,23 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
 
   return (
     <div>
-      <PageHeader
-        title="Overview & System Status"
-        description={
-          health
-            ? `v${health.version} · Uptime ${fmtUptime(health.uptime_s)} · ${fmtNumber(health.total_requests_since_boot)} requests since boot`
-            : 'Real-time gateway performance, cost estimations, and key health.'
-        }
+      <ConsolePageHeader
+        title="Overview"
+        description={health ? `Gateway v${health.version} · Uptime ${fmtUptime(health.uptime_s)} · ${fmtNumber(health.total_requests_since_boot)} requests since boot` : undefined}
         actions={
           <>
-            <Select
-              aria-label="Time range"
-              value={range}
-              onChange={(e) => setRange(e.target.value as '1h' | '24h' | '7d')}
-            >
-              <option value="1h">Last 1 hour</option>
-              <option value="24h">Last 24 hours</option>
-              <option value="7d">Last 7 days</option>
-            </Select>
-            <Button variant="outline" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
-            </Button>
+            <div className="min-w-40">
+              <ConsoleSelect label="Time range" value={range} onChange={(value) => setRange(value as Range)} options={rangeOptions} />
+            </div>
+            <HeroButton className="self-end" variant="outline" onPress={() => void load()}>
+              <RefreshCw aria-hidden="true" className="size-4" /> Refresh overview
+            </HeroButton>
           </>
         }
       />
+      {loadError ? <ConsoleFeedback state={stats ? 'stale' : 'error'} title="Couldn't load overview statistics." description={stats ? `Showing data for the last ${hoursLabel(stats.hours)}.` : 'Check the gateway connection and retry.'} onRetry={() => void load()} retryLabel="Retry statistics" /> : null}
 
+      <div className="legacy-view min-w-0">
       {/* Alerts */}
       {(openCircuits.length > 0 || brokenKeys.length > 0) && (
         <Card className="mb-5 border-amber-500/40 bg-amber-500/5 p-3.5 sm:p-4">
@@ -170,57 +229,31 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
         />
         <KpiCard
           icon={<Coins className="h-4 w-4 text-amber-500" />}
-          label={`Est. Cost (${range})`}
+          label={`Est. Cost (${displayedRange})`}
           value={fmtNanoUsd(totals?.cost_nano_usd)}
           sub={`~${fmtUsdShort(monthlyProjectedUsd)}/mo · saved ${fmtNanoUsd(totals?.cache_savings_nano_usd)}`}
         />
       </div>
 
-      {/* Charts Row 1: Traffic & Cost Estimation Over Time */}
-      <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <Card className="p-4 sm:p-5">
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">Traffic, Failovers &amp; Errors</h2>
-            <Badge tone="info">{range}</Badge>
-          </div>
-          <div className="h-56 sm:h-64 w-full">
-            {seriesData.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-sm text-[var(--muted)]">
-                No traffic recorded in this time window yet.
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={seriesData} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="reqFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#3b82f6" stopOpacity={0.02} />
-                    </linearGradient>
-                    <linearGradient id="errFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#ef4444" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#ef4444" stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                  <XAxis dataKey="label" tick={{ fontSize: 10, fill: 'var(--muted)' }} minTickGap={24} />
-                  <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--surface)',
-                      border: '1px solid var(--border)',
-                      borderRadius: '10px',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Area type="monotone" dataKey="requests" stroke="#3b82f6" strokeWidth={2} fill="url(#reqFill)" name="Requests" />
-                  <Area type="monotone" dataKey="failovers" stroke="#f59e0b" strokeWidth={1.5} fill="#f59e0b" fillOpacity={0.14} name="Failovers" />
-                  <Area type="monotone" dataKey="errors" stroke="#ef4444" strokeWidth={1.5} fill="url(#errFill)" name="Errors" />
-                </AreaChart>
-              </ResponsiveContainer>
-            )}
-          </div>
-        </Card>
+      </div>
 
+      <ConsoleChart title="Traffic, failovers, and errors" description={`Last ${hoursLabel(stats?.hours ?? rangeHours[range])}. Counts by time bucket.`} rows={trafficRows} columns={trafficColumns} rowKey={(row) => row.bucket} emptyMessage={loading && !stats ? 'Loading overview statistics…' : loadError && !stats ? 'Overview statistics unavailable.' : 'No traffic in this time range. Choose another range or send a request through the gateway.'} staleMessage={stats && stats.hours !== rangeHours[range] ? `Showing data for the last ${hoursLabel(stats.hours)}.` : undefined} chart={
+        <ResponsiveContainer width="100%" height="100%">
+          <LineChart data={trafficRows} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
+            <CartesianGrid stroke="var(--separator)" strokeDasharray="3 3" />
+            <XAxis dataKey="bucket" tick={chartAxis} tickFormatter={(value) => fmtBucketLabel(value, hours)} minTickGap={24} />
+            <YAxis tick={chartAxis} allowDecimals={false} />
+            <Tooltip contentStyle={tooltipStyle} labelFormatter={(_, items) => items?.[0]?.payload ? fmtDateTime(items[0].payload.bucket) : ''} />
+            <Legend />
+            <Line dataKey="requests" name="Requests" stroke="var(--accent)" strokeWidth={2.5} dot={{ r: 2 }} activeDot={{ r: 4 }} isAnimationActive={false} />
+            <Line dataKey="failovers" name="Failovers" stroke="color-mix(in oklch, var(--warning) 55%, var(--foreground))" strokeDasharray="6 3" strokeWidth={2} dot={{ r: 2, fill: 'var(--surface)', strokeWidth: 2 }} isAnimationActive={false} />
+            <Line dataKey="errors" name="Errors" stroke="color-mix(in oklch, var(--danger) 75%, var(--foreground))" strokeDasharray="2 3" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
+          </LineChart>
+        </ResponsiveContainer>
+      } />
+
+
+      <div className="legacy-view mt-5 min-w-0">
         <Card className="p-4 sm:p-5">
           <div className="mb-3 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
@@ -266,7 +299,6 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
             )}
           </div>
         </Card>
-      </div>
 
       {/* Charts Row 2: Model Spend Donut + Provider Traffic */}
       <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -407,6 +439,7 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
           </div>
         )}
       </Card>
+      </div>
     </div>
   );
 }
