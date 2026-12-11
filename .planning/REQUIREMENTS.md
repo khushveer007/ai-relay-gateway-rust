@@ -46,7 +46,7 @@
 - [x] **QA-02**: Automated accessibility checks and manual keyboard and screen-reader checks cover WCAG 2.1 AA concerns such as names, roles, contrast, focus, error announcements, motion, and target sizing. Dialog and mobile navigation focus is trapped and returned as appropriate. Wide data and charts remain usable without a pointer.
 - [x] **QA-03**: Against an isolated Rust gateway and database, browser checks cover sign-in/expiry, all 12 hash routes, high-risk mutations, confirmed and canceled destructive actions, API errors, persisted settings, file transfers, and live SSE. Use real app data from the existing APIs and credentials suitable for verification, and redact secrets from evidence.
 - [x] **QA-04**: The migrated frontend has no obsolete UI primitives, duplicated theme rules, unused temporary compatibility classes or unused dependencies. The frontend still uses React 19, TypeScript, Vite, and Tailwind CSS v4 and reuses existing business logic, DTOs, API client, and SSE wiring. Rust source, migrations, authentication, security mechanisms, and API contracts match the baseline.
-- [ ] **QA-05**: A clean `npm ci`, frontend typecheck and production build, existing Rust formatting/lint/regression and benchmark checks, and the existing Docker build targets pass. The built Rust binary and runtime image serve the embedded SPA and assets and support the same-origin admin API and SSE without a separate frontend runtime.
+- [x] **QA-05**: A clean `npm ci`, frontend typecheck and production build, existing Rust formatting/lint/regression and benchmark checks, and the existing Docker build targets pass. The built Rust binary and runtime image serve the embedded SPA and assets and support the same-origin admin API and SSE without a separate frontend runtime.
 
 ## v2 Requirements
 
@@ -90,7 +90,7 @@ None identified. Each existing frontend capability is in scope for this mileston
 | QA-02 | Phase 4 | Complete |
 | QA-03 | Phase 4 | Complete |
 | QA-04 | Phase 4 | Complete |
-| QA-05 | Phase 4 | Pending |
+| QA-05 | Phase 4 | Complete |
 
 ---
 *Requirements defined: 2026-12-10*

@@ -13,7 +13,7 @@ Set the HeroUI v3 design contract and rebuild sign-in and navigation first. Migr
 - [x] **Phase 1: Design Foundation, Sign-In and Navigation** - Specify the console and ship the HeroUI foundation and interactive shell. (completed 2026-12-10)
 - [x] **Phase 2: Relay Configuration** - Migrate provider, key, routing, model, pricing, and error-rule workflows. (completed 2026-12-11)
 - [x] **Phase 3: Monitoring and Administration** - Migrate dashboards, request logs, health, settings, and backup workflows. (completed 2026-12-11)
-- [ ] **Phase 4: Whole-Console Verification and Packaging** - Retire unused frontend code and verify parity, accessibility, and production packaging.
+- [x] **Phase 4: Whole-Console Verification and Packaging** - Retire unused frontend code and verify parity, accessibility, and production packaging. (completed 2026-12-11)
 
 ## Phase Details
 
@@ -126,7 +126,7 @@ Plans:
   4. The shipped console uses its HeroUI compositions and default theme across all migrated views. A source comparison finds zero consumers of retired controls or styles and confirms parity with the baseline Rust source, migrations, authentication, security, API contracts, and frontend data wiring.
   5. Clean frontend, Rust, and Docker checks pass for the existing build targets. Starting the built native binary and a built runtime image serves the embedded SPA and assets with working same-origin admin API and SSE using only the gateway process.
 
-**Plans**: 3/4 plans executed
+**Plans**: 4/4 plans complete
 
 **UI hint**: yes
 
@@ -141,7 +141,7 @@ Plans:
 - [x] 04-03: Run the full responsive, accessibility, and workflow matrix against the embedded console in the real local gateway with an isolated database. Use a browser and actual gateway API data, record redacted evidence, and rerun the affected checks after fixes.
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 04-04: Verify the existing GitHub Actions arm64 build artifacts against the Phase 04 source, smoke-test the exact runtime image by digest, and record the remaining QA-05 evidence.
+- [x] 04-04: Verify the existing GitHub Actions arm64 build artifacts against the Phase 04 source, smoke-test the exact runtime image by digest, and record the remaining QA-05 evidence.
 
 ## Progress
 
@@ -152,4 +152,4 @@ Plans:
 | 1. Design Foundation, Sign-In and Navigation | v1.0 | 3/3 | Complete    | 2026-12-10 |
 | 2. Relay Configuration | v1.0 | 3/3 | Complete    | 2026-12-11 |
 | 3. Monitoring and Administration | v1.0 | 3/3 | Complete    | 2026-12-11 |
-| 4. Whole-Console Verification and Packaging | v1.0 | 3/4 | In Progress | - |
+| 4. Whole-Console Verification and Packaging | v1.0 | 4/4 | Complete    | 2026-12-11 |
