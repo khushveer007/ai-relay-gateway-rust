@@ -1,49 +1,18 @@
 @import "tailwindcss";
+@import "@heroui/styles";
 
-:root {
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-2: #f1f5f9;
-  --border: #e2e8f0;
-  --fg: #0f172a;
-  --muted: #64748b;
-  --accent: #2563eb;
-  --accent-fg: #ffffff;
-  --danger: #dc2626;
-  --success: #16a34a;
-  --warning: #d97706;
-  color-scheme: light;
-}
-
-.dark {
-  --bg: #090d16;
-  --surface: #111827;
-  --surface-2: #1e293b;
-  --border: #263244;
-  --fg: #f1f5f9;
-  --muted: #94a3b8;
-  --accent: #3b82f6;
-  --accent-fg: #ffffff;
-  --danger: #ef4444;
-  --success: #22c55e;
-  --warning: #f59e0b;
-  color-scheme: dark;
-}
+@custom-variant dark (&:where(.dark, .dark *));
 
 * {
-  border-color: var(--border);
   -webkit-tap-highlight-color: transparent;
 }
 
 html {
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 
 body {
-  background-color: var(--bg);
-  color: var(--fg);
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  overflow-x: hidden;
 }
 
 code, pre, .font-mono {
@@ -54,7 +23,6 @@ code, pre, .font-mono {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
+#tester-heading ~ form :is(.description, .field-error) {
+  color: var(--foreground);
 }

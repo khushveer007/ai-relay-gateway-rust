@@ -8,8 +8,32 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>AI Relay Gateway</title>
+    <script>
+      (() => {
+        let mode;
+        try {
+          const saved = window.localStorage.getItem('gw_theme');
+          if (saved === 'light' || saved === 'dark') mode = saved;
+        } catch {
+          // The default theme remains available when browser storage is blocked.
+        }
+
+        if (!mode) {
+          try {
+            mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          } catch {
+            mode = 'light';
+          }
+        }
+
+        const root = document.documentElement;
+        root.dataset.theme = mode;
+        root.classList.toggle('dark', mode === 'dark');
+        root.classList.toggle('light', mode === 'light');
+      })();
+    </script>
   </head>
-  <body class="bg-[var(--bg)] text-[var(--fg)] antialiased selection:bg-[var(--accent)]/20 overflow-x-hidden">
+  <body class="bg-background text-foreground antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

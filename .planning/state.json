@@ -1,0 +1,33 @@
+{
+  "contract": "1.0.0",
+  "flavor": "core",
+  "milestone": "v1.0 — HeroUI v3 Console Redesign",
+  "phases": [
+    {
+      "number": "1",
+      "name": "Design Foundation, Sign-In and Navigation",
+      "status": "complete"
+    },
+    {
+      "number": "2",
+      "name": "Relay Configuration",
+      "status": "complete"
+    },
+    {
+      "number": "3",
+      "name": "Monitoring and Administration",
+      "status": "complete"
+    },
+    {
+      "number": "4",
+      "name": "Whole-Console Verification and Packaging",
+      "status": "complete"
+    }
+  ],
+  "next": {
+    "command": "$gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
+  },
+  "updated_at": "2026-12-11T18:19:48.609Z"
+}

@@ -1,377 +1,579 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Button, Chip } from '@heroui/react';
 import {
-  CheckCircle2,
-  FlaskConical,
-  KeyRound,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  Trash2,
-  Wallet,
-} from 'lucide-react';
-import { api, type ProviderDTO, type ProviderKeyDTO } from '@/lib/api';
-import { fmtRelative } from '@/lib/format';
-import {
-  Button,
-  Card,
-  Field,
-  Input,
-  Modal,
-  PageHeader,
-  Select,
-  StatusBadge,
-  Textarea,
-  useToast,
-} from '@/components/ui';
+  ConsoleActionsMenu,
+  ConsoleConfirmDialog,
+  ConsoleDataRegion,
+  ConsoleFeedback,
+  ConsoleForm,
+  ConsoleFormActions,
+  ConsoleModal,
+  ConsolePageHeader,
+  ConsoleSelect,
+  ConsoleTextarea,
+  ConsoleTextField,
+  type ConsoleAction,
+  type ConsoleTableColumn,
+} from '@/components/console-ui';
+import { api, type KeyStatus, type ProviderDTO, type ProviderKeyDTO } from '@/lib/api';
+import { fmtMs, fmtRelative } from '@/lib/format';
+
+const STATUS: Record<KeyStatus, { label: string; color: 'success' | 'warning' | 'danger' | 'default' }> = {
+  active: { label: 'Active', color: 'success' },
+  rate_limited: { label: 'Rate limited', color: 'warning' },
+  exhausted: { label: 'Exhausted', color: 'warning' },
+  invalid: { label: 'Invalid', color: 'danger' },
+  disabled: { label: 'Disabled', color: 'default' },
+};
+
+const STATUS_OPTIONS = [
+  { value: 'all', label: 'All statuses' },
+  ...Object.entries(STATUS).map(([value, { label }]) => ({ value, label })),
+];
+
+interface Collection<Row> {
+  rows: Row[];
+  loaded: boolean;
+  state: 'loading' | 'ready' | 'stale' | 'error';
+  error?: string;
+}
+
+interface KeyDraft {
+  alias: string;
+  priority: string;
+  weight: string;
+  maxConcurrency: string;
+}
+
+interface AddDraft {
+  providerId: string;
+  rawKeys: string;
+  aliasPrefix: string;
+  weight: string;
+  maxConcurrency: string;
+}
+
+const DIAGNOSTICS = { test: 'Test', balance: 'Check balance', recheck: 'Recheck' } as const;
+type DiagnosticAction = keyof typeof DIAGNOSTICS;
+type KeyAction = DiagnosticAction | 'edit' | 'status' | 'delete';
+
+interface Diagnostic {
+  operation: DiagnosticAction;
+  state: 'pending' | 'success' | 'warning' | 'error';
+  message: string;
+}
+
+function keyName(key: ProviderKeyDTO) {
+  return key.alias || key.key_hint;
+}
+
+function emptyDraft(providerId = ''): AddDraft {
+  return { providerId, rawKeys: '', aliasPrefix: '', weight: '1', maxConcurrency: '' };
+}
+
+function concurrency(draft: string) {
+  return draft.trim() === '' ? null : Number(draft);
+}
 
 export function ApiKeysPage() {
-  const { toast } = useToast();
-  const [keys, setKeys] = useState<ProviderKeyDTO[]>([]);
-  const [providers, setProviders] = useState<ProviderDTO[]>([]);
-  const [filterProvider, setFilterProvider] = useState<string>('all');
-  const [filterStatus, setFilterStatus] = useState<string>('all');
-  const [loading, setLoading] = useState(true);
+  const [keys, setKeys] = useState<Collection<ProviderKeyDTO>>({ rows: [], loaded: false, state: 'loading' });
+  const [providers, setProviders] = useState<Collection<ProviderDTO>>({ rows: [], loaded: false, state: 'loading' });
+  const [filterProvider, setFilterProvider] = useState('all');
+  const [filterStatus, setFilterStatus] = useState('all');
+  const [addDraft, setAddDraft] = useState<AddDraft | null>(null);
+  const [editing, setEditing] = useState<{ key: ProviderKeyDTO; draft: KeyDraft } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ProviderKeyDTO | null>(null);
+  const [addPending, setAddPending] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState<Partial<Record<number, KeyAction>>>({});
+  const [diagnostics, setDiagnostics] = useState<Partial<Record<number, Diagnostic>>>({});
+  const [rowErrors, setRowErrors] = useState<Partial<Record<number, string>>>({});
+  const formId = useId();
+  const keyRequest = useRef<AbortController | null>(null);
+  const providerRequest = useRef<AbortController | null>(null);
+  const addOperation = useRef<symbol | null>(null);
+  const rowOperations = useRef(new Map<number, AbortController>());
+  const lifetime = useRef(0);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const menuButtons = useRef(new Map<number, HTMLButtonElement>());
 
-  const [addOpen, setAddOpen] = useState(false);
-  const [targetProviderId, setTargetProviderId] = useState<string>('');
-  const [rawKeys, setRawKeys] = useState('');
-  const [aliasPrefix, setAliasPrefix] = useState('');
-  const [weight, setWeight] = useState('1');
-  const [maxConc, setMaxConc] = useState('');
-
-  const [editKey, setEditKey] = useState<ProviderKeyDTO | null>(null);
-  const [editAlias, setEditAlias] = useState('');
-  const [editWeight, setEditWeight] = useState('1');
-  const [editPriority, setEditPriority] = useState('0');
-  const [editMaxConc, setEditMaxConc] = useState('');
-
-  const load = async () => {
-    setLoading(true);
+  const loadKeys = useCallback(async () => {
+    keyRequest.current?.abort();
+    const request = new AbortController();
+    keyRequest.current = request;
+    setKeys((current) => ({ ...current, state: 'loading' }));
     try {
-      const [kRes, pRes] = await Promise.all([
-        api.get<{ keys: ProviderKeyDTO[] }>('/keys'),
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
-      ]);
-      setKeys(kRes.keys);
-      setProviders(pRes.providers);
-      if (!targetProviderId && pRes.providers.length > 0) {
-        setTargetProviderId(String(pRes.providers[0].id));
-      }
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    } finally {
-      setLoading(false);
+      const { keys: rows } = await api.get<{ keys: ProviderKeyDTO[] }>('/keys', { signal: request.signal });
+      if (request.signal.aborted) return;
+      setKeys({ rows, loaded: true, state: 'ready' });
+      return rows;
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setKeys((current) => ({
+        ...current,
+        state: current.loaded ? 'stale' : 'error',
+        error: (error as Error).message,
+      }));
     }
-  };
-
-  useEffect(() => {
-    void load();
   }, []);
 
-  const filtered = keys.filter((k) => {
-    if (filterProvider !== 'all' && String(k.provider_id) !== filterProvider) return false;
-    if (filterStatus !== 'all' && k.status !== filterStatus) return false;
-    return true;
-  });
-
-  const handleAddKeys = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!targetProviderId) return;
+  const loadProviders = useCallback(async () => {
+    providerRequest.current?.abort();
+    const request = new AbortController();
+    providerRequest.current = request;
+    setProviders((current) => ({ ...current, state: 'loading' }));
     try {
-      const res = await api.post<{ added: number; duplicates: number }>(
-        `/providers/${targetProviderId}/keys`,
+      const { providers: rows } = await api.get<{ providers: ProviderDTO[] }>('/providers', { signal: request.signal });
+      if (!request.signal.aborted) setProviders({ rows, loaded: true, state: 'ready' });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      setProviders((current) => ({
+        ...current,
+        state: current.loaded ? 'stale' : 'error',
+        error: (error as Error).message,
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadKeys();
+    void loadProviders();
+    return () => {
+      lifetime.current += 1;
+      keyRequest.current?.abort();
+      providerRequest.current?.abort();
+      for (const operation of rowOperations.current.values()) operation.abort();
+      rowOperations.current.clear();
+    };
+  }, [loadKeys, loadProviders]);
+
+  const providerOptions = providers.rows.map((provider) => ({
+    value: String(provider.id), label: provider.name,
+  }));
+  const filtered = keys.rows.filter((key) =>
+    (filterProvider === 'all' || String(key.provider_id) === filterProvider) &&
+    (filterStatus === 'all' || key.status === filterStatus));
+
+  const restoreFocus = () => {
+    const previousOpener = opener.current;
+    requestAnimationFrame(() => {
+      if (previousOpener?.isConnected) previousOpener.focus();
+      else if (addButton.current && !addButton.current.disabled) addButton.current.focus();
+      else refreshButton.current?.focus();
+    });
+  };
+
+  const closeForm = () => {
+    setAddDraft(null);
+    setEditing(null);
+    restoreFocus();
+  };
+
+  const closeDelete = () => {
+    setDeleteTarget(null);
+    restoreFocus();
+  };
+
+  const openAdd = () => {
+    if (!providerOptions.length || addOperation.current) return;
+    opener.current = addButton.current;
+    setFormError('');
+    setAddDraft(emptyDraft(providerOptions[0].value));
+  };
+
+  const openEdit = (key: ProviderKeyDTO) => {
+    if (rowOperations.current.has(key.id)) return;
+    opener.current = menuButtons.current.get(key.id) ?? null;
+    setFormError('');
+    setEditing({
+      key,
+      draft: {
+        alias: key.alias,
+        priority: String(key.priority),
+        weight: String(key.weight),
+        maxConcurrency: key.max_concurrency === null ? '' : String(key.max_concurrency),
+      },
+    });
+  };
+
+  const openDelete = (key: ProviderKeyDTO) => {
+    if (rowOperations.current.has(key.id)) return;
+    opener.current = menuButtons.current.get(key.id) ?? null;
+    setDeleteError('');
+    setDeleteTarget(key);
+  };
+
+  const addKeys = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (addOperation.current || !addDraft?.providerId) return;
+    const submitted = addDraft.rawKeys.split(/[\r\n,]+/).map((value) => value.trim()).filter(Boolean);
+    if (!submitted.length) {
+      setFormError('Enter at least one API key.');
+      event.currentTarget.querySelector('textarea')?.focus();
+      return;
+    }
+
+    const token = Symbol();
+    const generation = lifetime.current;
+    addOperation.current = token;
+    setAddPending(true);
+    setFormError('');
+    setNotice('');
+    try {
+      const { added, duplicates } = await api.post<{ added: number; duplicates: number }>(
+        '/providers/' + addDraft.providerId + '/keys',
         {
-          keys: rawKeys,
-          alias_prefix: aliasPrefix || undefined,
-          weight: Number(weight) || 1,
-          max_concurrency: maxConc.trim() ? Number(maxConc) : null,
+          keys: addDraft.rawKeys,
+          alias_prefix: addDraft.aliasPrefix || undefined,
+          weight: Number(addDraft.weight) || 1,
+          max_concurrency: concurrency(addDraft.maxConcurrency),
         },
       );
-      toast(`Added ${res.added} keys (${res.duplicates} duplicates skipped)`, 'success');
-      setAddOpen(false);
-      setRawKeys('');
-      setAliasPrefix('');
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  };
-
-  const handleSaveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editKey) return;
-    try {
-      await api.put(`/keys/${editKey.id}`, {
-        alias: editAlias,
-        weight: Number(editWeight) || 1,
-        priority: Number(editPriority) || 0,
-        max_concurrency: editMaxConc.trim() ? Number(editMaxConc) : null,
-      });
-      toast('Updated API key settings', 'success');
-      setEditKey(null);
-      await load();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  };
-
-  const setKeyStatus = async (k: ProviderKeyDTO, status: 'active' | 'disabled') => {
-    try {
-      await api.put(`/keys/${k.id}`, { status });
-      toast(`Key ${k.alias || k.key_hint} marked ${status}`, 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
-  };
-
-  const testKey = async (k: ProviderKeyDTO) => {
-    try {
-      const res = await api.post<{ ok: boolean; ms: number; message: string }>(`/keys/${k.id}/test`);
-      toast(`${k.alias || k.key_hint}: ${res.message} (${res.ms}ms)`, res.ok ? 'success' : 'error');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
-  };
-
-  const checkBalance = async (k: ProviderKeyDTO) => {
-    try {
-      const res = await api.post<{ supported: boolean; balance: number | null; error?: string }>(
-        `/keys/${k.id}/check-balance`,
-      );
-      if (res.balance !== null) {
-        toast(`Balance: $${res.balance.toFixed(4)}`, 'success');
-      } else {
-        toast(res.error || 'Balance endpoint not supported', 'info');
+      if (generation !== lifetime.current || addOperation.current !== token) return;
+      setNotice('Keys added: ' + added + '. Duplicates skipped: ' + duplicates + '.');
+      closeForm();
+      await loadKeys();
+    } catch (error) {
+      if (generation === lifetime.current && addOperation.current === token) {
+        let message = (error as Error).message;
+        for (const secret of submitted) message = message.replaceAll(secret, '[redacted]');
+        setFormError(message);
       }
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
+    } finally {
+      if (generation === lifetime.current && addOperation.current === token) {
+        addOperation.current = null;
+        setAddPending(false);
+      }
     }
   };
 
-  const recheckKey = async (k: ProviderKeyDTO) => {
+  const runKeyOperation = async (
+    key: ProviderKeyDTO,
+    action: KeyAction,
+    work: (signal: AbortSignal) => Promise<void>,
+  ) => {
+    const id = key.id;
+    if (rowOperations.current.has(id)) return;
+    const operation = new AbortController();
+    rowOperations.current.set(id, operation);
+    setPending((current) => ({ ...current, [id]: action }));
+    setRowErrors((current) => ({ ...current, [id]: undefined }));
     try {
-      const res = await api.post<{ result: string; detail: string }>(`/keys/${k.id}/recheck`);
-      toast(`Recheck: ${res.result} (${res.detail})`, res.result === 'reactivated' ? 'success' : 'info');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
+      await work(operation.signal);
+    } finally {
+      if (rowOperations.current.get(id) === operation) {
+        rowOperations.current.delete(id);
+        setPending((current) => ({ ...current, [id]: undefined }));
+      }
     }
   };
 
-  const removeKey = async (k: ProviderKeyDTO) => {
-    if (!confirm(`Delete API key ${k.alias || k.key_hint}?`)) return;
-    try {
-      await api.del(`/keys/${k.id}`);
-      toast('Deleted API key', 'success');
-      await load();
-    } catch (e) {
-      toast((e as Error).message, 'error');
-    }
+  const saveEdit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editing) return;
+    const { key, draft } = editing;
+    const cap = concurrency(draft.maxConcurrency);
+    setFormError('');
+    setNotice('');
+    void runKeyOperation(key, 'edit', async (signal) => {
+      try {
+        await api.put<{ ok: boolean }>('/keys/' + key.id, {
+          alias: draft.alias,
+          priority: Number(draft.priority) || 0,
+          weight: Number(draft.weight) || 1,
+          max_concurrency: cap,
+        });
+        if (signal.aborted) return;
+        const saved = (await loadKeys())?.find((row) => row.id === key.id);
+        if (signal.aborted) return;
+        if (cap === null && saved?.max_concurrency != null) {
+          setNotice('Settings saved. The gateway retained the concurrency cap of ' + saved.max_concurrency + '.');
+        } else if (saved) {
+          setNotice('API key settings saved.');
+        } else {
+          setNotice('The gateway accepted the change. Refresh the list to verify the saved settings.');
+        }
+        closeForm();
+      } catch (error) {
+        if (!signal.aborted) setFormError((error as Error).message);
+      }
+    });
   };
+
+  const updateStatus = (key: ProviderKeyDTO) => {
+    const status = key.status === 'active' ? 'disabled' : 'active';
+    setNotice('');
+    void runKeyOperation(key, 'status', async (signal) => {
+      try {
+        await api.put('/keys/' + key.id, { status });
+        if (signal.aborted) return;
+        const saved = (await loadKeys())?.find((row) => row.id === key.id);
+        if (!signal.aborted) {
+          setNotice(saved
+            ? keyName(saved) + ' is ' + STATUS[saved.status].label.toLowerCase() + '.'
+            : 'The gateway accepted the status change. Refresh the list to verify the saved status.');
+        }
+      } catch (error) {
+        if (!signal.aborted) setRowErrors((current) => ({ ...current, [key.id]: (error as Error).message }));
+      }
+    });
+  };
+
+  const runDiagnostic = (key: ProviderKeyDTO, action: DiagnosticAction) => {
+    void runKeyOperation(key, action, async (signal) => {
+      const update = (state: Diagnostic['state'], message: string) => {
+        if (!signal.aborted) setDiagnostics((current) => ({ ...current, [key.id]: { operation: action, state, message } }));
+      };
+
+      update('pending', 'Working…');
+      const path = '/keys/' + key.id;
+      const options = { signal };
+      try {
+        if (action === 'test') {
+          const result = await api.post<{ ok: boolean; ms: number; message: string; status?: number }>(path + '/test', undefined, options);
+          const status = result.status ? 'HTTP ' + result.status + ' · ' : '';
+          update(result.ok ? 'success' : 'error', status + result.message + ' · ' + fmtMs(result.ms));
+        } else if (action === 'balance') {
+          const result = await api.post<{ supported: boolean; balance: number | null; error?: string }>(path + '/check-balance', undefined, options);
+          if (result.error) update(result.supported ? 'error' : 'warning', (result.supported ? '' : 'Unsupported. ') + result.error);
+          else if (!result.supported) update('warning', 'Balance endpoint not supported.');
+          else if (result.balance === null) update('warning', 'No balance returned.');
+          else update('success', '$' + result.balance.toFixed(4));
+        } else {
+          const result = await api.post<{ result: string; detail: string }>(path + '/recheck', undefined, options);
+          update(result.result === 'reactivated' ? 'success' : 'warning', result.result + ' · ' + result.detail);
+        }
+        if (!signal.aborted) await loadKeys();
+      } catch (error) {
+        update('error', 'Request failed. ' + (error as Error).message);
+      }
+    });
+  };
+
+  const deleteKey = async (key: ProviderKeyDTO) => {
+    await runKeyOperation(key, 'delete', async (signal) => {
+      try {
+        await api.del('/keys/' + key.id);
+        if (signal.aborted) return;
+        setKeys((current) => ({ ...current, rows: current.rows.filter((row) => row.id !== key.id) }));
+        setDiagnostics((current) => {
+          const next = { ...current };
+          delete next[key.id];
+          return next;
+        });
+        setNotice('Deleted API key ' + keyName(key) + '.');
+        await loadKeys();
+      } catch (error) {
+        if (signal.aborted) return;
+        setDeleteError((error as Error).message);
+        throw error;
+      }
+    });
+  };
+
+  const columns: ConsoleTableColumn<ProviderKeyDTO>[] = [
+    {
+      key: 'key', label: 'Provider / Key hint', isRowHeader: true, render: (key) => (
+        <div className="w-44 space-y-1 wrap-anywhere">
+          <p className="font-semibold">{key.provider_name ?? '#' + key.provider_id}</p>
+          {key.alias ? <p>{key.alias}</p> : null}
+          <p className="font-mono text-sm text-muted">{key.key_hint}</p>
+        </div>
+      ),
+    },
+    {
+      key: 'status', label: 'Status', render: (key) => (
+        <div className="min-w-24 space-y-1">
+          <Chip color={STATUS[key.status].color} variant="soft">{STATUS[key.status].label}</Chip>
+          <p className="text-sm text-muted tabular-nums">In flight: {key.in_flight ?? 0}</p>
+        </div>
+      ),
+    },
+    {
+      key: 'limits', label: 'Priority / Weight / Concurrency', render: (key) => (
+        <div className="min-w-36 text-sm tabular-nums">
+          <p>Priority: {key.priority}</p>
+          <p>Weight: {key.weight}</p>
+          <p>Concurrency: {key.max_concurrency === null ? 'Inherit' : key.max_concurrency === 0 ? '0 (uncapped)' : key.max_concurrency}</p>
+        </div>
+      ),
+    },
+    {
+      key: 'balance', label: 'Balance', render: (key) => (
+        <div className="min-w-20 text-sm tabular-nums">
+          <p>{key.balance !== null ? '$' + key.balance.toFixed(3) : 'Unavailable'}</p>
+          {key.balance_checked_at ? <p className="text-muted">{fmtRelative(key.balance_checked_at)}</p> : null}
+        </div>
+      ),
+    },
+    {
+      key: 'details', label: 'Details', render: (key) => {
+        const diagnostic = diagnostics[key.id];
+        return (
+          <div className="w-64 space-y-1 wrap-anywhere text-sm">
+            {key.status_code !== null ? <p>HTTP {key.status_code}</p> : null}
+            {key.status_reason ? <p className="text-muted">{key.status_reason}</p> : null}
+            {key.cooldown_until ? <p>Cooldown ends {fmtRelative(key.cooldown_until)}</p> : null}
+            {key.next_recheck_at ? <p>Next recheck {fmtRelative(key.next_recheck_at)}</p> : null}
+            <div aria-live="polite" className="space-y-1">
+              {pending[key.id] === 'status' ? <p>Updating key status…</p> : null}
+              {rowErrors[key.id] ? <p className="text-danger">Status update failed. {rowErrors[key.id]}</p> : null}
+              {diagnostic ? (
+                <div className="border-t border-separator pt-1">
+                  <p className="font-semibold">{DIAGNOSTICS[diagnostic.operation]} · {keyName(key)}</p>
+                  <p className={diagnostic.state === 'error' ? 'text-danger' : 'text-muted'}>{diagnostic.message}</p>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      key: 'actions', label: 'Actions', render: (key) => {
+        const isPending = Boolean(pending[key.id]);
+        const actions: ConsoleAction[] = [
+          { id: 'balance', label: 'Check balance' },
+          ...(key.status === 'exhausted' ? [{ id: 'recheck', label: 'Recheck exhausted' }] : []),
+          { id: 'status', label: key.status === 'active' ? 'Disable' : 'Enable' },
+          { id: 'edit', label: 'Edit' },
+          { id: 'delete', label: 'Delete', variant: 'danger' },
+        ];
+        return (
+          <div className="flex gap-2">
+            <Button
+              aria-label={'Test ' + keyName(key)}
+              className="min-h-11"
+              isDisabled={isPending}
+              isPending={pending[key.id] === 'test'}
+              onPress={() => runDiagnostic(key, 'test')}
+              variant="outline"
+            >
+              Test
+            </Button>
+            <ConsoleActionsMenu
+              accessibleLabel={'More actions for ' + keyName(key)}
+              actions={actions}
+              isDisabled={isPending}
+              label="More"
+              triggerRef={(element) => {
+                if (element) menuButtons.current.set(key.id, element);
+                else menuButtons.current.delete(key.id);
+              }}
+              onAction={(action) => {
+                if (action === 'balance' || action === 'recheck') runDiagnostic(key, action);
+                else if (action === 'status') updateStatus(key);
+                else if (action === 'edit') openEdit(key);
+                else if (action === 'delete') openDelete(key);
+              }}
+            />
+          </div>
+        );
+      },
+    },
+  ];
 
   return (
-    <div>
-      <PageHeader
-        title="Upstream API Keys"
-        description="Manage encrypted provider credentials, concurrency caps, weights, cooldowns, balances, and recovery."
-        actions={
-          <>
-            <Select value={filterProvider} onChange={(e) => setFilterProvider(e.target.value)}>
-              <option value="all">All Providers</option>
-              {providers.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {p.name}
-                </option>
-              ))}
-            </Select>
-            <Select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)}>
-              <option value="all">All Statuses</option>
-              <option value="active">Active</option>
-              <option value="rate_limited">Rate Limited</option>
-              <option value="exhausted">Exhausted</option>
-              <option value="invalid">Invalid</option>
-              <option value="disabled">Disabled</option>
-            </Select>
-            <Button variant="outline" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
-            <Button onClick={() => setAddOpen(true)} disabled={providers.length === 0}>
-              <Plus className="h-4 w-4" />
-              Add Keys
-            </Button>
-          </>
-        }
+    <div className="space-y-4">
+      <ConsolePageHeader
+        title="API Keys"
+        description="Manage encrypted upstream keys, limits, balances, and recovery."
       />
-
-      <Card className="overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-xs text-[var(--muted)]">
-              <tr>
-                <th className="px-4 py-3">Provider / Key</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Prio / Wt / Conc</th>
-                <th className="px-4 py-3">Balance</th>
-                <th className="px-4 py-3">Details</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {filtered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-[var(--muted)]">
-                    <KeyRound className="mx-auto mb-2 h-6 w-6 opacity-50" />
-                    No API keys match the current filter.
-                  </td>
-                </tr>
-              ) : (
-                filtered.map((k) => (
-                  <tr key={k.id} className="hover:bg-[var(--surface-2)]/50">
-                    <td className="px-4 py-3">
-                      <div className="font-medium">{k.provider_name ?? `#${k.provider_id}`}</div>
-                      <div className="font-mono text-xs text-[var(--muted)]">
-                        {k.alias ? `${k.alias} (${k.key_hint})` : k.key_hint}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={k.status} />
-                      {(k.in_flight ?? 0) > 0 && (
-                        <div className="mt-1 text-[11px] text-blue-500">{k.in_flight} in-flight</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs">
-                      P{k.priority} · W{k.weight} · {k.max_concurrency ?? '∞'}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs">
-                      {k.balance !== null ? `$${k.balance.toFixed(3)}` : '—'}
-                      {k.balance_checked_at && (
-                        <div className="text-[11px] text-[var(--muted)]">{fmtRelative(k.balance_checked_at)}</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 max-w-xs text-xs text-[var(--muted)]">
-                      {k.status_code && <span className="font-mono text-red-500">HTTP {k.status_code} · </span>}
-                      <span className="line-clamp-2">{k.status_reason ?? 'Healthy'}</span>
-                      {k.cooldown_until && k.status === 'rate_limited' && (
-                        <div>Cooldown ends {fmtRelative(k.cooldown_until)}</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1">
-                        <Button variant="outline" size="sm" onClick={() => void testKey(k)} title="1-token live test">
-                          <FlaskConical className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button variant="outline" size="sm" onClick={() => void checkBalance(k)} title="Check balance">
-                          <Wallet className="h-3.5 w-3.5" />
-                        </Button>
-                        {k.status === 'exhausted' && (
-                          <Button variant="outline" size="sm" onClick={() => void recheckKey(k)} title="Recheck exhausted">
-                            <RotateCcw className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
-                        {k.status !== 'active' ? (
-                          <Button variant="outline" size="sm" onClick={() => void setKeyStatus(k, 'active')}>
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                            Enable
-                          </Button>
-                        ) : (
-                          <Button variant="outline" size="sm" onClick={() => void setKeyStatus(k, 'disabled')}>
-                            Disable
-                          </Button>
-                        )}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            setEditKey(k);
-                            setEditAlias(k.alias);
-                            setEditWeight(String(k.weight));
-                            setEditPriority(String(k.priority));
-                            setEditMaxConc(k.max_concurrency !== null ? String(k.max_concurrency) : '');
-                          }}
-                        >
-                          Edit
-                        </Button>
-                        <Button variant="ghost" size="icon" onClick={() => void removeKey(k)}>
-                          <Trash2 className="h-4 w-4 text-red-500" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="w-full min-w-0 sm:w-56">
+          <ConsoleSelect label="Filter by provider" options={[{ value: 'all', label: 'All providers' }, ...providerOptions]} value={filterProvider} onChange={setFilterProvider} />
         </div>
-      </Card>
-
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add Upstream API Keys">
-        <form onSubmit={handleAddKeys} className="space-y-4">
-          <Field label="Provider">
-            <Select value={targetProviderId} onChange={(e) => setTargetProviderId(e.target.value)}>
-              {providers.map((p) => (
-                <option key={p.id} value={String(p.id)}>
-                  {p.name}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="API Keys (one per line or comma-separated)">
-            <Textarea
-              required
-              rows={5}
-              value={rawKeys}
-              onChange={(e) => setRawKeys(e.target.value)}
-              placeholder="sk-..."
-              className="font-mono text-xs"
-            />
-          </Field>
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="Alias Prefix">
-              <Input value={aliasPrefix} onChange={(e) => setAliasPrefix(e.target.value)} placeholder="prod" />
-            </Field>
-            <Field label="Weight">
-              <Input type="number" min={1} value={weight} onChange={(e) => setWeight(e.target.value)} />
-            </Field>
-            <Field label="Max Concurrency">
-              <Input type="number" min={0} value={maxConc} onChange={(e) => setMaxConc(e.target.value)} placeholder="inherit" />
-            </Field>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setAddOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="submit">Encrypt & Add Keys</Button>
-          </div>
-        </form>
-      </Modal>
-
-      <Modal open={!!editKey} onClose={() => setEditKey(null)} title="Edit API Key Settings" maxWidth="max-w-md">
-        <form onSubmit={handleSaveEdit} className="space-y-4">
-          <Field label="Alias">
-            <Input value={editAlias} onChange={(e) => setEditAlias(e.target.value)} />
-          </Field>
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="Priority">
-              <Input type="number" value={editPriority} onChange={(e) => setEditPriority(e.target.value)} />
-            </Field>
-            <Field label="Weight">
-              <Input type="number" min={1} value={editWeight} onChange={(e) => setEditWeight(e.target.value)} />
-            </Field>
-            <Field label="Max Conc">
-              <Input type="number" min={0} value={editMaxConc} onChange={(e) => setEditMaxConc(e.target.value)} placeholder="inherit" />
-            </Field>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => setEditKey(null)}>
-              Cancel
-            </Button>
-            <Button type="submit">Save</Button>
-          </div>
-        </form>
-      </Modal>
+        <div className="w-full min-w-0 sm:w-48">
+          <ConsoleSelect label="Filter by status" options={STATUS_OPTIONS} value={filterStatus} onChange={setFilterStatus} />
+        </div>
+        <Button className="min-h-11" ref={refreshButton} onPress={() => { void loadKeys(); void loadProviders(); }} variant="outline">
+          Refresh
+        </Button>
+        <Button className="min-h-11 [--button-fg:var(--eclipse)]" ref={addButton} isDisabled={!providerOptions.length} onPress={openAdd}>Add Keys</Button>
+      </div>
+      {!providerOptions.length && providers.state === 'ready' ? <p className="text-sm text-foreground">Add a provider before adding API keys.</p> : null}
+      {providers.state === 'error' || providers.state === 'stale' ? (
+        <ConsoleFeedback
+          state={providers.loaded ? 'partial' : 'error'}
+          title="Couldn't load providers."
+          description={providers.error}
+          onRetry={() => void loadProviders()}
+          retryLabel="Retry providers"
+        />
+      ) : null}
+      {notice ? <p className="wrap-anywhere text-sm" role="status">{notice}</p> : null}
+      <ConsoleDataRegion
+        label="API keys"
+        state={keys.state}
+        columns={columns}
+        rows={filtered}
+        rowKey={(key) => key.id}
+        emptyState={keys.rows.length
+          ? { kind: 'filtered-empty', title: 'No API keys match the current filter', description: 'Change or clear the filters, or add keys to a provider.' }
+          : { kind: 'empty', title: 'No API keys yet', description: 'Add keys to a provider to authenticate upstream requests.' }}
+        statusMessage={keys.state === 'error'
+          ? "Couldn't load API keys. Check that the gateway is running, then retry. " + (keys.error ?? '')
+          : keys.state === 'stale' ? 'Refresh failed. Showing the last successful results. ' + (keys.error ?? '') : undefined}
+        onRetry={() => void loadKeys()}
+      />
+      <ConsoleModal
+        open={Boolean(addDraft)}
+        onOpenChange={(open) => { if (!open && !addOperation.current) closeForm(); }}
+        dismissable={!addPending}
+        title="Add API keys"
+        footer={<ConsoleFormActions form={formId + '-add'} submitLabel="Encrypt & Add Keys" pendingLabel="Encrypting keys…"
+          isPending={addPending} onCancel={closeForm} />}
+      >
+        {addDraft ? (
+          <ConsoleForm id={formId + '-add'} onSubmit={(event) => void addKeys(event)} isPending={addPending}>
+            {formError ? <ConsoleFeedback state="error" title="Couldn't add API keys. Your edits are still available." description={formError} /> : null}
+            <ConsoleSelect label="Provider" options={providerOptions} value={addDraft.providerId} onChange={(providerId) => setAddDraft({ ...addDraft, providerId })} />
+            <ConsoleTextarea label="API keys" description="Use one key per line or separate keys with commas." isRequired value={addDraft.rawKeys} onChange={(rawKeys) => setAddDraft({ ...addDraft, rawKeys })} />
+            <ConsoleTextField label="Alias prefix (optional)" value={addDraft.aliasPrefix} onChange={(aliasPrefix) => setAddDraft({ ...addDraft, aliasPrefix })} />
+            <div className="grid gap-4 sm:grid-cols-2">
+              <ConsoleTextField label="Weight" type="number" min={1} value={addDraft.weight} onChange={(weight) => setAddDraft({ ...addDraft, weight })} />
+              <ConsoleTextField label="Max concurrency" description="Leave blank to inherit. Use 0 for uncapped." type="number" min={0} value={addDraft.maxConcurrency} onChange={(maxConcurrency) => setAddDraft({ ...addDraft, maxConcurrency })} />
+            </div>
+          </ConsoleForm>
+        ) : null}
+      </ConsoleModal>
+      <ConsoleModal
+        open={Boolean(editing)}
+        onOpenChange={(open) => { if (!open && (!editing || !rowOperations.current.has(editing.key.id))) closeForm(); }}
+        dismissable={!editing || pending[editing.key.id] !== 'edit'}
+        title="Edit API key"
+        footer={<ConsoleFormActions form={formId + '-edit'} submitLabel="Save changes"
+          isPending={!!editing && pending[editing.key.id] === 'edit'} onCancel={closeForm} />}
+      >
+        {editing ? (
+          <ConsoleForm id={formId + '-edit'} onSubmit={saveEdit} isPending={pending[editing.key.id] === 'edit'}>
+            {formError ? <ConsoleFeedback state="error" title="Couldn't save API key. Your edits are still available." description={formError} /> : null}
+            <ConsoleTextField label="Alias" value={editing.draft.alias} onChange={(alias) => setEditing({ ...editing, draft: { ...editing.draft, alias } })} />
+            <div className="grid gap-4 sm:grid-cols-3">
+              <ConsoleTextField label="Priority" type="number" value={editing.draft.priority} onChange={(priority) => setEditing({ ...editing, draft: { ...editing.draft, priority } })} />
+              <ConsoleTextField label="Weight" type="number" min={1} value={editing.draft.weight} onChange={(weight) => setEditing({ ...editing, draft: { ...editing.draft, weight } })} />
+              <ConsoleTextField label="Max concurrency" description="Leave blank to inherit. Use 0 for uncapped." type="number" min={0} value={editing.draft.maxConcurrency} onChange={(maxConcurrency) => setEditing({ ...editing, draft: { ...editing.draft, maxConcurrency } })} />
+            </div>
+          </ConsoleForm>
+        ) : null}
+      </ConsoleModal>
+      <ConsoleConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => { if (!open) closeDelete(); }}
+        title="Delete API key?"
+        description={deleteTarget ? 'Delete API key "' + keyName(deleteTarget) + '"? This cannot be undone.' : ''}
+        target=""
+        effect=""
+        confirmLabel="Delete API key"
+        cancelLabel="Keep key"
+        errorMessage={deleteError}
+        onConfirm={async () => { if (deleteTarget) await deleteKey(deleteTarget); }}
+      />
     </div>
   );
 }
