@@ -101,7 +101,7 @@ export function nanoUsd(value: number | null | undefined) {
     style: 'currency',
     currency: 'USD',
     minimumFractionDigits: 2,
-    maximumFractionDigits: value < 10_000_000 ? 9 : 2,
+    maximumFractionDigits: 9,
   }).format(value / 1_000_000_000);
 }
 
@@ -201,7 +201,7 @@ export function ConsoleTimeChart({
       emptyMessage={emptyMessage}
       chart={hasSamples ? (
         <>
-          <div className="h-64 min-w-0">
+          <div className="h-64 min-w-0 overflow-hidden">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={rows} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
                 <CartesianGrid stroke="var(--separator)" strokeDasharray="3 3" />
@@ -210,8 +210,8 @@ export function ConsoleTimeChart({
                   ? `$${value > 0 && value < 100_000 ? (value / 1_000_000_000).toExponential(1) : compact.format(value / 1_000_000_000)}`
                   : compact.format(value)} allowDecimals={unit !== 'Counts' && unit !== 'Tokens'} />
                 <Tooltip
-                  contentStyle={{ backgroundColor: 'var(--overlay)', color: 'var(--overlay-foreground)', borderColor: 'var(--border)' }}
-                  itemStyle={{ color: 'var(--overlay-foreground)' }}
+                  contentStyle={{ backgroundColor: 'var(--overlay)', color: 'var(--overlay-foreground)', borderColor: 'var(--border)', maxWidth: 'min(14rem, 55vw)', whiteSpace: 'normal' }}
+                  itemStyle={{ color: 'var(--overlay-foreground)', whiteSpace: 'normal' }}
                   labelFormatter={(value) => fmtDateTime(Number(value))}
                   formatter={(value) => format(Number(value))}
                 />

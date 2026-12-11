@@ -35,6 +35,7 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
   const { data: providerResult, failed: providersFailed, reload: loadProviders } =
     useMonitoringRead<{ providers: ProviderDTO[] }>('/providers');
   const lastTick = useRef(liveTick);
+  const needsTrailingRefresh = useRef(false);
   const trailingRefresh = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maximumWait = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -52,13 +53,17 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
   }, [refresh]);
 
   useEffect(() => {
-    if (lastTick.current === liveTick) return;
-    lastTick.current = liveTick;
+    if (lastTick.current !== liveTick) {
+      lastTick.current = liveTick;
+      needsTrailingRefresh.current = true;
+    }
+    if (!needsTrailingRefresh.current) return;
 
     // The event arrives before the 100 ms log flush. Refresh after the last
     // event can persist, and also refresh periodically during sustained traffic.
     if (trailingRefresh.current !== null) clearTimeout(trailingRefresh.current);
     trailingRefresh.current = setTimeout(() => {
+      needsTrailingRefresh.current = false;
       trailingRefresh.current = null;
       if (maximumWait.current !== null) clearTimeout(maximumWait.current);
       maximumWait.current = null;
@@ -161,7 +166,7 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
                 detail={`TTFB ${milliseconds(totals.avg_ttfb)} · Gateway overhead ${milliseconds(totals.avg_gateway_overhead)}`} />
               <ConsoleMetric label="Estimated spend" value={nanoUsd(totals.cost_nano_usd)}
                 detail={`Cache read savings ${nanoUsd(totals.cache_savings_nano_usd)}`} />
-              <ConsoleMetric label="30-day spend estimate" value={nanoUsd(totals.cost_nano_usd / hours * 720)} />
+              <ConsoleMetric label="30-day spend estimate" value={nanoUsd(totals.cost_nano_usd == null ? null : totals.cost_nano_usd / hours * 720)} />
             </dl>
           ) : null}
         </section>
