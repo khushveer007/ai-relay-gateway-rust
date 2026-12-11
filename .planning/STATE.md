@@ -2,20 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v1.0
 milestone_name: HeroUI v3 Console Redesign
-current_phase: 04
-current_plan: Not started
-status: completed
-stopped_at: Phase 04 complete — all phases complete
-last_updated: "2026-12-11T18:45:13.312Z"
+status: Awaiting next milestone
+stopped_at: v1.0 archived on 2026-12-11
+last_updated: "2026-12-11T19:07:55.287Z"
 last_activity: 2026-12-11
-last_activity_desc: "Phase 04 shipped as PR #5"
-state_head: 72706c8c881ac14effece2b5df8116e07fbd7f1c
+last_activity_desc: "v1.0 archived after verification and audit"
+state_head: 2b4cb3af4d34577e7897d7ffa7c0ac8842675639
 progress:
   total_phases: 4
   completed_phases: 4
   total_plans: 13
   completed_plans: 13
   percent: 100
+current_phase: 04
 ---
 
 # Project State
@@ -25,18 +24,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-11)
 
 **Core value:** Operators can configure, observe, and maintain the real gateway through a dense, accessible HeroUI console without losing any existing capability.
-**Current focus:** Phase 4 — Whole-Console Verification and Packaging
+**Current focus:** Planning the next milestone
 
 ## Current Position
 
-Milestone: v1.0 HeroUI v3 Console Redesign
-Phase: 04
-Current Plan: Not started
-Total Plans in Phase: 4
-Status: All phases complete
-Last activity: 2026-12-11 -- Phase 04 shipped as PR #5
-
-Progress: [██████████] 100% (13/13 plans)
+Phase: Milestone v1.0 complete
+Plan: —
+Status: v1.0 archived
+Last activity: 2026-12-11 — v1.0 archived after verification and audit
 
 ## Performance Metrics
 
@@ -74,29 +69,7 @@ Progress: [██████████] 100% (13/13 plans)
 
 ## Accumulated Context
 
-### Decisions
-
-See the Key Decisions table in PROJECT.md.
-
-- Use HeroUI v3's default light and dark themes and check the GSD UI spec before implementation of sign-in, the shell, and each authenticated view.
-- Keep the existing hashes, page logic, typed API, sessions, and authenticated live events. Verify with the real gateway and an isolated database.
-- Remove retired frontend styles and controls after every consumer migrates. Verify embedded assets in the Rust binary and Docker runtime image.
-- [Phase 02]: Use the HeroUI theme's eclipse token for accent button text and foreground labels for readable table headers in both themes.
-- [Phase 02]: Display the persisted upstream concurrency cap when the gateway retains it after a blank edit.
-- [Phase 02]: Put generated-key setup snippets inside the one-time result and keep the page-level snippets on the example credential.
-- [Phase 02]: Use the theme foreground token for readable provider and gateway-key status labels in both themes.
-- [Phase 02]: Use theme foreground for catalog tab labels and tester field descriptions to preserve contrast in both modes.
-- [Phase 02]: Preserve saved pricing precision while applying the 0.0001 step to newly edited amounts.
-- [Phase 04]: Toast uses the D-02 fallback in console-ui.tsx (legacy 4200ms, polite, no pause-on-hover); native HeroUI toast rejected.
-- [Phase 04]: Use a read-only static QEMU mount to invoke the pinned arm64 image's gateway on the x86_64 test host.
-
-### Pending Todos
-
-- Re-run Phase 04 verification with the completed 04-04 packaging evidence.
-
-### Blockers/Concerns
-
-- QA-05 awaits phase verification of the passing arm64 build and runtime smoke evidence.
+The v1.0 decisions are recorded in [PROJECT.md](PROJECT.md). Packaging verification closed QA-05. [Milestone audit](milestones/v1.0-MILESTONE-AUDIT.md)
 
 ## Deferred Items
 
@@ -107,5 +80,9 @@ See the Key Decisions table in PROJECT.md.
 ## Session Continuity
 
 Last session: 2026-12-11T16:58:48.494Z
-Stopped at: Phase 04 complete — all phases complete
+Stopped at: v1.0 archived
 Resume file: None
+
+## Operator Next Steps
+
+- Start the next milestone with $gsd-new-milestone

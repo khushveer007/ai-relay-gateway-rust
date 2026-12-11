@@ -39,7 +39,7 @@ The committed evidence records passing frontend and Rust checks and passing nati
 
 - Recorded the clean frontend install, typecheck, and production build before the Rust formatting, lint, test, benchmark compilation, and build checks.
 - Added a smoke script that checks embedded SPA routes, same-origin assets, admin login and session, and authenticated SSE for both artifacts.
-- Recorded the native and amd64 smoke passes and the outstanding arm64 build and smoke results in [04-02-PACKAGING-EVIDENCE.md](./04-02-PACKAGING-EVIDENCE.md).
+- Recorded the native and amd64 smoke passes and the outstanding arm64 build and smoke results in [04-02-PACKAGING-EVIDENCE.md](04-02-PACKAGING-EVIDENCE.md).
 
 ## Task Commit
 

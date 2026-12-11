@@ -10,7 +10,7 @@ created: 2026-12-11
 
 # Phase 4 — UI Design Contract
 
-Verify sign-in and the 12 authenticated console views against their approved contracts in the embedded Rust gateway. Retire the remaining compatibility layer and verify responsive layout, accessibility, operator workflow parity, and production packaging for QA-01 through QA-05. The shipped layouts, copy, theme, route hashes, and workflows inherit the approved Phase 1–3 contracts. [Phase 4 context](04-CONTEXT.md) · [Roadmap](../../ROADMAP.md#phase-4-whole-console-verification-and-packaging) · [Requirements](../../REQUIREMENTS.md#release-verification) · [Phase 1 contract](../01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md) · [Phase 2 contract](../02-relay-configuration/02-UI-SPEC.md) · [Phase 3 contract](../03-monitoring-and-administration/03-UI-SPEC.md)
+Verify sign-in and the 12 authenticated console views against their approved contracts in the embedded Rust gateway. Retire the remaining compatibility layer and verify responsive layout, accessibility, operator workflow parity, and production packaging for QA-01 through QA-05. The shipped layouts, copy, theme, route hashes, and workflows inherit the approved Phase 1–3 contracts. [Phase 4 context](04-CONTEXT.md) · [Roadmap](../../../ROADMAP.md#phase-4-whole-console-verification-and-packaging) · [Requirements](../../v1.0-REQUIREMENTS.md#release-verification) · [Phase 1 contract](../01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md) · [Phase 2 contract](../02-relay-configuration/02-UI-SPEC.md) · [Phase 3 contract](../03-monitoring-and-administration/03-UI-SPEC.md)
 
 ## Design System
 
@@ -23,7 +23,7 @@ Verify sign-in and the 12 authenticated console views against their approved con
 | Icon library | Existing Lucide React. Hide decorative icons from assistive technology. Give each icon-only control a specific accessible name and a tooltip where the approved contract calls for one. |
 | Font | Existing Inter and system sans for UI, JetBrains Mono and system mono for technical values |
 
-Use the installed theme CSS and the Phase 1–3 contracts to check the inherited hierarchy, radius, elevation, focus, density, and states. [Design guidance](../../../DESIGN.md) · [Shared UI](../../../web/src/components/console-ui.tsx) · [Shared charts](../../../web/src/components/console-chart.tsx)
+Use the installed theme CSS and the Phase 1–3 contracts to check the inherited hierarchy, radius, elevation, focus, density, and states. [Design guidance](../../../../DESIGN.md) · [Shared UI](../../../../web/src/components/console-ui.tsx) · [Shared charts](../../../../web/src/components/console-chart.tsx)
 
 ## Component Inventory
 
@@ -52,7 +52,7 @@ The independent filesystem count from `rg --files --no-ignore web/node_modules/@
 | 2xl | 48px | Subsection breaks and mobile quick links |
 | 3xl | 64px | Page-level spacing and baseline mobile chrome block |
 
-Keep touch targets at least 44px in both dimensions on touch layouts and preserve device safe-area clearance. Keep the 384px sign-in surface maximum and 1280px shell content maximum. Keep authored spacing on the 4px grid and retain HeroUI internal geometry and focus offsets. [Design guidance](../../../DESIGN.md) · [Phase 1 layout](../01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md#navigation-and-responsive-layout)
+Keep touch targets at least 44px in both dimensions on touch layouts and preserve device safe-area clearance. Keep the 384px sign-in surface maximum and 1280px shell content maximum. Keep authored spacing on the 4px grid and retain HeroUI internal geometry and focus offsets. [Design guidance](../../../../DESIGN.md) · [Phase 1 layout](../01-design-foundation-sign-in-and-navigation/01-UI-SPEC.md#navigation-and-responsive-layout)
 
 ## Typography
 
@@ -107,7 +107,7 @@ Keep the approved copy for the existing screens, forms, and feedback. These exam
 
 ## View Contracts and Workflow Checks
 
-Use each row as a visual hierarchy and workflow checkpoint in the real gateway. The shell checks apply to every authenticated view. [Registered hashes](../../../web/src/routes.tsx) · [Shell and session](../../../web/src/App.tsx)
+Use each row as a visual hierarchy and workflow checkpoint in the real gateway. The shell checks apply to every authenticated view. [Registered hashes](../../../../web/src/routes.tsx) · [Shell and session](../../../../web/src/App.tsx)
 
 | Surface and entry | Visual anchor and components | Workflow coverage |
 |---|---|---|
@@ -127,9 +127,9 @@ Use each row as a visual hierarchy and workflow checkpoint in the real gateway. 
 
 ## Toast Parity and Compatibility Cleanup
 
-- D-01 inherits the current toast placement and behavior. Below 640px, keep 16px left and right gutters with the stack 80px above the bottom and clear of mobile navigation. From 640px, anchor the stack 16px from the right and bottom edges with a 384px maximum width. Keep the 8px stack gap and retain at most the five newest messages. Each message starts its 4200ms dismissal countdown when added and exposes a keyboard-operable control named `Dismiss notification`. Keep polite status announcement without moving focus. Clear notifications whenever auth leaves the signed-in state, including expiry and sign-out. Existing page errors and action results remain in their current inline regions. The only application call site currently clears notifications. Exercise timing and announcements with disposable status text during verification. [Legacy toast](../../../web/src/components/ui.tsx) · [Auth cleanup](../../../web/src/App.tsx)
+- D-01 inherits the current toast placement and behavior. Below 640px, keep 16px left and right gutters with the stack 80px above the bottom and clear of mobile navigation. From 640px, anchor the stack 16px from the right and bottom edges with a 384px maximum width. Keep the 8px stack gap and retain at most the five newest messages. Each message starts its 4200ms dismissal countdown when added and exposes a keyboard-operable control named `Dismiss notification`. Keep polite status announcement without moving focus. Clear notifications whenever auth leaves the signed-in state, including expiry and sign-out. Existing page errors and action results remain in their current inline regions. The only application call site currently clears notifications. Exercise timing and announcements with disposable status text during verification. [Legacy toast](https://github.com/khushveer007/ai-relay-gateway-rust/blob/5d027d9/web/src/components/ui.tsx) · [Auth cleanup](../../../../web/src/App.tsx)
 - D-02 requires the planner to verify the installed HeroUI 3.2.9 API before choosing. The package supports placement, explicit timeout, a custom render function, and queue clearing. Its shipped defaults include a 4000ms timeout, paused timers under interaction or backgrounding, and React Aria alert semantics. Check whether a supported native configuration preserves the 4200ms behavior, D-01 placement, one polite announcement, and auth cleanup. If HeroUI cannot retain the announcement or timing behavior, move the minimal provider of about 40 lines to `web/src/components/console-ui.tsx` with semantic styling and the same status behavior. [HeroUI Toast API](https://heroui.com/docs/react/components/toast)
-- D-03 and D-04 require zero references to legacy UI before deleting `web/src/components/ui.tsx`. Repoint any live `cn` consumer to the shared console composition or inline the class string. Remove direct `clsx` and `tailwind-merge` dependencies and regenerate the lockfile. Remove the `.legacy-view` and `.legacy-notifications` compatibility rules and their duplicate palette. Both the mobile quick bar and the drawer footer currently use `.pb-safe`, so retain it while those consumers exist. [Entry point](../../../web/src/main.tsx) · [Styles](../../../web/src/index.css) · [Frontend dependencies](../../../web/package.json)
+- D-03 and D-04 require zero references to legacy UI before deleting `web/src/components/ui.tsx`. Repoint any live `cn` consumer to the shared console composition or inline the class string. Remove direct `clsx` and `tailwind-merge` dependencies and regenerate the lockfile. Remove the `.legacy-view` and `.legacy-notifications` compatibility rules and their duplicate palette. Both the mobile quick bar and the drawer footer currently use `.pb-safe`, so retain it while those consumers exist. [Entry point](../../../../web/src/main.tsx) · [Styles](../../../../web/src/index.css) · [Frontend dependencies](../../../../web/package.json)
 
 ## Verification and Evidence
 
@@ -143,7 +143,7 @@ Use each row as a visual hierarchy and workflow checkpoint in the real gateway. 
 
 For both the native binary and the runtime image, request the SPA HTML and verify that its JS and CSS references match the current build and load from the same origin. Then sign in and check `/api/admin/session` and the authenticated SSE stream at `/api/admin/events`. Serve the console and APIs from the gateway process alone. Record each artifact, platform, build result, and smoke result. Record unresolved Docker access or unavailable architecture evidence as outstanding.
 
-In the written results, record the build revision, route, theme, viewport width, case, expected and observed behavior, status, and a safe evidence reference. Use disposable fixtures and redact passwords, plaintext keys, session and CSRF tokens, Authorization and Cookie values, request prompts, and backup contents from screenshots, traces, console output, and results. Use `[REDACTED]`, masked key hints, safe fixture names, counts, status codes, and readback booleans. Mask the one-time key and generated setup snippets before any capture. For downloads, record the attachment name, format, and verification result without including the file. [Prior evidence format](../03-monitoring-and-administration/03-03-BROWSER-EVIDENCE.md) · [Engineering rules](../../../AGENTS.md) · [Asset embedding](../../../src/static_assets.rs) · [Docker targets](../../../Dockerfile) · [Release matrix](../../../.github/workflows/release.yml)
+In the written results, record the build revision, route, theme, viewport width, case, expected and observed behavior, status, and a safe evidence reference. Use disposable fixtures and redact passwords, plaintext keys, session and CSRF tokens, Authorization and Cookie values, request prompts, and backup contents from screenshots, traces, console output, and results. Use `[REDACTED]`, masked key hints, safe fixture names, counts, status codes, and readback booleans. Mask the one-time key and generated setup snippets before any capture. For downloads, record the attachment name, format, and verification result without including the file. [Prior evidence format](../03-monitoring-and-administration/03-03-BROWSER-EVIDENCE.md) · [Engineering rules](../../../../AGENTS.md) · [Asset embedding](../../../../src/static_assets.rs) · [Docker targets](../../../../Dockerfile) · [Release matrix](../../../../.github/workflows/release.yml)
 
 ## UI Considerations
 
