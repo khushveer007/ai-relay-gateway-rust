@@ -46,3 +46,7 @@ Verified on 2026-12-10 in Chromium 159.0.8154.6 against the current checkout bui
 | Encoding and sensitive data | The browser displayed a key name containing angle brackets as text. Plaintext was visible only in the open creation result. The copy action wrote to the disposable browser clipboard, and the harness used the copied value in memory for relay authentication. This report records statuses, fixture markers and field semantics without any credential material. |
 
 No high or critical finding remained in the scoped review.
+
+## Review follow-up
+
+Chromium at 320 × 480 CSS px saved an unrelated name change and read back the original route glob containing a literal comma. Escape dismissed the idle destructive dialog, restored opener focus and preserved the route. After explicit confirmation, the row disappeared even when the follow-up GET returned a simulated HTTP 503. This follow-up supersedes the earlier idle Escape observation. Pending confirmation and backdrop dismissal remain blocked.

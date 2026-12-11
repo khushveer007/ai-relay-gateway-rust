@@ -45,3 +45,7 @@
 | V14 and V16 | Stored key rows display hints only. The successful input clears and the failed input remains in its open draft. The final DOM and retained output were checked for key plaintext. |
 
 No open high or critical finding was identified for the Provider and API Keys changes.
+
+## Review follow-up
+
+A fresh loopback gateway built with the updated console passed Chromium checks at 320 × 480 CSS px. The provider footer submit button remained in the viewport and associated with its form. Renaming a provider seeded through the admin API retained a model-map key containing a literal equals sign and an empty custom header. The embedded index matched the final local frontend build byte for byte. These checks used cached debug compilation with explicit asset embedding.
