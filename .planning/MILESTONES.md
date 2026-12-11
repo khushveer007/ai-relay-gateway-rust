@@ -1,6 +1,6 @@
 # Project Milestones: AI Relay Gateway
 
-## v1.0 HeroUI v3 Console Redesign
+## v1.0 HeroUI v3 Console Redesign (Shipped: 2026-12-11)
 
 Completed 2026-12-11 with four phases and 13 plans. The plans defined 40 tasks, including three operator checkpoints. All 27 requirements passed. [Roadmap](milestones/v1.0-ROADMAP.md) · [Requirements](milestones/v1.0-REQUIREMENTS.md) · [Audit](milestones/v1.0-MILESTONE-AUDIT.md)
 
