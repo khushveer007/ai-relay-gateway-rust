@@ -323,8 +323,7 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, options?: RequestOptions): Promise<T> {
-  const requestGeneration = sessionGeneration;
+function fetchAdmin(method: string, path: string, body?: unknown, options?: RequestOptions) {
   const headers: Record<string, string> = {};
   const init: RequestInit = { method, credentials: 'same-origin', headers, signal: options?.signal };
   if (method !== 'GET' && method !== 'HEAD') {
@@ -333,22 +332,26 @@ async function request<T>(method: string, path: string, body?: unknown, options?
     init.body = JSON.stringify(body ?? {});
   }
 
-  const res = await fetch(`/api/admin${path}`, init);
+  return fetch(`/api/admin${path}`, init);
+}
+
+async function readJson(res: Response, options?: RequestOptions) {
   const text = await res.text();
   options?.signal?.throwIfAborted();
-  let data: unknown = undefined;
-  let parsed = false;
   if (text.trim()) {
     try {
-      data = JSON.parse(text);
-      parsed = true;
+      return { data: JSON.parse(text) as unknown, parsed: true };
     } catch {
-      parsed = false;
+      // Error responses may contain plain text or an empty body.
     }
   }
+  return { data: undefined, parsed: false };
+}
 
+function checkResponse(res: Response, data: unknown, path: string, requestGeneration: number) {
+  if (res.ok) return;
   const errMsg =
-    parsed && data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
+    data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
       ? (data as { error: string }).error
       : '';
 
@@ -359,15 +362,37 @@ async function request<T>(method: string, path: string, body?: unknown, options?
     }
     throw new ApiError(401, errMsg || (path === '/login' ? 'Incorrect admin password' : 'Session expired'));
   }
-  if (!res.ok) {
-    throw new ApiError(res.status, errMsg || `HTTP ${res.status}`);
-  }
+  throw new ApiError(res.status, errMsg || `HTTP ${res.status}`);
+}
+
+async function request<T>(method: string, path: string, body?: unknown, options?: RequestOptions): Promise<T> {
+  const requestGeneration = sessionGeneration;
+  const res = await fetchAdmin(method, path, body, options);
+  const { data, parsed } = await readJson(res, options);
+  checkResponse(res, data, path, requestGeneration);
   if (res.status === 204) return {} as T;
   if (!parsed) throw new ApiError(res.status, 'Invalid JSON response from gateway');
   return data as T;
 }
 
+async function download(path: string, options?: RequestOptions) {
+  const requestGeneration = sessionGeneration;
+  const res = await fetchAdmin('GET', path, undefined, options);
+  if (!res.ok) {
+    const { data } = await readJson(res, options);
+    checkResponse(res, data, path, requestGeneration);
+  }
+  const disposition = res.headers.get('content-disposition') ?? '';
+  const match = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(disposition);
+  const filename = (match?.[1] ?? match?.[2])?.trim();
+  const safeFilename = filename && filename !== '.' && filename !== '..' && !/[\\/\u0000-\u001f\u007f]/.test(filename) ? filename : undefined;
+  const blob = await res.blob();
+  options?.signal?.throwIfAborted();
+  return { blob, filename: safeFilename };
+}
+
 export const api = {
+  download,
   get: <T>(path: string, options?: RequestOptions) => request<T>('GET', path, undefined, options),
   post: <T>(path: string, body?: unknown, options?: RequestOptions) => request<T>('POST', path, body, options),
   put: <T>(path: string, body?: unknown, options?: RequestOptions) => request<T>('PUT', path, body, options),

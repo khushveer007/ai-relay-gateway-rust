@@ -22,8 +22,6 @@ type AuthState = 'checking' | 'check-error' | 'signed-out' | 'signed-in';
 type AuthNotice = 'expired' | 'signed-out' | null;
 type DrawerOpener = 'header' | 'more' | null;
 
-const legacyViews: readonly ViewId[] = ['backup'];
-
 function isSessionResponse(value: unknown): value is { ok: true; csrf_token: string } {
   if (!value || typeof value !== 'object') return false;
   const response = value as { ok?: unknown; csrf_token?: unknown };
@@ -564,11 +562,7 @@ export default function App() {
           )}
           {view === 'health' && <HealthPage />}
           {view === 'settings' && <SettingsPage />}
-          {legacyViews.includes(view) ? (
-            <div className="legacy-view min-w-0">
-              {view === 'backup' && <BackupPage />}
-            </div>
-          ) : null}
+          {view === 'backup' && <BackupPage />}
         </main>
 
         <nav aria-label="Mobile quick navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface pb-safe text-surface-foreground lg:hidden">
