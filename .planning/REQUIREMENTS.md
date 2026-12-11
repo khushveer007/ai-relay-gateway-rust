@@ -31,8 +31,8 @@
 
 ### Monitoring and administration
 
-- [ ] **OPS-01**: An admin can select the existing time ranges on Overview and inspect traffic, failovers, errors, latency, costs, model and provider summaries, health notices, and the key pool matrix, including refresh driven by the existing live events.
-- [ ] **OPS-02**: An admin can inspect Analytics & Cost for the existing time ranges, including spend, savings, projections, latency and TTFB, token use, model and provider breakdowns, and error and key failure data. Chart information remains distinguishable in both themes and available without color or a pointer alone.
+- [x] **OPS-01**: An admin can select the existing time ranges on Overview and inspect traffic, failovers, errors, latency, costs, model and provider summaries, health notices, and the key pool matrix, including refresh driven by the existing live events.
+- [x] **OPS-02**: An admin can inspect Analytics & Cost for the existing time ranges, including spend, savings, projections, latency and TTFB, token use, model and provider breakdowns, and error and key failure data. Chart information remains distinguishable in both themes and available without color or a pointer alone.
 - [ ] **OPS-03**: An admin can read live and historical logs, pause and resume the live list, refresh, filter by status/provider/model, and load older rows using the existing cursor. The UI preserves SSE connection and reconnection feedback and merges matching live and durable rows without duplicating request IDs.
 - [ ] **OPS-04**: An admin can open request details and inspect attempt order, provider and key hints, model, status and errors, end-to-end and upstream/gateway timing, token use, and pricing provenance when present.
 - [ ] **OPS-05**: An admin can inspect gateway and provider health, key counts and circuit state, run provider probes, reset circuits, and see real results.
@@ -78,8 +78,8 @@ None identified. Each existing frontend capability is in scope for this mileston
 | CONF-06 | Phase 2 | Complete |
 | CONF-07 | Phase 2 | Complete |
 | CONF-08 | Phase 2 | Complete |
-| OPS-01 | Phase 3 | Pending |
-| OPS-02 | Phase 3 | Pending |
+| OPS-01 | Phase 3 | Complete |
+| OPS-02 | Phase 3 | Complete |
 | OPS-03 | Phase 3 | Pending |
 | OPS-04 | Phase 3 | Pending |
 | OPS-05 | Phase 3 | Pending |
