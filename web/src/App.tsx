@@ -2,8 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Alert, Button as NativeButton, Drawer, FieldError, Form, Input, Label, Surface, TextField } from '@heroui/react';
 import { LogOut, Menu, X } from 'lucide-react';
 import { api, ApiError, setCsrfToken, setSessionGeneration, setUnauthorizedHandler, type LogRowDTO } from '@/lib/api';
-import { useToast } from '@/components/ui';
-import { ThemeCommand, type ThemeMode } from '@/components/console-ui';
+import { ThemeCommand, type ThemeMode, useToast } from '@/components/console-ui';
 import { hashForView, MOBILE_BOTTOM_IDS, NAV_GROUPS, NAV_ITEMS, readHashView, type ViewId } from '@/routes';
 import { OverviewPage } from '@/pages/OverviewPage';
 import { ProvidersPage } from '@/pages/ProvidersPage';

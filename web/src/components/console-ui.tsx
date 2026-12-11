@@ -1,6 +1,6 @@
 import type { FormEvent, ReactNode } from 'react';
-import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { createContext, useCallback, useContext, useId, useLayoutEffect, useRef, useState } from 'react';
+import { Moon, Sun, X } from 'lucide-react';
 import {
   Alert,
   AlertDialog,
@@ -608,4 +608,67 @@ export function ConsoleActionsMenu({
       </Dropdown.Popover>
     </Dropdown>
   );
+}
+
+// Legacy-parity toast (D-02 fallback): fixed 4200ms, 5 newest, one polite live region.
+type ToastKind = 'info' | 'success' | 'error';
+interface ToastItem {
+  id: number;
+  kind: ToastKind;
+  message: string;
+}
+
+const ToastCtx = createContext<{
+  toast: (message: string, kind?: ToastKind) => void;
+  clear: () => void;
+}>({ toast: () => {}, clear: () => {} });
+
+const toastTone: Record<ToastKind, string> = {
+  error: 'border-danger/40 text-danger',
+  success: 'border-success/40 text-success',
+  info: 'border-border text-foreground',
+};
+
+export function ToastProvider({ children }: { children: ReactNode }) {
+  const [items, setItems] = useState<ToastItem[]>([]);
+  const toast = useCallback((message: string, kind: ToastKind = 'info') => {
+    const id = Date.now() + Math.random();
+    setItems((prev) => [...prev.slice(-4), { id, kind, message }]);
+    setTimeout(() => {
+      setItems((prev) => prev.filter((x) => x.id !== id));
+    }, 4200);
+  }, []);
+  const clear = useCallback(() => setItems([]), []);
+
+  return (
+    <ToastCtx.Provider value={{ toast, clear }}>
+      {children}
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-20 left-4 right-4 z-50 flex flex-col gap-2 sm:bottom-4 sm:left-auto sm:right-4 sm:max-w-sm"
+      >
+        {items.map((item) => (
+          <div
+            key={item.id}
+            className={`flex items-center justify-between gap-3 rounded-xl border bg-surface px-4 py-3 text-sm shadow-lg ${toastTone[item.kind]}`}
+          >
+            <span>{item.message}</span>
+            <button
+              type="button"
+              onClick={() => setItems((prev) => prev.filter((x) => x.id !== item.id))}
+              className="shrink-0 p-1 opacity-70 hover:opacity-100"
+              aria-label="Dismiss notification"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ))}
+      </div>
+    </ToastCtx.Provider>
+  );
+}
+
+export function useToast() {
+  return useContext(ToastCtx);
 }
