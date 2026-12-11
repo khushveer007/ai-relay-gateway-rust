@@ -9,7 +9,7 @@ created: 2026-12-11
 
 # Phase 3 — UI Design Contract
 
-Migrate Overview, Analytics & Cost, Live Logs, Provider Health, Settings, and Backup & Restore to the HeroUI console for OPS-01 through OPS-08. Preserve the existing hash routes, typed admin API, auth and CSRF handling, and authenticated SSE feed. The roadmap, requirements, Phase 1 and 2 UI contracts, and current pages define the baseline. See [DESIGN.md](../../../DESIGN.md), [Phase 3 roadmap](../../ROADMAP.md#phase-3-monitoring-and-administration), [requirements](../../REQUIREMENTS.md#monitoring-and-administration), and the [Phase 2 contract](../02-relay-configuration/02-UI-SPEC.md).
+Migrate Overview, Analytics & Cost, Live Logs, Provider Health, Settings, and Backup & Restore to the HeroUI console for OPS-01 through OPS-08. Preserve the existing hash routes, typed admin API, auth and CSRF handling, and authenticated SSE feed. The roadmap, requirements, Phase 1 and 2 UI contracts, and current pages define the baseline. See [DESIGN.md](../../../../DESIGN.md), [Phase 3 roadmap](../../../ROADMAP.md#phase-3-monitoring-and-administration), [requirements](../../v1.0-REQUIREMENTS.md#monitoring-and-administration), and the [Phase 2 contract](../02-relay-configuration/02-UI-SPEC.md).
 
 ## Design System
 

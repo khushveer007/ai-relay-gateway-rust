@@ -61,7 +61,7 @@ The measured commit range contains four task commits and three interim planning 
 
 ## Outstanding Verification
 
-QA-05 still needs the arm64 release matrix for a Phase 4 revision. [Packaging evidence](./04-02-PACKAGING-EVIDENCE.md)
+QA-05 still needs the arm64 release matrix for a Phase 4 revision. [Packaging evidence](04-02-PACKAGING-EVIDENCE.md)
 
 ## Self-Check: PASSED
 

@@ -46,7 +46,7 @@ The approved sign-in and navigation contract uses a byte-identical copy of the o
 ## Accomplishments
 
 - SHA-256 `29fb406ffad4e5a642a4fc2e6cc01de9ba9fb0df21c1474e85f990770ae8e2b9` passed locally. Both the immutable upstream guide at `6c75c9c64d93325548f2c2affa98aa404bceba37` and the current HeroUI design guide matched byte for byte. [Pinned guide](https://raw.githubusercontent.com/heroui-inc/heroui/6c75c9c64d93325548f2c2affa98aa404bceba37/apps/docs/public/react/DESIGN.md) · [Official guide](https://heroui.com/react/DESIGN.md)
-- The three approved inputs match commit `3536ed9`. Research commit `9edadb3` is reachable and records the same pin. Both required-reading pointers resolve to the vendored guide. [AGENTS.md](../../../AGENTS.md) · [Design guide](../../../DESIGN.md) · [Approved UI spec](01-UI-SPEC.md)
+- The three approved inputs match commit `3536ed9`. Research commit `9edadb3` is reachable and records the same pin. Both required-reading pointers resolve to the vendored guide. [AGENTS.md](../../../../AGENTS.md) · [Design guide](../../../../DESIGN.md) · [Approved UI spec](01-UI-SPEC.md)
 - The approved spec covers typography, spacing, surfaces, native components, responsive layout, states, copy, focus, and browser evidence for sign-in and navigation. Its checklist has six distinct views in Phase 2 and six in Phase 3, in approved order, and the existing shell has all 12 mounts. [Approved UI spec](01-UI-SPEC.md)
 
 ## Verification
