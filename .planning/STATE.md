@@ -4,19 +4,19 @@ milestone: v1.0
 milestone_name: HeroUI v3 Console Redesign
 current_phase: 4
 current_phase_name: Whole-Console Verification and Packaging
-current_plan: Not started
-status: planning
-stopped_at: Phase 4 UI-SPEC approved
-last_updated: "2026-12-11T06:57:41.088Z"
+current_plan: "04-02"
+status: executing
+stopped_at: 04-01 complete (f1a95fc)
+last_updated: "2026-12-11T07:26:13.000Z"
 last_activity: 2026-12-11
-last_activity_desc: Phase 3 complete, transitioned to Phase 4
+last_activity_desc: 04-01 legacy UI retired, QA-04 parity recorded
 state_head: fa50ec993c9d8bcbfdf5c2d49cc8578a511430e3
 progress:
   total_phases: 4
   completed_phases: 3
-  total_plans: 9
-  completed_plans: 9
-  percent: 75
+  total_plans: 12
+  completed_plans: 10
+  percent: 83
 ---
 
 # Project State
@@ -26,23 +26,23 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-11)
 
 **Core value:** Operators can configure, observe, and maintain the real gateway through a dense, accessible HeroUI console without losing any existing capability.
-**Current focus:** Phase 3 — Monitoring and Administration
+**Current focus:** Phase 4 — Whole-Console Verification and Packaging
 
 ## Current Position
 
 Milestone: v1.0 HeroUI v3 Console Redesign
 Phase: 4 — Whole-Console Verification and Packaging
-Current Plan: Not started
+Current Plan: 04-02
 Total Plans in Phase: 3
-Status: Ready to plan
-Last activity: 2026-12-11 — Phase 3 complete, transitioned to Phase 4
+Status: Executing (sequential, ISOLATION=none)
+Last activity: 2026-12-11 — 04-01 complete (f1a95fc)
 
-Progress: [████████░░] 75%
+Progress: [████████░░] 83%
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 9
+- Total plans completed: 10
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -69,6 +69,7 @@ Progress: [████████░░] 75%
 | Phase 03 P01 | 25min | 3 tasks | 6 files |
 | Phase 03 P02 | 42min | 3 tasks | 5 files |
 | Phase 03 P03 | 21min | 3 tasks | 5 files |
+| Phase 04 P01 | 3min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -85,6 +86,7 @@ See the Key Decisions table in PROJECT.md.
 - [Phase 02]: Use the theme foreground token for readable provider and gateway-key status labels in both themes.
 - [Phase 02]: Use theme foreground for catalog tab labels and tester field descriptions to preserve contrast in both modes.
 - [Phase 02]: Preserve saved pricing precision while applying the 0.0001 step to newly edited amounts.
+- [Phase 04]: Toast uses the D-02 fallback in console-ui.tsx (legacy 4200ms, polite, no pause-on-hover); native HeroUI toast rejected.
 
 ### Pending Todos
 
@@ -92,7 +94,7 @@ None yet.
 
 ### Blockers/Concerns
 
-None yet.
+- QA-05: arm64 release-matrix evidence OUTSTANDING; needs push + release.yml run for the Phase 4 revision.
 
 ## Deferred Items
 
@@ -103,5 +105,5 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-12-11T06:57:40.987Z
-Stopped at: Phase 4 UI-SPEC approved
-Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-UI-SPEC.md
+Stopped at: 04-01 complete
+Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-02-PLAN.md
