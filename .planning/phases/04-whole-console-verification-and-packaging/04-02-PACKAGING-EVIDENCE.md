@@ -29,7 +29,7 @@ Nothing was published from local builds (AGENTS rule 10). The workflows are unch
 - **Live events wait is 17s, not 5s.** `src/admin/ops.rs` sets a 15s keepalive (`ping`) and sends no initial event, so an idle gateway can't emit anything within 5s. The backend stays unchanged.
 - **Bundle hashes differ.** The image's `node:22-alpine` build emits `index-RzCkHzR_.js` and `index-_Mgu2S0g.css`. The local build emits `index-BVBBQu7t.js` and `index-rrrDTOKb.css`. The vendor chunks match. Each artifact serves its own references correctly. The binary and the image just don't contain byte-identical frontend bundles. I haven't found the root cause.
 
-## QA-05 status
+## Initial QA-05 status
 
 **Unmet.** The arm64 row is OUTSTANDING. The release workflow requires an authorized release trigger for a revision that includes Phase 4. It publishes releases and package artifacts.
 
@@ -44,3 +44,13 @@ The console source at `7762463` passed the following checks on 2026-12-11. The D
 | GitHub Actions release matrix | linux/arm64 | OUTSTANDING | OUTSTANDING |
 
 Both smoke logs passed the credential scan. The latest successful release run still predates Phase 4. [GitHub Actions run](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48281675393)
+
+## Arm64 release packaging
+
+GitHub Actions canceled Release run `48818836967` overall. Prepare Release resolved `v1.0.1` at `cbebe20a48638f1e90ddf109006feeaeed90306f`. Both arm64 jobs checked out that SHA and succeeded. The multi-architecture manifest and GitHub Release publication jobs were canceled. [Release run](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967) · [Prepare Release](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150101822077)
+
+- Build Linux (arm64) compiled `aarch64-unknown-linux-gnu`, packaged the tarball and checksum, and uploaded both as `binary-arm64`. `sha256sum --check` passed for `ai-relay-gateway-linux-arm64.tar.gz` with SHA-256 `487388281f5f58a3c6c5b6d836e4f87aabe8f2ff4a6a6dca633178a2cdb89262`. `readelf -h` reported `ELF64` and `AArch64`. [Job](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150102240028) · [binary-arm64](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/artifacts/16538249368)
+- Build Docker (arm64) built and pushed the platform image by digest, exported the digest, and uploaded `digests-arm64`. Its retained OCI index is `ghcr.io/khushveer007/ai-relay-gateway-rust@sha256:f3ef9a656178bbb91d1036d60142329eec522f73fc7af399686bdf26d986a814`. The downloaded digest, job log, raw index SHA-256 and Docker pull digest agreed. The index points to linux/arm64 image manifest `sha256:7e9f9c3b5a5d44f5c841ce7e91ff8802e3809eeddaa777787c89fdff96f911c8`. Docker reported `linux/arm64` and `org.opencontainers.image.revision=cbebe20a48638f1e90ddf109006feeaeed90306f`. [Job](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150101879455) · [digests-arm64](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/artifacts/16540771289)
+- Build Embedded Dashboard passed `npm ci`, typecheck and production build. The retained `web-dist` download supplies the frontend bundle for the standalone binary job. [Job](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/job/150101879427) · [web-dist](https://github.com/khushveer007/ai-relay-gateway-rust/actions/runs/48818836967/artifacts/16538129493)
+
+`git diff 333ed95541ebed7f65e5fcb6d0f5a578ccbbfe7f cbebe20a48638f1e90ddf109006feeaeed90306f -- .github/workflows/release.yml .dockerignore Dockerfile Cargo.toml Cargo.lock benches src migrations web` showed only the `1.0.0` to `1.0.1` package version changes in `Cargo.toml`, `Cargo.lock`, `web/package.json` and `web/package-lock.json`. The Phase 04 console and runtime build inputs match the verified revision.
