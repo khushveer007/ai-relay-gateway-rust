@@ -1,255 +1,311 @@
-import { Fragment, useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Radio, RefreshCw, ScrollText } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Button, Chip, Surface } from '@heroui/react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ConsoleFeedback, ConsolePageHeader, ConsoleSelect, ConsoleTextField } from '@/components/console-ui';
 import { api, type LogRowDTO, type ProviderDTO } from '@/lib/api';
 import { fmtMs, fmtNanoUsd, fmtNumber, fmtTime } from '@/lib/format';
-import {
-  Badge,
-  Button,
-  Card,
-  Input,
-  PageHeader,
-  Select,
-  StatusBadge,
-  useToast,
-} from '@/components/ui';
+
+const statusOptions = [
+  { value: 'all', label: 'All statuses' },
+  { value: 'ok', label: '2xx success' },
+  { value: 'error', label: 'Errors' },
+  { value: 'failover', label: 'Failovers only' },
+];
+const blankFilters = { status: 'all', provider: 'all', model: '' };
+
+function logIdentity(row: LogRowDTO) {
+  if (row.request_id) return `request-${row.request_id}`;
+  if (row.id != null) return `log-${row.id}`;
+  return null;
+}
+
+function isSuccess(status: number) {
+  return status >= 200 && status < 300;
+}
+
+function matchesFilters(row: LogRowDTO, filters: typeof blankFilters) {
+  if (filters.provider !== 'all' && String(row.provider_id) !== filters.provider) return false;
+  if (filters.status === 'ok' && (row.status == null || !isSuccess(row.status))) return false;
+  if (filters.status === 'error' && (row.status == null || isSuccess(row.status))) return false;
+  if (filters.status === 'failover' && row.failovers <= 0) return false;
+  // SQLite lower() folds ASCII only.
+  const fold = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  return !filters.model || fold(row.model ?? '').includes(fold(filters.model));
+}
+
+function mergeLogs(live: LogRowDTO[], durable: LogRowDTO[], filters: typeof blankFilters) {
+  const merged = new Map<string, LogRowDTO>();
+  for (const row of live) {
+    const key = logIdentity(row);
+    if (key && !merged.has(key) && matchesFilters(row, filters)) merged.set(key, row);
+  }
+
+  // Replacing a Map value keeps its position and therefore the mounted disclosure.
+  const seen = new Set<string>();
+  for (const row of durable) {
+    const key = logIdentity(row);
+    if (key && !seen.has(key)) {
+      merged.set(key, row);
+      seen.add(key);
+    }
+  }
+  return merged;
+}
 
 export function LogsPage({
   liveLogs,
   sseConnected,
+  sseEverConnected,
 }: {
   liveLogs: LogRowDTO[];
   sseConnected: boolean;
+  sseEverConnected: boolean;
 }) {
-  const { toast } = useToast();
-  const [logs, setLogs] = useState<LogRowDTO[]>([]);
+  const [history, setHistory] = useState<{ logs: LogRowDTO[]; next_before: number | null } | null>(null);
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
-  const [nextBefore, setNextBefore] = useState<number | null>(null);
-  const [statusFilter, setStatusFilter] = useState('');
-  const [providerFilter, setProviderFilter] = useState('');
-  const [modelFilter, setModelFilter] = useState('');
-  const [liveEnabled, setLiveEnabled] = useState(true);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [providerReadFailed, setProviderReadFailed] = useState(false);
+  const [draft, setDraft] = useState(blankFilters);
+  const [applied, setApplied] = useState(blankFilters);
+  const [pausedLogs, setPausedLogs] = useState<LogRowDTO[] | null>(null);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
+  const [failedRead, setFailedRead] = useState<{ before: number | null } | null>(null);
+  const logRequest = useRef<AbortController | null>(null);
+  const providerRequest = useRef<AbortController | null>(null);
 
-  const load = async (before?: number | null) => {
+  const readHistory = useCallback(async (filters: typeof blankFilters, before: number | null = null) => {
+    logRequest.current?.abort();
+    const controller = new AbortController();
+    logRequest.current = controller;
     setLoading(true);
+    setFailedRead(null);
+
+    const query = new URLSearchParams({ limit: '50' });
+    if (before != null) query.set('before', String(before));
+    if (filters.status !== 'all') query.set('status', filters.status);
+    if (filters.provider !== 'all') query.set('provider_id', filters.provider);
+    if (filters.model) query.set('model', filters.model);
+
     try {
-      const qs = new URLSearchParams({ limit: '50' });
-      if (before) qs.set('before', String(before));
-      if (statusFilter) qs.set('status', statusFilter);
-      if (providerFilter) qs.set('provider_id', providerFilter);
-      if (modelFilter.trim()) qs.set('model', modelFilter.trim());
-      const [lRes, pRes] = await Promise.all([
-        api.get<{ logs: LogRowDTO[]; next_before: number | null }>(`/logs?${qs.toString()}`),
-        api.get<{ providers: ProviderDTO[] }>('/providers'),
-      ]);
-      setProviders(pRes.providers);
-      if (before) {
-        setLogs((prev) => [...prev, ...lRes.logs]);
-      } else {
-        setLogs(lRes.logs);
-      }
-      setNextBefore(lRes.next_before);
-    } catch (e) {
-      toast((e as Error).message, 'error');
+      const result = await api.get<NonNullable<typeof history>>(`/logs?${query}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setHistory((previous) => ({
+        logs: before != null && previous ? [...previous.logs, ...result.logs] : result.logs,
+        next_before: result.next_before,
+      }));
+    } catch {
+      if (!controller.signal.aborted) setFailedRead({ before });
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  };
+  }, []);
+
+  const readProviders = useCallback(async () => {
+    providerRequest.current?.abort();
+    const controller = new AbortController();
+    providerRequest.current = controller;
+    setProviderReadFailed(false);
+    try {
+      const result = await api.get<{ providers: ProviderDTO[] }>('/providers', { signal: controller.signal });
+      if (!controller.signal.aborted) setProviders(result.providers);
+    } catch {
+      if (!controller.signal.aborted) setProviderReadFailed(true);
+    }
+  }, []);
 
   useEffect(() => {
-    void load();
-  }, [statusFilter, providerFilter]);
+    void readHistory(blankFilters);
+    void readProviders();
+    return () => {
+      logRequest.current?.abort();
+      providerRequest.current?.abort();
+    };
+  }, [readHistory, readProviders]);
 
-  const providerMap = new Map(providers.map((p) => [p.id, p.name]));
+  const applyFilters = (filters: typeof blankFilters) => {
+    const next = { ...filters, model: filters.model.trim() };
+    setApplied(next);
+    void readHistory(next);
+  };
+  const providerNames = new Map(providers.map((provider) => [provider.id, provider.name]));
+  const rows = mergeLogs(pausedLogs ?? liveLogs, history?.logs ?? [], applied);
+  const filtered = applied.status !== 'all' || applied.provider !== 'all' || Boolean(applied.model);
+  const connection = sseConnected ? 'Live' : sseEverConnected ? 'Reconnecting to live updates…' : 'Connecting to live updates…';
 
-  // Merge live SSE logs at top when live mode is active and filters match
-  const merged = (() => {
-    if (!liveEnabled) return logs;
-    const seen = new Set(logs.map((l) => l.request_id).filter(Boolean));
-    const filteredLive = liveLogs.filter((l) => {
-      if (l.request_id && seen.has(l.request_id)) return false;
-      if (providerFilter && String(l.provider_id ?? '') !== providerFilter) return false;
-      if (statusFilter === 'ok' && ((l.status ?? 0) < 200 || (l.status ?? 0) >= 300)) return false;
-      if (statusFilter === 'error' && (l.status ?? 0) >= 200 && (l.status ?? 0) < 300) return false;
-      if (statusFilter === 'failover' && l.failovers <= 0) return false;
-      if (modelFilter.trim() && !(l.model ?? '').toLowerCase().includes(modelFilter.toLowerCase())) return false;
-      return true;
-    });
-    return [...filteredLive, ...logs];
-  })();
+  const toggleDetails = (key: string) => setExpanded((previous) => {
+    const next = new Set(previous);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
 
   return (
-    <div>
-      <PageHeader
-        title="Live Request Logs"
-        description="Inspect real-time proxied requests, failover attempt trails, gateway vs upstream latency, tokens, and costs."
-        actions={
+    <div className="min-w-0">
+      <ConsolePageHeader
+        title="Live request logs"
+        actions={(
           <>
-            <Button
-              variant={liveEnabled ? 'default' : 'outline'}
-              size="sm"
-              onClick={() => setLiveEnabled((v) => !v)}
-            >
-              <Radio className={`h-3.5 w-3.5 ${liveEnabled && sseConnected ? 'animate-pulse' : ''}`} />
-              {liveEnabled ? (sseConnected ? 'Live SSE' : 'Connecting…') : 'Paused'}
+            <span role="status" className="inline-flex items-center gap-2 text-sm text-foreground">
+              <span aria-hidden="true" className={`size-2 shrink-0 rounded-full ${sseConnected ? 'bg-success' : sseEverConnected ? 'bg-warning' : 'bg-default'}`} />
+              {connection}
+              {pausedLogs && <span>· Live rows paused</span>}
+            </span>
+            <Button variant="secondary" onPress={() => setPausedLogs(pausedLogs ? null : liveLogs)}>
+              {pausedLogs ? 'Resume live logs' : 'Pause live logs'}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
+            <Button aria-disabled={loading} variant="outline" onPress={() => { if (!loading) void readHistory(applied); }}>
+              Refresh logs
             </Button>
           </>
-        }
+        )}
       />
 
-      <Card className="mb-4 p-3.5">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="">All Statuses</option>
-            <option value="ok">2xx Success</option>
-            <option value="error">Errors</option>
-            <option value="failover">Failovers Only</option>
-          </Select>
-          <Select value={providerFilter} onChange={(e) => setProviderFilter(e.target.value)}>
-            <option value="">All Providers</option>
-            {providers.map((p) => (
-              <option key={p.id} value={String(p.id)}>
-                {p.name}
-              </option>
-            ))}
-          </Select>
-          <div className="w-56">
-            <Input
-              value={modelFilter}
-              onChange={(e) => setModelFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void load();
-              }}
-              placeholder="Filter by model…"
-            />
-          </div>
-          <Button variant="secondary" size="sm" onClick={() => void load()}>
-            Apply
-          </Button>
+      <form className="mb-4 grid min-w-0 items-end gap-3 sm:grid-cols-3 xl:grid-cols-[1fr_1fr_1fr_auto]" onSubmit={(event) => {
+        event.preventDefault();
+        applyFilters(draft);
+      }}>
+        <ConsoleSelect label="Status" options={statusOptions} value={draft.status} onChange={(status) => setDraft({ ...draft, status })} />
+        <ConsoleSelect label="Provider" options={[
+          { value: 'all', label: 'All providers' },
+          ...providers.map((provider) => ({ value: String(provider.id), label: provider.name })),
+        ]} value={draft.provider} onChange={(provider) => setDraft({ ...draft, provider })} />
+        <ConsoleTextField label="Model" value={draft.model} onChange={(model) => setDraft({ ...draft, model })} />
+        <div className="flex flex-wrap gap-2 sm:col-span-3 xl:col-span-1">
+          <Button type="submit" variant="primary">Apply filters</Button>
+          <Button type="button" variant="tertiary" onPress={() => {
+            setDraft(blankFilters);
+            applyFilters(blankFilters);
+          }}>Clear filters</Button>
         </div>
-      </Card>
+      </form>
 
-      <Card className="overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[var(--muted)]">
-              <tr>
-                <th className="w-8 px-3 py-3" />
-                <th className="px-3 py-3">Time</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-3 py-3">Model / Path</th>
-                <th className="px-3 py-3">Provider</th>
-                <th className="px-3 py-3">Latency / TTFB</th>
-                <th className="px-3 py-3">Tokens / Cost</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {merged.length === 0 ? (
+      <section aria-label="Request history" className="min-w-0 space-y-3">
+        {providerReadFailed && (
+          <ConsoleFeedback state="partial" title="Provider names could not be refreshed." onRetry={() => void readProviders()} retryLabel="Retry providers" />
+        )}
+        {loading && <ConsoleFeedback state="loading" title={history ? 'Loading request history…' : 'Loading request logs…'} />}
+        {failedRead && (
+          <ConsoleFeedback
+            state={rows.size ? 'stale' : 'error'}
+            title={failedRead.before != null ? 'Older logs could not be loaded.' : 'Request history could not be loaded.'}
+            description={rows.size ? 'Showing the available requests.' : undefined}
+            onRetry={() => void readHistory(applied, failedRead.before)}
+            retryLabel={failedRead.before != null ? 'Retry older logs' : 'Retry request history'}
+          />
+        )}
+        <Surface className="min-w-0 rounded-xl border border-border">
+          <div
+            role="region"
+            aria-label="Request logs table"
+            tabIndex={0}
+            className="@container overflow-x-auto rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          >
+            <table className="w-full min-w-[54rem] text-left text-sm">
+              <thead className="border-b border-separator bg-surface-secondary">
                 <tr>
-                  <td colSpan={7} className="px-4 py-10 text-center text-sm text-[var(--muted)]">
-                    <ScrollText className="mx-auto mb-2 h-6 w-6 opacity-50" />
-                    No request logs recorded yet.
-                  </td>
+                  <th scope="col" className="w-14 px-3 py-3"><span className="sr-only">Details</span></th>
+                  <th scope="col" className="px-3 py-3">Time</th>
+                  <th scope="col" className="px-3 py-3">Status</th>
+                  <th scope="col" className="px-3 py-3">Model / path</th>
+                  <th scope="col" className="px-3 py-3">Provider</th>
+                  <th scope="col" className="px-3 py-3">Latency / TTFB</th>
+                  <th scope="col" className="px-3 py-3">Tokens / cost</th>
                 </tr>
-              ) : (
-                merged.map((row, idx) => {
-                  const rowKey = row.request_id ?? String(row.id ?? `${row.ts}-${idx}`);
-                  const isOpen = !!expanded[rowKey];
-                  const ok = (row.status ?? 0) >= 200 && (row.status ?? 0) < 300;
+              </thead>
+              <tbody className="divide-y divide-separator">
+                {[...rows].map(([key, row]) => {
+                  const isOpen = expanded.has(key);
+                  const detailId = `details-${encodeURIComponent(key)}`;
+                  const requestLabel = row.request_id ?? `log ${row.id}`;
+                  const providerName = row.provider_id == null ? 'Unavailable' : providerNames.get(row.provider_id) ?? `Provider #${row.provider_id}`;
                   return (
-                    <Fragment key={rowKey}>
-                      <tr
-                        className="cursor-pointer hover:bg-[var(--surface-2)]/50"
-                        onClick={() => setExpanded((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))}
-                      >
-                        <td className="px-3 py-2.5 text-[var(--muted)]">
-                          {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                    <Fragment key={key}>
+                      <tr>
+                        <td className="px-3 py-2 align-top">
+                          <Button
+                            aria-controls={isOpen ? detailId : undefined}
+                            aria-expanded={isOpen}
+                            aria-label={`${isOpen ? 'Hide' : 'Show'} details for ${requestLabel}`}
+                            isIconOnly
+                            onPress={() => toggleDetails(key)}
+                            size="sm"
+                            variant="tertiary"
+                            className="min-h-11 min-w-11"
+                          >
+                            {isOpen ? <ChevronDown aria-hidden="true" className="size-4" /> : <ChevronRight aria-hidden="true" className="size-4" />}
+                          </Button>
                         </td>
-                        <td className="px-3 py-2.5 font-mono whitespace-nowrap">{fmtTime(row.ts)}</td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">
-                          <div className="flex items-center gap-1.5">
-                            <Badge tone={ok ? 'success' : 'danger'}>{row.status ?? '—'}</Badge>
-                            {row.stream && <Badge tone="info">SSE</Badge>}
-                            {row.failovers > 0 && <Badge tone="warning">+{row.failovers} failover</Badge>}
+                        <td className="whitespace-nowrap px-3 py-2 font-mono align-top">{fmtTime(row.ts)}</td>
+                        <td className="px-3 py-2 align-top">
+                          <div className="flex flex-wrap gap-1">
+                            <Chip color={row.status == null ? 'default' : isSuccess(row.status) ? 'success' : 'danger'} size="sm" variant="soft">{row.status ?? 'Unavailable'}</Chip>
+                            {row.stream && <Chip size="sm" variant="soft">SSE</Chip>}
+                            {row.failovers > 0 && <Chip color="warning" size="sm" variant="soft">{row.failovers} failover</Chip>}
                           </div>
                         </td>
-                        <td className="px-3 py-2.5">
-                          <div className="font-mono font-medium">{row.model ?? '—'}</div>
-                          <div className="text-[11px] text-[var(--muted)]">{row.path}</div>
+                        <td className="max-w-58 wrap-anywhere px-3 py-2 align-top">
+                          <div className="font-mono font-medium">{row.model ?? 'Unavailable'}</div>
+                          <div className="text-xs text-foreground/80">{row.path ?? 'Unavailable'}</div>
                         </td>
-                        <td className="px-3 py-2.5">
-                          {row.provider_id ? providerMap.get(row.provider_id) ?? `#${row.provider_id}` : '—'}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono whitespace-nowrap">
+                        <td className="max-w-44 wrap-anywhere px-3 py-2 align-top">{providerName}</td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono align-top">
                           <div>{fmtMs(row.latency_ms)} / {fmtMs(row.ttfb_ms)}</div>
-                          <div className="text-[10px] text-[var(--muted)]">gw {fmtMs(row.gateway_overhead_ms)}</div>
+                          <div className="text-xs text-foreground/80">Gateway {fmtMs(row.gateway_overhead_ms)}</div>
                         </td>
-                        <td className="px-3 py-2.5 font-mono whitespace-nowrap">
-                          <div>
-                            {fmtNumber(row.input_tokens)} → {fmtNumber(row.output_tokens)}
-                          </div>
-                          <div className="text-[10px] text-[var(--muted)]">{fmtNanoUsd(row.cost_nano_usd)}</div>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono align-top">
+                          <div>{fmtNumber(row.input_tokens)} / {fmtNumber(row.output_tokens)}</div>
+                          <div className="text-xs text-foreground/80">{fmtNanoUsd(row.cost_nano_usd)}</div>
                         </td>
                       </tr>
                       {isOpen && (
-                        <tr className="bg-[var(--bg)]">
-                          <td colSpan={7} className="px-6 py-4">
-                            <div className="space-y-2 text-xs">
-                              {row.error && (
-                                <div className="rounded border border-red-500/30 bg-red-500/10 p-2 text-red-500 font-mono">
-                                  {row.error}
-                                </div>
-                              )}
-                              <div className="flex flex-wrap gap-4 text-[var(--muted)]">
-                                <span>Request ID: <code className="text-[var(--fg)]">{row.request_id ?? '—'}</code></span>
-                                <span>Upstream Model: <code className="text-[var(--fg)]">{row.upstream_model ?? '—'}</code></span>
-                                <span>Cache Read: <strong className="text-[var(--fg)]">{fmtNumber(row.cache_tokens)}</strong></span>
-                                <span>Cache Write: <strong className="text-[var(--fg)]">{fmtNumber(row.cache_write_tokens)}</strong></span>
-                              </div>
-                              {row.attempts && row.attempts.length > 0 && (
-                                <div className="mt-2">
-                                  <div className="mb-1 font-semibold">Attempt Trail ({row.attempts.length})</div>
-                                  <div className="space-y-1">
-                                    {row.attempts.map((a, i) => (
-                                      <div
-                                        key={i}
-                                        className="flex flex-wrap items-center gap-2 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono"
-                                      >
-                                        <span className="text-[var(--muted)]">#{i + 1}</span>
-                                        <span>{a.provider}/{a.key}</span>
-                                        <StatusBadge status={a.action} />
-                                        <span>HTTP {a.status}</span>
-                                        <span className="text-[var(--muted)]">{a.ms}ms</span>
-                                        {a.reason && <span className="text-red-500 truncate max-w-md">{a.reason}</span>}
-                                      </div>
-                                    ))}
-                                  </div>
-                                </div>
-                              )}
+                        <tr className="bg-surface-secondary">
+                          <td id={detailId} colSpan={7} className="p-0">
+                            <div className="sticky left-0 w-[100cqw] space-y-3 wrap-anywhere p-4">
+                              <h2 className="font-semibold">Attempts</h2>
+                              {row.attempts?.length ? (
+                                <ol className="list-decimal space-y-2 pl-5">
+                                  {row.attempts.map((attempt, index) => (
+                                    <li key={index}>
+                                      <span>{attempt.provider} / {attempt.key} · {attempt.action} · HTTP {attempt.status} · {fmtMs(attempt.ms)}</span>
+                                      {attempt.reason && <p className="text-foreground/80">{attempt.reason}</p>}
+                                    </li>
+                                  ))}
+                                </ol>
+                              ) : <p className="text-foreground/80">No attempts recorded</p>}
+                              <dl className="grid gap-3 sm:grid-cols-2">
+                                <div><dt className="font-medium">Request ID</dt><dd className="font-mono">{row.request_id ?? 'Unavailable'}</dd></div>
+                                <div><dt className="font-medium">Log ID</dt><dd className="font-mono">{row.id ?? 'Pending history'}</dd></div>
+                                <div><dt className="font-medium">Upstream model</dt><dd className="font-mono">{row.upstream_model ?? 'Unavailable'}</dd></div>
+                                <div><dt className="font-medium">Cache read / cache write</dt><dd>{fmtNumber(row.cache_tokens)} / {fmtNumber(row.cache_write_tokens)}</dd></div>
+                                {row.error && <div className="sm:col-span-2"><dt className="font-medium">Error</dt><dd>{row.error}</dd></div>}
+                              </dl>
                             </div>
                           </td>
                         </tr>
                       )}
                     </Fragment>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        {nextBefore && (
-          <div className="border-t border-[var(--border)] p-3 text-center">
-            <Button variant="outline" size="sm" onClick={() => void load(nextBefore)} disabled={loading}>
-              Load Older Logs
-            </Button>
+                })}
+              </tbody>
+            </table>
           </div>
-        )}
-      </Card>
+          {!rows.size && !loading && !failedRead && (
+            <div className="p-5">
+              <p className="font-medium">{filtered ? 'No requests match these filters' : 'No request logs recorded'}</p>
+              <p className="mt-1 text-sm text-foreground/80">{filtered ? 'Change or clear the filters.' : 'Send a request through the gateway, then refresh logs.'}</p>
+            </div>
+          )}
+          {history && (history.next_before != null || rows.size > 0) && (
+            <div className="border-t border-separator p-3">
+              {history.next_before != null ? (
+                <Button aria-disabled={loading} variant="outline" onPress={() => {
+                  if (!loading) void readHistory(applied, history.next_before);
+                }}>Load older logs</Button>
+              ) : <p className="text-sm text-foreground/80">End of request logs</p>}
+            </div>
+          )}
+        </Surface>
+      </section>
     </div>
   );
 }
