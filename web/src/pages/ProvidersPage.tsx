@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button, Checkbox, Chip, Disclosure, Label } from '@heroui/react';
 import {
@@ -17,6 +17,7 @@ import {
   ConsoleDataRegion,
   ConsoleFeedback,
   ConsoleForm,
+  ConsoleFormActions,
   ConsoleModal,
   ConsolePageHeader,
   ConsoleSelect,
@@ -146,7 +147,7 @@ function parseKeyValueLines(text: string, sep: '=' | ':'): Record<string, string
     if (idx > 0) {
       const k = line.slice(0, idx).trim();
       const v = line.slice(idx + 1).trim();
-      if (k && v) out[k] = v;
+      if (k && (v || sep === ':')) out[k] = v;
     }
   }
   return out;
@@ -234,6 +235,7 @@ export function ProvidersPage() {
   const [connection, setConnection] = useState<ConnectionResult | 'pending' | { error: string } | null>(null);
   const [results, setResults] = useState<Record<number, ProviderResults>>({});
   const [pending, setPending] = useState<Record<number, RowAction>>({});
+  const formId = useId();
   const listRequest = useRef<AbortController | null>(null);
   const connectionRequest = useRef<AbortController | null>(null);
   const rowRequests = useRef(new Map<number, AbortController>());
@@ -341,6 +343,7 @@ export function ProvidersPage() {
     setSaving(true);
     setFormError('');
     try {
+      const original = editing ? formFromProvider(editing) : null;
       const payload = {
         name: form.name,
         provider_type: form.provider_type,
@@ -348,7 +351,7 @@ export function ProvidersPage() {
         formats: form.formats,
         protocol_mode: form.protocol_mode,
         key_strategy: form.key_strategy,
-        model_map: parseKeyValueLines(form.model_map_text, '='),
+        ...(form.model_map_text !== original?.model_map_text && { model_map: parseKeyValueLines(form.model_map_text, '=') }),
         model_allowlist: form.model_allowlist,
         balance_mode: form.balance_mode,
         balance_path: editing ? form.balance_path : form.balance_path || null,
@@ -363,7 +366,7 @@ export function ProvidersPage() {
         max_concurrency: Number(form.max_concurrency) || 0,
         cb_failure_threshold: Number(form.cb_failure_threshold) || 5,
         cb_cooldown_s: Number(form.cb_cooldown_s) || 60,
-        extra_headers: parseKeyValueLines(form.extra_headers_text, ':'),
+        ...(form.extra_headers_text !== original?.extra_headers_text && { extra_headers: parseKeyValueLines(form.extra_headers_text, ':') }),
         drop_codes: form.drop_codes,
         drop_message: form.drop_message,
         enabled: form.enabled,
@@ -609,14 +612,10 @@ export function ProvidersPage() {
         onOpenChange={(open) => { if (!open && !saveOperation.current) closeForm(); }}
         dismissable={!saving}
         title={editing ? 'Edit provider' : 'Add Provider'}
+        footer={<ConsoleFormActions form={formId} submitLabel={editing ? 'Save Changes' : 'Create Provider'}
+          isPending={saving} isSubmitDisabled={connection === 'pending'} onCancel={closeForm} />}
       >
-        <ConsoleForm
-          onSubmit={(event) => void handleSave(event)}
-          submitLabel={editing ? 'Save Changes' : 'Create Provider'}
-          isPending={saving}
-          isSubmitDisabled={connection === 'pending'}
-          cancelAction={<Button isDisabled={saving} onPress={closeForm} variant="tertiary">Cancel</Button>}
-        >
+        <ConsoleForm id={formId} onSubmit={(event) => void handleSave(event)} isPending={saving} isSubmitDisabled={connection === 'pending'}>
           {formError ? <ConsoleFeedback state="error" title="Couldn't save provider. Your edits are still available." description={formError} /> : null}
           <ConsoleTextField label="Provider name" isRequired value={form.name} onChange={(value) => update('name', value)} />
           <ConsoleSelect
@@ -697,22 +696,22 @@ export function ProvidersPage() {
             <Disclosure.Content>
               <Disclosure.Body className="space-y-4 pb-2">
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <ConsoleTextField label="Timeout (ms)" type="number" value={form.timeout_ms} onChange={(value) => update('timeout_ms', value)} />
-                  <ConsoleTextField label="Stream idle timeout (ms)" type="number" value={form.stream_idle_timeout_ms} onChange={(value) => update('stream_idle_timeout_ms', value)} />
-                  <ConsoleTextField label="Max concurrency" description="0 means uncapped." type="number" value={form.max_concurrency} onChange={(value) => update('max_concurrency', value)} />
-                  <ConsoleTextField label="Circuit failure threshold" type="number" value={form.cb_failure_threshold} onChange={(value) => update('cb_failure_threshold', value)} />
-                  <ConsoleTextField label="Circuit cooldown (seconds)" type="number" value={form.cb_cooldown_s} onChange={(value) => update('cb_cooldown_s', value)} />
+                  <ConsoleTextField label="Timeout (ms)" type="number" min={1000} max={300000} value={form.timeout_ms} onChange={(value) => update('timeout_ms', value)} />
+                  <ConsoleTextField label="Stream idle timeout (ms)" type="number" min={5000} max={600000} value={form.stream_idle_timeout_ms} onChange={(value) => update('stream_idle_timeout_ms', value)} />
+                  <ConsoleTextField label="Max concurrency" description="0 means uncapped." type="number" min={0} max={10000} value={form.max_concurrency} onChange={(value) => update('max_concurrency', value)} />
+                  <ConsoleTextField label="Circuit failure threshold" type="number" min={1} max={100} value={form.cb_failure_threshold} onChange={(value) => update('cb_failure_threshold', value)} />
+                  <ConsoleTextField label="Circuit cooldown (seconds)" type="number" min={5} max={3600} value={form.cb_cooldown_s} onChange={(value) => update('cb_cooldown_s', value)} />
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <ConsoleSelect label="Balance mode" options={BALANCE_MODES} value={form.balance_mode} onChange={(value) => update('balance_mode', value as BalanceMode)} />
                   <ConsoleSelect label="Recheck mode" options={RECHECK_MODES} value={form.recheck_mode} onChange={(value) => update('recheck_mode', value as RecheckMode)} />
-                  <ConsoleTextField label="Recheck interval (hours)" type="number" step="any" value={form.recheck_hours} onChange={(value) => update('recheck_hours', value)} />
+                  <ConsoleTextField label="Recheck interval (hours)" type="number" min={0.25} max={720} step="any" value={form.recheck_hours} onChange={(value) => update('recheck_hours', value)} />
                   <ConsoleTextField label="Test model" value={form.test_model} onChange={(value) => update('test_model', value)} />
                   {form.balance_mode === 'custom' ? (
                     <>
                       <ConsoleTextField label="Balance path" value={form.balance_path} onChange={(value) => update('balance_path', value)} />
                       <ConsoleTextField label="Balance JSON field path" value={form.balance_field} onChange={(value) => update('balance_field', value)} />
-                      <ConsoleTextField label="Balance divisor" type="number" step="any" value={form.balance_divisor} onChange={(value) => update('balance_divisor', value)} />
+                      <ConsoleTextField label="Balance divisor" type="number" min={1e-9} max={1e12} step="any" value={form.balance_divisor} onChange={(value) => update('balance_divisor', value)} />
                     </>
                   ) : null}
                 </div>

@@ -159,10 +159,8 @@ export function ModelsPricingPage() {
   const [search, setSearch] = useState('');
   const models = useMemo(() => collectModels(providersRead.data ?? [], modelsRead.data ?? []),
     [providersRead.data, modelsRead.data]);
-  const query = search.trim();
-  const visible = models.some((model) => model.id === query)
-    ? models.filter((model) => model.id === query)
-    : models.filter((model) => model.id.toLowerCase().includes(query.toLowerCase()));
+  const query = search.trim().toLowerCase();
+  const visible = models.filter((model) => model.id.toLowerCase().includes(query));
 
   return (
     <div className="min-w-0">
@@ -170,8 +168,8 @@ export function ModelsPricingPage() {
       <Tabs defaultSelectedKey="models" className="min-w-0">
         <Tabs.ListContainer>
           <Tabs.List aria-label="Models & Pricing">
-            <Tabs.Tab className="text-foreground data-[selected=true]:text-foreground" id="models">Models<Tabs.Indicator /></Tabs.Tab>
-            <Tabs.Tab className="text-foreground data-[selected=true]:text-foreground" id="pricing">Pricing<Tabs.Indicator /></Tabs.Tab>
+            <Tabs.Tab className="min-h-11 text-foreground data-[selected=true]:text-foreground" id="models">Models<Tabs.Indicator /></Tabs.Tab>
+            <Tabs.Tab className="min-h-11 text-foreground data-[selected=true]:text-foreground" id="pricing">Pricing<Tabs.Indicator /></Tabs.Tab>
           </Tabs.List>
         </Tabs.ListContainer>
         <Tabs.Panel id="models" className="min-w-0 space-y-4 pt-4">

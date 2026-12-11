@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { Button, Chip, Form } from '@heroui/react';
+import { Button, Chip, Form, Tooltip } from '@heroui/react';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { api, type ProviderDTO, type RouteDTO } from '@/lib/api';
 import {
@@ -165,7 +165,7 @@ export function RoutesPage() {
     setPending('save');
     const payload = {
       name: draft.name,
-      model_patterns: editing?.is_default
+      model_patterns: editing && (editing.is_default || draft.patternText === editing.model_patterns.join('\n'))
         ? editing.model_patterns
         : draft.patternText.split(/[\n,]/).map((pattern) => pattern.trim()).filter(Boolean),
       position: Number(draft.position) || 0,
@@ -199,6 +199,7 @@ export function RoutesPage() {
     try {
       await api.del('/routes/' + deleteTarget.id, { signal: request.signal });
       if (request.signal.aborted) return;
+      setRoutes((current) => current.filter((route) => route.id !== deleteTarget.id));
       opener.current = addButton.current;
       setNotice('Route deleted.');
       await load('routes');
@@ -313,6 +314,7 @@ export function RoutesPage() {
               <ConsoleTextarea label="Model glob patterns" description="Separate patterns with new lines or commas. A route without patterns requires an explicit key binding." value={draft.patternText} onChange={(value) => setDraftField('patternText', value)} />
             )}
             <h3 id={formId + '-chain'} tabIndex={-1} className="text-sm font-medium">Ordered provider failover chain</h3>
+            <p id={formId + '-chain-help'} className="text-sm text-foreground/80">The first provider can only move down, and the last can only move up.</p>
             {draft.providerIds.length === 0 ? <p className="text-sm text-foreground/80">No providers attached</p> : (
               <ol className="divide-y divide-separator border-y border-separator">
                 {draft.providerIds.map((id, index) => (
@@ -322,15 +324,24 @@ export function RoutesPage() {
                       <ProviderStatus provider={providerMap.get(id)} />
                     </div>
                     <div className="flex flex-wrap gap-1">
-                      <Button id={`${formId}-up-${id}`} aria-label={'Move ' + providerName(id) + ' up'} className="min-h-11 min-w-11" isDisabled={saving || index === 0} isIconOnly onPress={() => moveProvider(id, -1)} variant="outline">
-                        <ArrowUp aria-hidden="true" className="size-4" />
-                      </Button>
-                      <Button id={`${formId}-down-${id}`} aria-label={'Move ' + providerName(id) + ' down'} className="min-h-11 min-w-11" isDisabled={saving || index === draft.providerIds.length - 1} isIconOnly onPress={() => moveProvider(id, 1)} variant="outline">
-                        <ArrowDown aria-hidden="true" className="size-4" />
-                      </Button>
-                      <Button id={`${formId}-remove-${id}`} aria-label={'Remove ' + providerName(id)} className="min-h-11 min-w-11" isDisabled={saving} isIconOnly onPress={() => editProviderSelection(id, false)} variant="danger-soft">
-                        <Trash2 aria-hidden="true" className="size-4" />
-                      </Button>
+                      <Tooltip>
+                        <Button id={`${formId}-up-${id}`} aria-describedby={formId + '-chain-help'} aria-label={'Move ' + providerName(id) + ' up'} className="min-h-11 min-w-11" isDisabled={saving || index === 0} isIconOnly onPress={() => moveProvider(id, -1)} variant="outline">
+                          <ArrowUp aria-hidden="true" className="size-4" />
+                        </Button>
+                        <Tooltip.Content>Move up</Tooltip.Content>
+                      </Tooltip>
+                      <Tooltip>
+                        <Button id={`${formId}-down-${id}`} aria-describedby={formId + '-chain-help'} aria-label={'Move ' + providerName(id) + ' down'} className="min-h-11 min-w-11" isDisabled={saving || index === draft.providerIds.length - 1} isIconOnly onPress={() => moveProvider(id, 1)} variant="outline">
+                          <ArrowDown aria-hidden="true" className="size-4" />
+                        </Button>
+                        <Tooltip.Content>Move down</Tooltip.Content>
+                      </Tooltip>
+                      <Tooltip>
+                        <Button id={`${formId}-remove-${id}`} aria-label={'Remove ' + providerName(id)} className="min-h-11 min-w-11" isDisabled={saving} isIconOnly onPress={() => editProviderSelection(id, false)} variant="danger-soft">
+                          <Trash2 aria-hidden="true" className="size-4" />
+                        </Button>
+                        <Tooltip.Content>Remove provider</Tooltip.Content>
+                      </Tooltip>
                     </div>
                   </li>
                 ))}

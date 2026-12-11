@@ -184,6 +184,7 @@ export function GatewayKeysPage() {
     try {
       await api.del('/gateway-keys/' + revokeTarget.id, { signal: request.signal });
       if (request.signal.aborted) return;
+      setKeys((current) => current.filter((key) => key.id !== revokeTarget.id));
       opener.current = createButton.current;
       setNotice('Gateway key revoked.');
       await load('keys');

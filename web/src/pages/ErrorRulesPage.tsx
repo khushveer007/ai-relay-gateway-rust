@@ -454,6 +454,7 @@ export function ErrorRulesPage() {
         onConfirm={async () => {
           if (!deleteTarget) return;
           await changeRule('delete', (signal) => api.del('/rules/' + deleteTarget.id, { signal }), 'Error rule deleted.', () => {
+            setRules((current) => current?.filter((rule) => rule.id !== deleteTarget.id) ?? null);
             opener.current = createButton.current;
           });
         }} />

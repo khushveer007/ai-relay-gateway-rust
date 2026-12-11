@@ -60,10 +60,10 @@ export function ConsolePageHeader({
   return (
     <header className="mb-6 flex min-w-0 flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
       <div className="min-w-0">
-        <h1 className="break-words text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+        <h1 className="break-words text-2xl/[1.2] font-semibold text-foreground">
           {title}
         </h1>
-        {description ? <p className="mt-1 max-w-3xl break-words text-sm text-foreground/80">{description}</p> : null}
+        {description ? <p className="mt-1 max-w-3xl break-words text-base text-foreground/80">{description}</p> : null}
       </div>
       {actions ? <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div> : null}
     </header>
@@ -289,6 +289,7 @@ export function ConsoleTextField({
   placeholder,
   step,
   min,
+  max,
 }: {
   label: string;
   value: string;
@@ -302,6 +303,7 @@ export function ConsoleTextField({
   placeholder?: string;
   step?: number | 'any';
   min?: number;
+  max?: number;
 }) {
   return (
     <TextField
@@ -315,7 +317,7 @@ export function ConsoleTextField({
       value={value}
     >
       <Label>{label}</Label>
-      <Input className="w-full" min={min} placeholder={placeholder} step={step} />
+      <Input className="w-full" max={max} min={min} placeholder={placeholder} step={step} />
       {description ? <Description className="break-words">{description}</Description> : null}
       {error ? <FieldError>{error}</FieldError> : null}
     </TextField>
@@ -388,46 +390,54 @@ export function ConsoleTextarea({
 
 export function ConsoleForm({
   children,
+  id,
   onSubmit,
-  submitLabel,
-  pendingLabel,
   isPending = false,
-  isDisabled = false,
   isSubmitDisabled = false,
-  disabledReason,
-  cancelAction,
 }: {
   children: ReactNode;
+  id: string;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  isPending?: boolean;
+  isSubmitDisabled?: boolean;
+}) {
+  return (
+    <Form aria-busy={isPending} className="min-w-0" id={id} onSubmit={(event) => {
+      if (isPending || isSubmitDisabled) {
+        event.preventDefault();
+        return;
+      }
+      onSubmit(event);
+    }}>
+      <fieldset disabled={isPending} className="min-w-0 space-y-4">
+        {children}
+      </fieldset>
+    </Form>
+  );
+}
+
+export function ConsoleFormActions({
+  form,
+  submitLabel,
+  pendingLabel = 'Saving…',
+  isPending = false,
+  isSubmitDisabled = false,
+  onCancel,
+}: {
+  form: string;
   submitLabel: string;
   pendingLabel?: string;
   isPending?: boolean;
-  isDisabled?: boolean;
   isSubmitDisabled?: boolean;
-  disabledReason?: string;
-  cancelAction?: ReactNode;
+  onCancel: () => void;
 }) {
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    if (isPending || isDisabled || isSubmitDisabled) {
-      event.preventDefault();
-      return;
-    }
-    onSubmit(event);
-  };
-
   return (
-    <Form aria-busy={isPending} className="min-w-0 space-y-5" onSubmit={handleSubmit}>
-      <fieldset disabled={isPending || isDisabled} className="min-w-0 space-y-4">
-        {children}
-      </fieldset>
-      {disabledReason && isDisabled ? <p className="break-words text-sm text-muted">{disabledReason}</p> : null}
-      <div className="flex flex-wrap justify-end gap-2">
-        {cancelAction}
-        <Button className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={isDisabled || isPending || isSubmitDisabled} isPending={isPending} type="submit">
-          {isPending ? (pendingLabel ?? 'Saving…') : submitLabel}
-        </Button>
-      </div>
-    </Form>
+    <>
+      <Button className="min-h-11" isDisabled={isPending} onPress={onCancel} variant="tertiary">Cancel</Button>
+      <Button className="min-h-11 [--button-fg:var(--eclipse)]" form={form} isDisabled={isPending || isSubmitDisabled} isPending={isPending} type="submit">
+        {isPending ? pendingLabel : submitLabel}
+      </Button>
+    </>
   );
 }
 
@@ -501,7 +511,9 @@ export function ConsoleConfirmDialog({
   const confirmPending = isPending || submitting;
 
   const closeWhenAllowed = (nextOpen: boolean) => {
-    if (nextOpen || !confirmPending) onOpenChange(nextOpen);
+    if (!nextOpen && confirmPending) return;
+    setSubmissionError('');
+    onOpenChange(nextOpen);
   };
 
   const confirm = async () => {
@@ -521,7 +533,7 @@ export function ConsoleConfirmDialog({
   return (
     <AlertDialog.Root isOpen={open} onOpenChange={closeWhenAllowed}>
       {trigger ? <AlertDialog.Trigger>{trigger}</AlertDialog.Trigger> : null}
-      <AlertDialog.Backdrop isDismissable={false} isKeyboardDismissDisabled>
+      <AlertDialog.Backdrop isDismissable={false} isKeyboardDismissDisabled={confirmPending}>
         <AlertDialog.Container>
           <AlertDialog.Dialog>
             <AlertDialog.Header>

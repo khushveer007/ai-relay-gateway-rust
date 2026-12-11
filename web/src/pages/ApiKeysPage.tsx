@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button, Chip } from '@heroui/react';
 import {
@@ -7,6 +7,7 @@ import {
   ConsoleDataRegion,
   ConsoleFeedback,
   ConsoleForm,
+  ConsoleFormActions,
   ConsoleModal,
   ConsolePageHeader,
   ConsoleSelect,
@@ -90,6 +91,7 @@ export function ApiKeysPage() {
   const [pending, setPending] = useState<Partial<Record<number, KeyAction>>>({});
   const [diagnostics, setDiagnostics] = useState<Partial<Record<number, Diagnostic>>>({});
   const [rowErrors, setRowErrors] = useState<Partial<Record<number, string>>>({});
+  const formId = useId();
   const keyRequest = useRef<AbortController | null>(null);
   const providerRequest = useRef<AbortController | null>(null);
   const addOperation = useRef<symbol | null>(null);
@@ -524,15 +526,11 @@ export function ApiKeysPage() {
         onOpenChange={(open) => { if (!open && !addOperation.current) closeForm(); }}
         dismissable={!addPending}
         title="Add API keys"
+        footer={<ConsoleFormActions form={formId + '-add'} submitLabel="Encrypt & Add Keys" pendingLabel="Encrypting keys…"
+          isPending={addPending} onCancel={closeForm} />}
       >
         {addDraft ? (
-          <ConsoleForm
-            onSubmit={(event) => void addKeys(event)}
-            submitLabel="Encrypt & Add Keys"
-            pendingLabel="Encrypting keys…"
-            isPending={addPending}
-            cancelAction={<Button isDisabled={addPending} onPress={closeForm} variant="tertiary">Cancel</Button>}
-          >
+          <ConsoleForm id={formId + '-add'} onSubmit={(event) => void addKeys(event)} isPending={addPending}>
             {formError ? <ConsoleFeedback state="error" title="Couldn't add API keys. Your edits are still available." description={formError} /> : null}
             <ConsoleSelect label="Provider" options={providerOptions} value={addDraft.providerId} onChange={(providerId) => setAddDraft({ ...addDraft, providerId })} />
             <ConsoleTextarea label="API keys" description="Use one key per line or separate keys with commas." isRequired value={addDraft.rawKeys} onChange={(rawKeys) => setAddDraft({ ...addDraft, rawKeys })} />
@@ -549,14 +547,11 @@ export function ApiKeysPage() {
         onOpenChange={(open) => { if (!open && (!editing || !rowOperations.current.has(editing.key.id))) closeForm(); }}
         dismissable={!editing || pending[editing.key.id] !== 'edit'}
         title="Edit API key"
+        footer={<ConsoleFormActions form={formId + '-edit'} submitLabel="Save changes"
+          isPending={!!editing && pending[editing.key.id] === 'edit'} onCancel={closeForm} />}
       >
         {editing ? (
-          <ConsoleForm
-            onSubmit={saveEdit}
-            submitLabel="Save changes"
-            isPending={pending[editing.key.id] === 'edit'}
-            cancelAction={<Button isDisabled={pending[editing.key.id] === 'edit'} onPress={closeForm} variant="tertiary">Cancel</Button>}
-          >
+          <ConsoleForm id={formId + '-edit'} onSubmit={saveEdit} isPending={pending[editing.key.id] === 'edit'}>
             {formError ? <ConsoleFeedback state="error" title="Couldn't save API key. Your edits are still available." description={formError} /> : null}
             <ConsoleTextField label="Alias" value={editing.draft.alias} onChange={(alias) => setEditing({ ...editing, draft: { ...editing.draft, alias } })} />
             <div className="grid gap-4 sm:grid-cols-3">
