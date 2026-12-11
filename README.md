@@ -9,14 +9,14 @@
 [![CI](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/khushveer007/ai-relay-gateway-rust/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/khushveer007/ai-relay-gateway-rust?label=Release&logo=github)](https://github.com/khushveer007/ai-relay-gateway-rust/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![Platforms](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-blue?logo=linux)](#deployment)
+[![Platforms](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-blue?logo=linux)](#-deployment--operations)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Multi-provider failover · Automatic API key rotation · First-event SSE stream peeking · Exact cost capture · Embedded 12-page React admin dashboard
+Multi-provider failover · Automatic API key rotation · First-event SSE stream peeking · Exact cost capture · Embedded HeroUI v3 admin console
 
 *Built from first principles in Rust (Axum + Tokio + Reqwest/Rustls + SQLx SQLite WAL) — completely independent of Cloudflare Workers, D1, KV, Redis, or Node.js at runtime.*
 
-[Quick Start](#-quick-start) · [Connecting Clients](#-connecting-clients) · [Architecture](#-architecture) · [Benchmarks](#-benchmarks) · [CLI & Migration](#-cli-utilities--cloudflare-d1-migration) · [Deployment](#-deployment)
+[Quick Start](#-quick-start) · [Admin Console](#admin-console) · [Connecting Clients](#-connecting-clients) · [Architecture](#-architecture) · [Benchmarks](#-benchmarks) · [CLI & Migration](#-cli-utilities--cloudflare-d1-migration) · [Deployment](#-deployment--operations)
 
 </div>
 
@@ -43,8 +43,22 @@ Originally inspired by [`ai-relay-gateway`](https://github.com/khushveer007/ai-r
 | **Routing & Failover** | Strict 3-tier precedence: **1) Gateway key route binding → 2) Model glob pattern → 3) Default route**. Ordered provider chains, per-provider **circuit breakers** (`Closed`/`Open`/`Half-Open`), token-bucket **retry budgets** (retry-storm guard), exponential backoff with jitter, `Retry-After` honoring, and overall request deadlines. |
 | **Error Classification** | Built-in rules for OpenAI, Anthropic, and `new-api`/`one-api` (English & Chinese error messages) plus custom per-provider/global status & linear-time regex rules, embedded 2xx JSON/SSE detection, and an interactive dashboard **Rule Tester**. |
 | **Advanced SSE Engine** | Incremental UTF-8 chunk decoding, proper `\n\n` & `\r\n\r\n` boundary parsing, bounded channel backpressure, configurable idle timeouts, immediate upstream cancellation on client disconnect, `X-Accel-Buffering: no`, and streaming token usage & nanodollar cost capture. |
-| **Embedded Dashboard** | Modern responsive React 19 + TypeScript + Tailwind CSS v4 dashboard with **Light & Dark themes**, real-time **SSE live updates** (`/api/admin/events`), and 12 dedicated views: Overview, Providers, API Keys, Gateway Keys, Routes, Models & Pricing, Error Rules (+ Tester), Live Logs, Usage Analytics, Provider Health, System Settings (+ Audit Logs), and Backup & Restore. |
+| **Embedded Admin Console** | Responsive HeroUI v3 console with 12 authenticated views, light and dark themes, and real-time SSE updates. |
 | **Background Services** | Supervised, `CancellationToken`-cancellable Tokio tasks for batched async request log flushing, cooldown recovery, exhausted key rechecks, balance & model cache refresh, provider health probes, daily cost rollups, log retention cleanup, and SQLite WAL maintenance. |
+
+---
+
+## Admin Console
+
+Open the gateway URL to sign in. The Rust binary serves the console, admin API, and authenticated event stream on the same origin. The console follows your system theme on first use and remembers your selection. Existing bookmarked routes such as `/#/providers` still work.
+
+| Navigation | Views |
+| --- | --- |
+| **Monitoring** | Overview, Analytics & Cost, Live Logs, and Provider Health |
+| **Relay configuration** | Providers, API Keys, Gateway Keys, Routes, Models & Pricing, and Error Rules |
+| **Administration** | Settings and Backup & Restore |
+
+On phones, the bottom navigation gives quick access to Overview, Analytics, Providers, and Logs. **More** opens all views. You can reorder failover providers by keyboard and open data tables to read chart values.
 
 ---
 
@@ -125,7 +139,7 @@ docker compose --profile https up -d
 
 ```bash
 # 1. Build embedded React dashboard
-cd web && npm install && npm run build && cd ..
+cd web && npm ci && npm run build && cd ..
 
 # 2. Build optimized single binary
 cargo build --release --bin ai-relay-gateway
