@@ -4,13 +4,13 @@ milestone: v1.0
 milestone_name: HeroUI v3 Console Redesign
 current_phase: 4
 current_phase_name: Whole-Console Verification and Packaging
-current_plan: "04-02"
+current_plan: "04-03"
 status: executing
-stopped_at: 04-03 complete (9ed66bc); 04-02 awaits arm64
-last_updated: "2026-12-11T08:13:00.000Z"
+stopped_at: 04-02 summary recovered; 04-03 has verification gaps
+last_updated: "2026-12-11T08:55:03.691Z"
 last_activity: 2026-12-11
-last_activity_desc: 04-03 e2e suite 142/142 green, QA-01..04 evidenced
-state_head: fa50ec993c9d8bcbfdf5c2d49cc8578a511430e3
+last_activity_desc: Recovered the 04-02 summary from aabf61c and reviewed the 04-03 checkpoint
+state_head: 5bd74637e5937a262f5a06e1f370ab14ffd2ec86
 progress:
   total_phases: 4
   completed_phases: 3
@@ -32,17 +32,17 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 
 Milestone: v1.0 HeroUI v3 Console Redesign
 Phase: 4 — Whole-Console Verification and Packaging
-Current Plan: 04-02
+Current Plan: 04-03
 Total Plans in Phase: 3
 Status: Executing (sequential, ISOLATION=none)
-Last activity: 2026-12-11 — 04-03 complete (9ed66bc)
+Last activity: 2026-12-11 — 04-02 summary recovered and 04-03 checkpoint identified
 
-Progress: [████████░░] 83%
+Progress: [█████████░] 92% (11/12 plans)
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 10
+- Total plans completed: 11
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -90,12 +90,14 @@ See the Key Decisions table in PROJECT.md.
 
 ### Pending Todos
 
-- 04-02 arm64 release run (needs push)
-- 04-03 Orca screen-reader + keyboard checks (needs user at desktop)
+- 04-02 arm64 release-matrix run for a Phase 4 revision
+- 04-03 manual Orca and keyboard checks on the desktop
 
 ### Blockers/Concerns
 
-- QA-05: arm64 release-matrix evidence OUTSTANDING; needs push + release.yml run for the Phase 4 revision.
+- QA-05 awaits arm64 release-matrix evidence for a Phase 4 revision.
+- QA-02 awaits the blocking manual accessibility checkpoint in 04-03.
+- QA-03 still needs evidence for session expiry, settings persistence, and relay log arrival and deduplication, among other checks in the plan.
 
 ## Deferred Items
 
@@ -105,6 +107,6 @@ See the Key Decisions table in PROJECT.md.
 
 ## Session Continuity
 
-Last session: 2026-12-11T06:57:40.987Z
-Stopped at: 04-03 complete; outstanding: 04-02 arm64 run, 04-03 Orca AT checks
-Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-02-PLAN.md
+Last session: 2026-12-11T08:55:03.691Z
+Stopped at: 04-02 summary recovered; 04-03 has partial browser evidence in 9ed66bc
+Resume file: .planning/phases/04-whole-console-verification-and-packaging/04-03-PLAN.md
