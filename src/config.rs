@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
 
+const DEFAULT_MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub bind_addr: SocketAddr,
@@ -91,7 +93,7 @@ impl AppConfig {
         let cookie_secure = env_bool("COOKIE_SECURE", !bind_addr.ip().is_loopback());
         let trust_proxy_headers = env_bool("TRUST_PROXY_HEADERS", true);
         let allow_private_upstreams = env_bool("ALLOW_PRIVATE_UPSTREAMS", false);
-        let max_proxy_body_bytes = env_parse("MAX_PROXY_BODY_BYTES", 16 * 1024 * 1024)?;
+        let max_proxy_body_bytes = env_parse("MAX_PROXY_BODY_BYTES", DEFAULT_MAX_PROXY_BODY_BYTES)?;
         let max_admin_body_bytes = env_parse("MAX_ADMIN_BODY_BYTES", 2 * 1024 * 1024)?;
         let cors_allowed_origins = std::env::var("CORS_ALLOWED_ORIGINS")
             .unwrap_or_default()
@@ -146,7 +148,7 @@ impl AppConfig {
             cookie_secure: false,
             trust_proxy_headers: true,
             allow_private_upstreams: true,
-            max_proxy_body_bytes: 16 * 1024 * 1024,
+            max_proxy_body_bytes: DEFAULT_MAX_PROXY_BODY_BYTES,
             max_admin_body_bytes: 2 * 1024 * 1024,
             cors_allowed_origins: vec![],
             log_format: LogFormat::Pretty,
