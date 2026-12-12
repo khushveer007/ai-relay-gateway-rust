@@ -272,9 +272,11 @@ See [`.env.example`](.env.example) for a complete template.
 | `DB_MAX_CONNECTIONS` | `16` | Bounded SQLx SQLite pool size |
 | `COOKIE_SECURE` | `true` (non-loopback) | Enforce `Secure` attribute on admin session cookie |
 | `ALLOW_PRIVATE_UPSTREAMS` | `false` | Keep `false` in production; set `true` only for local Ollama/vLLM/LAN relays |
-| `MAX_PROXY_BODY_BYTES` | `16777216` (16 MiB) | Maximum proxy request body size |
+| `MAX_PROXY_BODY_BYTES` | `67108864` (64 MiB) | Maximum proxy request body size |
 | `CORS_ALLOWED_ORIGINS` | *(empty)* | Optional comma-separated origin allowlist |
 | `LOG_FORMAT` | `pretty` | Structured log output: `pretty` or `json` |
+
+If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that setting to `67108864` or remove it to use the new default. Restart the gateway to apply the change.
 
 ---
 

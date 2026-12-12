@@ -187,6 +187,38 @@ async fn spawn_mock_server(router: Router) -> String {
 }
 
 #[tokio::test]
+async fn test_responses_accepts_body_above_previous_default_limit() {
+    let h = TestHarness::new(true).await;
+    let gateway_key = h.add_gateway_key("large-request", None).await;
+    let mut request = br#"{"model":"large-request-test","input":""#.to_vec();
+    request.resize(21 * 1024 * 1024 - 2, b'x');
+    request.extend_from_slice(b"\"}");
+
+    let response = h
+        .app
+        .oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(request))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // The gateway reads the body and extracts the model before checking for providers.
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("large-request-test"));
+}
+
+#[tokio::test]
 async fn test_routing_precedence_and_unknown_field_preservation() {
     let h = TestHarness::new(true).await;
 
