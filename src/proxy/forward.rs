@@ -36,6 +36,8 @@ use crate::state::AppState;
 const HARD_ATTEMPT_CAP: usize = 40;
 const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
 const PENDING_QUEUE_RETRIES: u32 = 2;
+const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
+const PENDING_QUEUE_MAX_DELAY_SECS: u64 = 5;
 
 struct FailureInfo {
     status: u16,
@@ -354,6 +356,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let overall_deadline = started_instant
         + Duration::from_millis(config.settings.request_timeout_ms.max(5_000) as u64);
     let base_backoff_ms = config.settings.retry_base_backoff_ms.clamp(20, 5_000) as u64;
+    let keep_retrying_pending = config.settings.keep_retrying_pending_requests;
 
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut last_failure: Option<FailureInfo> = None;
@@ -445,7 +448,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         let mut retry_key = None;
         while let Some((key_idx, key, queue_retries)) = retry_key.take().or_else(|| keys.next()) {
             let has_more_keys = key_idx + 1 < key_count;
-            if attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
+            let unlimited_queue_retry = keep_retrying_pending && queue_retries > 0;
+            if (!unlimited_queue_retry && attempts.len() >= max_attempts)
+                || Instant::now() >= overall_deadline
+            {
                 break 'providers;
             }
             let kr = state.runtime.key_runtime(&key);
@@ -499,7 +505,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 }
             };
 
-            if !attempts.is_empty() && !state.runtime.retry_budget.try_consume_retry() {
+            if !attempts.is_empty()
+                && !unlimited_queue_retry
+                && !state.runtime.retry_budget.try_consume_retry()
+            {
                 if queue_retries > 0 {
                     continue;
                 }
@@ -870,29 +879,25 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     *res.headers_mut() = client_headers;
                     return res;
                 }
-                ErrorAction::RateLimited
-                    if fail_status == 429
-                        && reason
-                            .get(..PENDING_QUEUE_MESSAGE.len())
-                            .is_some_and(|prefix| {
-                                prefix.eq_ignore_ascii_case(PENDING_QUEUE_MESSAGE)
-                            }) =>
-                {
+                ErrorAction::RateLimited if is_pending_queue_rejection(fail_status, &reason) => {
                     // The provider rejected admission to its queue. The key remains usable.
                     let retry_after = failure.headers.as_ref().and_then(upstream_retry_after);
                     last_failure = Some(failure);
-                    if queue_retries < PENDING_QUEUE_RETRIES && attempts.len() < max_attempts {
+                    if keep_retrying_pending || attempts.len() < max_attempts {
                         let jitter_ms = rand::thread_rng().gen_range(0..=250);
-                        let backoff_ms = base_backoff_ms.clamp(500, 1_000) * (1 << queue_retries);
-                        let delay = Duration::from_millis(backoff_ms + jitter_ms)
-                            .max(Duration::from_secs(retry_after.unwrap_or(0) as u64));
-                        if delay <= Duration::from_secs(5)
-                            && Instant::now() + delay < overall_deadline
-                        {
-                            tokio::time::sleep(delay).await;
-                            processing_mark = Instant::now();
-                            retry_key = Some((key_idx, key, queue_retries + 1));
-                            continue;
+                        if let Some(delay) = pending_queue_retry_delay(
+                            queue_retries,
+                            base_backoff_ms,
+                            jitter_ms,
+                            retry_after,
+                            keep_retrying_pending,
+                        ) {
+                            if Instant::now() + delay < overall_deadline {
+                                tokio::time::sleep(delay).await;
+                                processing_mark = Instant::now();
+                                retry_key = Some((key_idx, key, queue_retries.saturating_add(1)));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1034,6 +1039,36 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         }
     }
     error_response(format, status, &msg, err_type, &headers)
+}
+
+fn is_pending_queue_rejection(status: u16, reason: &str) -> bool {
+    status == 429
+        && reason
+            .get(..PENDING_QUEUE_MESSAGE.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PENDING_QUEUE_MESSAGE))
+}
+
+fn pending_queue_retry_delay(
+    queue_retries: u32,
+    base_backoff_ms: u64,
+    jitter_ms: u64,
+    retry_after_s: Option<i64>,
+    keep_retrying: bool,
+) -> Option<Duration> {
+    if !keep_retrying && queue_retries >= PENDING_QUEUE_RETRIES {
+        return None;
+    }
+    let shift = queue_retries.min(3);
+    let backoff_ms = base_backoff_ms
+        .clamp(500, 1_000)
+        .saturating_mul(1u64 << shift)
+        .min(PENDING_QUEUE_MAX_BACKOFF_MS);
+    let delay = Duration::from_millis(backoff_ms.saturating_add(jitter_ms))
+        .max(Duration::from_secs(retry_after_s.unwrap_or(0).max(0) as u64));
+    if !keep_retrying && delay > Duration::from_secs(PENDING_QUEUE_MAX_DELAY_SECS) {
+        return None;
+    }
+    Some(delay)
 }
 
 fn upstream_retry_after(headers: &HeaderMap) -> Option<i64> {
@@ -1201,4 +1236,60 @@ where
         );
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_queue_rejection_matches_only_429_prefix() {
+        assert!(is_pending_queue_rejection(
+            429,
+            "Too many pending requests, please retry later"
+        ));
+        assert!(is_pending_queue_rejection(429, "too many pending requests"));
+        assert!(!is_pending_queue_rejection(
+            429,
+            "Requests per minute exceeded"
+        ));
+        assert!(!is_pending_queue_rejection(
+            500,
+            "Too many pending requests, please retry later"
+        ));
+    }
+
+    #[test]
+    fn pending_queue_retry_delay_respects_mode_and_caps_backoff() {
+        assert_eq!(
+            pending_queue_retry_delay(0, 200, 50, None, false),
+            Some(Duration::from_millis(550))
+        );
+        assert_eq!(
+            pending_queue_retry_delay(1, 200, 50, None, false),
+            Some(Duration::from_millis(1_050))
+        );
+        assert_eq!(pending_queue_retry_delay(2, 200, 50, None, false), None);
+        assert_eq!(
+            pending_queue_retry_delay(0, 200, 50, Some(1), false),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            pending_queue_retry_delay(0, 200, 50, Some(120), false),
+            None
+        );
+
+        assert_eq!(
+            pending_queue_retry_delay(2, 200, 50, None, true),
+            Some(Duration::from_millis(2_050))
+        );
+        assert_eq!(
+            pending_queue_retry_delay(50, 200, 50, None, true),
+            Some(Duration::from_millis(2_050))
+        );
+        assert_eq!(
+            pending_queue_retry_delay(5, 200, 50, Some(10), true),
+            Some(Duration::from_secs(10))
+        );
+    }
 }

@@ -329,6 +329,14 @@ pub fn parse_settings_rows(rows: &[sqlx::sqlite::SqliteRow]) -> Settings {
             .get("retry_base_backoff_ms")
             .and_then(|v| v.parse().ok())
             .unwrap_or(def.retry_base_backoff_ms),
+        keep_retrying_pending_requests: map
+            .get("keep_retrying_pending_requests")
+            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => None,
+            })
+            .unwrap_or(def.keep_retrying_pending_requests),
         config_version: map
             .get("config_version")
             .and_then(|v| v.parse().ok())

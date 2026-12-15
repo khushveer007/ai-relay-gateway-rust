@@ -388,6 +388,7 @@ pub struct Settings {
     pub stream_idle_timeout_ms: i64,
     pub retry_budget_percent: i64,
     pub retry_base_backoff_ms: i64,
+    pub keep_retrying_pending_requests: bool,
     pub config_version: i64,
 }
 
@@ -403,6 +404,7 @@ impl Default for Settings {
             stream_idle_timeout_ms: 90_000,
             retry_budget_percent: 25,
             retry_base_backoff_ms: 200,
+            keep_retrying_pending_requests: false,
             config_version: 1,
         }
     }

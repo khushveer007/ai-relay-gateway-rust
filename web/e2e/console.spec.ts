@@ -400,24 +400,43 @@ test.describe('workflows', () => {
     await signIn(page);
     await page.goto('/#/settings');
     const field = page.getByLabel('Maximum failover attempts');
+    const toggle = page.getByRole('checkbox', { name: 'Keep retrying pending requests' });
     const original = Number(await field.inputValue());
     const next = original >= 40 ? 39 : original + 1;
     const initial = await adminRead<SettingsDTO>(page, '/settings');
+    if (initial.keep_retrying_pending_requests) {
+      await expect(toggle).toBeChecked();
+    } else {
+      await expect(toggle).not.toBeChecked();
+    }
     await field.fill('41');
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect(field).toHaveAttribute('aria-invalid', 'true');
     await field.fill(String(next));
+    await page.getByText('Keep retrying pending requests', { exact: true }).click();
     await page.route('**/api/admin/settings', (route) => route.fulfill({
       status: 500, contentType: 'application/json', body: '{"error":"controlled save rejection"}',
     }), { times: 1 });
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect(page.getByRole('alert').filter({ hasText: "Couldn't save settings." })).toBeVisible();
     await expect(field).toHaveValue(String(next));
+    if (initial.keep_retrying_pending_requests) {
+      await expect(toggle).not.toBeChecked();
+    } else {
+      await expect(toggle).toBeChecked();
+    }
     await page.getByRole('button', { name: 'Save settings' }).click();
     await expect(page.getByRole('main').getByRole('status').filter({ hasText: 'Settings saved' })).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('Maximum failover attempts')).toHaveValue(String(next));
+    const reloadedToggle = page.getByRole('checkbox', { name: 'Keep retrying pending requests' });
+    if (initial.keep_retrying_pending_requests) {
+      await expect(reloadedToggle).not.toBeChecked();
+    } else {
+      await expect(reloadedToggle).toBeChecked();
+    }
     const saved = await adminRead<SettingsDTO>(page, '/settings');
+    expect(saved.keep_retrying_pending_requests).toBe(!initial.keep_retrying_pending_requests);
     expect(saved.config_version).toBeGreaterThan(initial.config_version);
     await expect(page.getByText('settings.update', { exact: true }).first()).toBeVisible();
   });

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Alert, Button, Card, Chip, Description, FieldError, Form, Input, Label, TextField } from '@heroui/react';
+import { Alert, Button, Card, Checkbox, Chip, Description, FieldError, Form, Input, Label, TextField } from '@heroui/react';
 import { ConsoleDataRegion, ConsoleFeedback, ConsolePageHeader } from '@/components/console-ui';
 import type { ConsoleTableColumn } from '@/components/console-ui';
 import { api, type AuditLogDTO, type SettingsDTO } from '@/lib/api';
 import { fmtDateTime } from '@/lib/format';
 
-type SettingKey = Exclude<keyof SettingsDTO, 'config_version'>;
+type SettingKey = Exclude<keyof SettingsDTO, 'config_version' | 'keep_retrying_pending_requests'>;
+type SettingChanges = Partial<Omit<SettingsDTO, 'config_version'>>;
 type FieldText = Partial<Record<SettingKey, string>>;
 type ReadStatus = 'loading' | 'ready' | 'error';
 type SaveStatus = 'idle' | 'invalid' | 'saving' | 'saved' | 'error';
@@ -79,6 +80,7 @@ export function SettingsPage() {
   const [audits, setAudits] = useState<AuditLogDTO[] | null>(null);
   const [auditStatus, setAuditStatus] = useState<ReadStatus>('loading');
   const [draft, setDraft] = useState<FieldText>({});
+  const [keepRetryingPendingDraft, setKeepRetryingPendingDraft] = useState<boolean | undefined>(undefined);
   const [errors, setErrors] = useState<FieldText>({});
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const settingsRequest = useRef<AbortController | null>(null);
@@ -133,12 +135,17 @@ export function SettingsPage() {
     if (saveStatus === 'invalid' || saveStatus === 'saved') setSaveStatus('idle');
   };
 
+  const editKeepRetryingPending = (value: boolean) => {
+    setKeepRetryingPendingDraft(settings && value === settings.keep_retrying_pending_requests ? undefined : value);
+    if (saveStatus === 'invalid' || saveStatus === 'saved') setSaveStatus('idle');
+  };
+
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!settings || settingsStatus === 'loading' || pendingSave.current) return;
 
     const form = event.currentTarget;
-    const changes: Partial<Record<SettingKey, number>> = {};
+    const changes: SettingChanges = {};
     const nextErrors: FieldText = {};
     let firstInvalid: SettingKey | undefined;
     for (const field of fields) {
@@ -160,6 +167,9 @@ export function SettingsPage() {
         changes[field.key] = value;
       }
     }
+    if (keepRetryingPendingDraft !== undefined && keepRetryingPendingDraft !== settings.keep_retrying_pending_requests) {
+      changes.keep_retrying_pending_requests = keepRetryingPendingDraft;
+    }
 
     setErrors(nextErrors);
     if (firstInvalid) {
@@ -176,6 +186,7 @@ export function SettingsPage() {
       await api.put('/settings', changes);
       if (!active.current) return;
       setDraft({});
+      setKeepRetryingPendingDraft(undefined);
       setSaveStatus('saved');
       void readAudit();
       await readSettings();
@@ -189,6 +200,8 @@ export function SettingsPage() {
   const saving = saveStatus === 'saving';
   const settingsBusy = settingsStatus === 'loading';
   const readbackFailed = settingsStatus === 'error' && settings !== null;
+  const hasDraftChanges = Object.keys(draft).length > 0
+    || (keepRetryingPendingDraft !== undefined && settings !== null && keepRetryingPendingDraft !== settings.keep_retrying_pending_requests);
 
   return (
     <div className="min-w-0">
@@ -239,9 +252,28 @@ export function SettingsPage() {
                         </TextField>
                       ))}
                     </div>
+                    {group.label === 'Retries' ? (
+                      <div className="mt-4">
+                        <Checkbox
+                          className="min-h-11 items-start"
+                          name="keep_retrying_pending_requests"
+                          isSelected={keepRetryingPendingDraft ?? settings.keep_retrying_pending_requests}
+                          onChange={editKeepRetryingPending}
+                          isDisabled={saving || settingsBusy}
+                        >
+                          <Checkbox.Control className="mt-0.5"><Checkbox.Indicator /></Checkbox.Control>
+                          <Checkbox.Content>
+                            <Label>Keep retrying pending requests</Label>
+                            <Description className="text-foreground/80">
+                              Keep retrying HTTP 429 &ldquo;Too many pending requests&rdquo; responses on the same key with no cooldown until the overall request deadline instead of stopping after two retries.
+                            </Description>
+                          </Checkbox.Content>
+                        </Checkbox>
+                      </div>
+                    ) : null}
                   </fieldset>
                 ))}
-                <Button type="submit" className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={settingsBusy || saving || Object.keys(draft).length === 0} isPending={saving}>
+                <Button type="submit" className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={settingsBusy || saving || !hasDraftChanges} isPending={saving}>
                   {saving ? 'Saving settings…' : 'Save settings'}
                 </Button>
               </Form>

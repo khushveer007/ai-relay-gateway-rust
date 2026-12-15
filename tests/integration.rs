@@ -720,6 +720,215 @@ async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
 }
 
 #[tokio::test]
+async fn test_keep_retrying_pending_requests_setting_and_deadline() {
+    let h = TestHarness::new(true).await;
+
+    let login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": h.admin_password }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(login.into_body(), 8_192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+
+    let get_settings = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/api/admin/settings")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_settings.status(), StatusCode::OK);
+    let initial_settings: Value = serde_json::from_slice(
+        &axum::body::to_bytes(get_settings.into_body(), 8_192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        initial_settings["keep_retrying_pending_requests"],
+        json!(false)
+    );
+
+    let put_settings = h
+        .app
+        .clone()
+        .oneshot(
+            Request::put("/api/admin/settings")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "keep_retrying_pending_requests": true,
+                        "max_attempts": 2,
+                        "request_timeout_ms": 15_000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_settings.status(), StatusCode::OK);
+    assert!(
+        h.state
+            .runtime
+            .config
+            .load()
+            .settings
+            .keep_retrying_pending_requests
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = server_hits.clone();
+            async move {
+                let hit = hits.fetch_add(1, Ordering::SeqCst);
+                if hit == 4 || hit >= 100 {
+                    return (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                    )
+                        .into_response();
+                }
+                let mut res = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": {"message": "Too many pending requests, please retry later"}})),
+                )
+                    .into_response();
+                if hit == 5 {
+                    res.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static("120"));
+                }
+                res
+            }
+        }),
+    ))
+    .await;
+
+    let pid = h
+        .add_provider(
+            "queue-unlimited",
+            &url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-test"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[pid]).await;
+    let gk = h.add_gateway_key("queue-unlimited-test", None).await;
+    let key = h.state.runtime.config.load().keys_by_provider[&pid][0].clone();
+    let send = || {
+        h.app.clone().oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-4o","input":"test","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+    };
+
+    // Succeeds on attempt 5 (exceeding both max_attempts=2 and default 2 queue retries).
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-gateway-attempts"], "5");
+    assert_eq!(
+        h.state.runtime.key_runtime(&key).health().status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+    let body = axum::body::to_bytes(res.into_body(), 1_024).await.unwrap();
+    assert!(std::str::from_utf8(&body)
+        .unwrap()
+        .contains("response.created"));
+
+    // Retry-After exceeding the remaining deadline returns immediately without cooling down the key.
+    let started = std::time::Instant::now();
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["x-gateway-attempts"], "1");
+    assert_eq!(res.headers()["retry-after"], "120");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        h.state.runtime.key_runtime(&key).health().status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+
+    // Lower deadline to 6s and verify retries keep going past 3 attempts until the deadline bounds them.
+    let put_deadline = h
+        .app
+        .clone()
+        .oneshot(
+            Request::put("/api/admin/settings")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "request_timeout_ms": 6_000 }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_deadline.status(), StatusCode::OK);
+
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let deadline_attempts: usize = res.headers()["x-gateway-attempts"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(deadline_attempts >= 4);
+    assert_eq!(
+        h.state.runtime.key_runtime(&key).health().status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+
+    // Key stayed active so the next request succeeds immediately once upstream admits it.
+    hits.store(100, Ordering::SeqCst);
+    let resumed = send().await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert_eq!(resumed.headers()["x-gateway-attempts"], "1");
+}
+
+#[tokio::test]
 async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
     let h = TestHarness::new(true).await;
 

@@ -57,6 +57,7 @@ struct UpdateSettingsBody {
     stream_idle_timeout_ms: Option<i64>,
     retry_budget_percent: Option<i64>,
     retry_base_backoff_ms: Option<i64>,
+    keep_retrying_pending_requests: Option<bool>,
 }
 
 async fn update_settings(
@@ -129,6 +130,12 @@ async fn update_settings(
             body.retry_base_backoff_ms
                 .unwrap_or(cur.retry_base_backoff_ms)
                 .clamp(20, 5_000)
+                .to_string(),
+        ),
+        (
+            "keep_retrying_pending_requests",
+            body.keep_retrying_pending_requests
+                .unwrap_or(cur.keep_retrying_pending_requests)
                 .to_string(),
         ),
     ];

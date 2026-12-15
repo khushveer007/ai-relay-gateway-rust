@@ -120,6 +120,7 @@ export interface SettingsDTO {
   stream_idle_timeout_ms: number;
   retry_budget_percent: number;
   retry_base_backoff_ms: number;
+  keep_retrying_pending_requests: boolean;
   config_version: number;
 }
 
