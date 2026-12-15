@@ -617,6 +617,109 @@ async fn test_key_rotation_failover_and_client_error_no_retry() {
 }
 
 #[tokio::test]
+async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
+    let h = TestHarness::new(true).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = server_hits.clone();
+            async move {
+                let (message, retry_after) = match hits.fetch_add(1, Ordering::SeqCst) {
+                    2 | 6 | 8 => {
+                        return (
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                        )
+                            .into_response();
+                    }
+                    7 => ("Too many pending requests, please retry later", Some("120")),
+                    9 => ("Requests per minute exceeded", Some("120")),
+                    0 => ("Too many pending requests, please retry later", Some("1")),
+                    _ => ("Too many pending requests, please retry later", None),
+                };
+                let mut res = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error": {"message": message}})),
+                )
+                    .into_response();
+                if let Some(seconds) = retry_after {
+                    res.headers_mut()
+                        .insert("retry-after", HeaderValue::from_static(seconds));
+                }
+                res
+            }
+        }),
+    ))
+    .await;
+    let pid = h
+        .add_provider(
+            "queue",
+            &url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-test"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[pid]).await;
+    let gk = h.add_gateway_key("queue-test", None).await;
+    let key = h.state.runtime.config.load().keys_by_provider[&pid][0].clone();
+    let send = || {
+        h.app.clone().oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-4o","input":"test","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+    };
+
+    let started = std::time::Instant::now();
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-gateway-attempts"], "3");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let body = axum::body::to_bytes(res.into_body(), 1_024).await.unwrap();
+    assert!(std::str::from_utf8(&body)
+        .unwrap()
+        .contains("response.created"));
+
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["x-gateway-attempts"], "3");
+    assert!(!res.headers().contains_key("retry-after"));
+    assert_eq!(
+        h.state.runtime.key_runtime(&key).health().status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+    let resumed = send().await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert_eq!(resumed.headers()["x-gateway-attempts"], "1");
+    drop(resumed);
+
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["x-gateway-attempts"], "1");
+    assert_eq!(res.headers()["retry-after"], "120");
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+
+    let res = send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["retry-after"], "120");
+    let cooldown = send().await.unwrap();
+    assert_eq!(cooldown.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cooldown.headers()["x-gateway-attempts"], "0");
+    assert!(cooldown.headers().contains_key("retry-after"));
+    assert_eq!(hits.load(Ordering::SeqCst), 10);
+}
+
+#[tokio::test]
 async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
     let h = TestHarness::new(true).await;
 

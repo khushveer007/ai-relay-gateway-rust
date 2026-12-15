@@ -19,7 +19,7 @@ use crate::db::models::{
     RequestLogEntry, WireFormat,
 };
 use crate::db::ConfigSnapshot;
-use crate::domain::error_rules::{classify, Classification};
+use crate::domain::error_rules::{classify, parse_retry_after, Classification};
 use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, PriceIndex, PriceResolution, TokenUsage};
 use crate::domain::routing::{candidate_providers, resolve_route};
@@ -34,6 +34,8 @@ use crate::security::validate_upstream_url;
 use crate::state::AppState;
 
 const HARD_ATTEMPT_CAP: usize = 40;
+const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
+const PENDING_QUEUE_RETRIES: u32 = 2;
 
 struct FailureInfo {
     status: u16,
@@ -361,7 +363,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let mut processing_mark = body_ready_instant;
     let candidate_count = candidates.len();
 
-    'providers: for (provider_idx, provider) in candidates.into_iter().enumerate() {
+    'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
         let has_more_providers = provider_idx + 1 < candidate_count;
         if Instant::now() >= overall_deadline {
             break 'providers;
@@ -436,16 +438,16 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         }
 
         let key_count = ordered_keys.len();
-        for (key_idx, key) in ordered_keys.into_iter().enumerate() {
+        let mut keys = ordered_keys
+            .into_iter()
+            .enumerate()
+            .map(|(idx, key)| (idx, key, 0));
+        let mut retry_key = None;
+        while let Some((key_idx, key, queue_retries)) = retry_key.take().or_else(|| keys.next()) {
             let has_more_keys = key_idx + 1 < key_count;
             if attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
                 break 'providers;
             }
-            if !attempts.is_empty() && !state.runtime.retry_budget.try_consume_retry() {
-                retry_budget_exhausted = true;
-                break 'providers;
-            }
-
             let kr = state.runtime.key_runtime(&key);
             if !kr.is_usable(now_ms()) {
                 continue;
@@ -496,6 +498,14 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     continue;
                 }
             };
+
+            if !attempts.is_empty() && !state.runtime.retry_budget.try_consume_retry() {
+                if queue_retries > 0 {
+                    continue;
+                }
+                retry_budget_exhausted = true;
+                break 'providers;
+            }
 
             let upstream_headers = build_upstream_headers(
                 &incoming_headers,
@@ -860,6 +870,32 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     *res.headers_mut() = client_headers;
                     return res;
                 }
+                ErrorAction::RateLimited
+                    if fail_status == 429
+                        && reason
+                            .get(..PENDING_QUEUE_MESSAGE.len())
+                            .is_some_and(|prefix| {
+                                prefix.eq_ignore_ascii_case(PENDING_QUEUE_MESSAGE)
+                            }) =>
+                {
+                    // The provider rejected admission to its queue. The key remains usable.
+                    let retry_after = failure.headers.as_ref().and_then(upstream_retry_after);
+                    last_failure = Some(failure);
+                    if queue_retries < PENDING_QUEUE_RETRIES && attempts.len() < max_attempts {
+                        let jitter_ms = rand::thread_rng().gen_range(0..=250);
+                        let backoff_ms = base_backoff_ms.clamp(500, 1_000) * (1 << queue_retries);
+                        let delay = Duration::from_millis(backoff_ms + jitter_ms)
+                            .max(Duration::from_secs(retry_after.unwrap_or(0) as u64));
+                        if delay <= Duration::from_secs(5)
+                            && Instant::now() + delay < overall_deadline
+                        {
+                            tokio::time::sleep(delay).await;
+                            processing_mark = Instant::now();
+                            retry_key = Some((key_idx, key, queue_retries + 1));
+                            continue;
+                        }
+                    }
+                }
                 ErrorAction::Exhausted | ErrorAction::InvalidKey | ErrorAction::RateLimited => {
                     if let Some(patch) = patch_for_action(
                         provider,
@@ -880,12 +916,6 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         });
                     }
                     last_failure = Some(failure);
-                    if attempts.len() < max_attempts && (has_more_keys || has_more_providers) {
-                        apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline)
-                            .await;
-                    }
-                    processing_mark = Instant::now();
-                    continue; // try next key of same provider
                 }
                 ErrorAction::UpstreamError => {
                     if let Some(cp) = circuit_permit.take() {
@@ -905,12 +935,16 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     continue 'providers; // provider unhealthy -> try next provider
                 }
             }
+            if attempts.len() < max_attempts && (has_more_keys || has_more_providers) {
+                apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline).await;
+            }
+            processing_mark = Instant::now();
         }
     }
 
     // All candidate providers/keys failed or were unavailable.
     let summary = if attempts.is_empty() {
-        if circuit_skipped > 0 {
+        if circuit_skipped == candidate_count {
             "all providers temporarily isolated by circuit breaker".to_string()
         } else {
             "no usable keys (all exhausted, invalid, disabled, cooling down, or at concurrency limit)".to_string()
@@ -923,9 +957,29 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             .join(", ")
     };
 
+    let now = now_ms();
+    let cooling_until = if attempts.is_empty() {
+        candidates
+            .iter()
+            .filter_map(|provider| config.keys_by_provider.get(&provider.id))
+            .flatten()
+            .filter_map(|key| {
+                let health = state.runtime.key_runtime(key).health();
+                health
+                    .cooldown_until
+                    .filter(|&until| health.status == KeyStatus::RateLimited && until > now)
+            })
+            .min()
+    } else {
+        None
+    };
     let actions: HashSet<&str> = attempts.iter().map(|a| a.action.as_str()).collect();
     let (status, err_type) = if retry_budget_exhausted {
         (503, "retry_budget_exhausted")
+    } else if attempts.is_empty() && circuit_skipped == candidate_count {
+        (503, "circuit_open")
+    } else if cooling_until.is_some() {
+        (429, "rate_limit_error")
     } else if attempts.is_empty() && circuit_skipped > 0 {
         (503, "circuit_open")
     } else if attempts.is_empty()
@@ -961,16 +1015,30 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let attempt_count = log.attempts.len().to_string();
     state.enqueue_log(log);
 
-    error_response(
-        format,
-        status,
-        &msg,
-        err_type,
-        &[
-            ("x-gateway-attempts", attempt_count),
-            ("x-request-id", request_id),
-        ],
-    )
+    let mut headers = vec![
+        ("x-gateway-attempts", attempt_count),
+        ("x-request-id", request_id),
+    ];
+    if status == 429 {
+        let retry_after = cooling_until
+            .map(|until| (until - now + 999) / 1_000)
+            .or_else(|| {
+                let failure = last_failure.as_ref()?;
+                if failure.cls.action != ErrorAction::RateLimited {
+                    return None;
+                }
+                upstream_retry_after(failure.headers.as_ref()?)
+            });
+        if let Some(seconds) = retry_after {
+            headers.push(("retry-after", seconds.to_string()));
+        }
+    }
+    error_response(format, status, &msg, err_type, &headers)
+}
+
+fn upstream_retry_after(headers: &HeaderMap) -> Option<i64> {
+    let value = headers.get("retry-after")?.to_str().ok()?;
+    parse_retry_after(Some(value), chrono::Utc::now().timestamp())
 }
 
 async fn apply_jittered_backoff(attempt_num: usize, base_ms: u64, deadline: Instant) {

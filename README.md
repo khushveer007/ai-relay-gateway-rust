@@ -223,6 +223,8 @@ Every failed upstream request—and every HTTP `200` JSON or SSE stream containi
 | `UPSTREAM_ERROR` | Key is **not** penalized; increments provider circuit breaker | Skips remaining keys on this relay and fails over to the **next provider** |
 | `CLIENT_ERROR` | Key is **not** penalized | Returns the upstream `4xx` response directly to client (**never retried**) |
 
+An upstream HTTP `429` classified as `RATE_LIMITED` with the message “Too many pending requests” leaves the key active. The relay tries the same key up to twice more before sending any response to the client, subject to the request deadline and retry budget. It uses a short backoff and returns longer upstream `Retry-After` hints to the client. Requests blocked by other rate-limit cooldowns receive HTTP `429` with the remaining wait.
+
 ---
 
 ## 🛠 CLI Utilities & Cloudflare D1 Migration
