@@ -363,6 +363,155 @@ async fn test_routing_precedence_and_unknown_field_preservation() {
 }
 
 #[tokio::test]
+async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
+    let h = TestHarness::new(true).await;
+    let first_models = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let second_models = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let make_echo = |tag: &'static str, models: Arc<tokio::sync::Mutex<Vec<String>>>| {
+        Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let models = models.clone();
+                async move {
+                    models
+                        .lock()
+                        .await
+                        .push(body["model"].as_str().unwrap_or_default().to_string());
+                    Json(json!({"provider_tag": tag, "model": body["model"]}))
+                }
+            }),
+        )
+    };
+    let first_url = spawn_mock_server(make_echo("first", first_models.clone())).await;
+    let second_url = spawn_mock_server(make_echo("second", second_models.clone())).await;
+    let first_provider = h
+        .add_provider(
+            "model-first",
+            &first_url,
+            &["openai-chat"],
+            "sequential",
+            &["sk-first"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    let second_provider = h
+        .add_provider(
+            "model-second",
+            &second_url,
+            &["openai-chat"],
+            "sequential",
+            &["sk-second"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[first_provider]).await;
+    let gateway_key = h.add_gateway_key("model-map", None).await;
+    let model_map = json!({
+        "gpt-6-luna": {"provider_id": first_provider, "model": "gpt-6.1-sol"},
+        "gpt-6.2-sol": {"provider_id": first_provider, "model": "gpt-6.1-sol"},
+        "gpt-6.3-astra": {"provider_id": second_provider, "model": "gpt-6.3-astra"},
+        "gpt-6-legacy-*": {"provider_id": first_provider, "model": "gpt-6.1-sol"}
+    });
+    sqlx::query("UPDATE gateway_keys SET model_map = ? WHERE key_hash = ?")
+        .bind(model_map.to_string())
+        .bind(sha256_hex(&gateway_key))
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    for (client_model, expected_provider, expected_model) in [
+        ("gpt-6-luna", "first", "gpt-6.1-sol"),
+        ("gpt-6.2-sol", "first", "gpt-6.1-sol"),
+        ("gpt-6.3-astra", "second", "gpt-6.3-astra"),
+        ("gpt-6-legacy-preview", "first", "gpt-6.1-sol"),
+    ] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"model": client_model}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["provider_tag"], expected_provider);
+        assert_eq!(body["model"], expected_model);
+    }
+
+    assert_eq!(
+        *first_models.lock().await,
+        vec!["gpt-6.1-sol", "gpt-6.1-sol", "gpt-6.1-sol"]
+    );
+    assert_eq!(*second_models.lock().await, vec!["gpt-6.3-astra"]);
+
+    let models = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/v1/models")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(models.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let exposed: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .collect();
+    assert!(exposed.contains(&"gpt-6-luna"));
+    assert!(exposed.contains(&"gpt-6.3-astra"));
+
+    let backup = export_config_bundle(&h.state.db).await.unwrap();
+    assert_eq!(
+        backup.gateway_keys[0].model_map["gpt-6.3-astra"].provider_name,
+        "model-second"
+    );
+    restore_config_bundle(&h.state.db, &backup, true)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+    let restored = h
+        .state
+        .runtime
+        .config
+        .load()
+        .gateway_keys_by_hash
+        .get(&sha256_hex(&gateway_key))
+        .unwrap()
+        .model_map["gpt-6.3-astra"]
+        .provider_id;
+    assert_eq!(
+        h.state.runtime.config.load().providers[&restored].name,
+        "model-second"
+    );
+}
+
+#[tokio::test]
 async fn test_image_generation_and_multipart_edit_forwarding() {
     let h = TestHarness::new(true).await;
     let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
@@ -1423,6 +1572,67 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
+    let provider_id: i64 =
+        sqlx::query_scalar("SELECT id FROM providers WHERE name = 'openai-prod'")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+
+    let gateway_key_response = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/gateway-keys")
+                .header(COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "mapped-key",
+                        "model_map": {
+                            "gpt-6-luna": {"provider_id": provider_id, "model": "gpt-6.1-sol"}
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway_key_response.status(), StatusCode::CREATED);
+    let gateway_key_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(gateway_key_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let gateway_key_id = gateway_key_body["id"].as_i64().unwrap();
+
+    let update_without_model_map = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/admin/gateway-keys/{gateway_key_id}"))
+                .header(COOKIE, &cookie_pair)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name": "mapped-key"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_without_model_map.status(), StatusCode::OK);
+    let saved_map: String = sqlx::query_scalar("SELECT model_map FROM gateway_keys WHERE id = ?")
+        .bind(gateway_key_id)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    let saved_map: Value = serde_json::from_str(&saved_map).unwrap();
+    assert_eq!(saved_map["gpt-6-luna"]["provider_id"], provider_id);
 
     let test_rule = h
         .app

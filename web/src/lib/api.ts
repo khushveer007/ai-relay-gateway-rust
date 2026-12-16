@@ -103,6 +103,7 @@ export interface GatewayKeyDTO {
   name: string;
   key_prefix: string;
   route_id: number | null;
+  model_map: Record<string, { provider_id: number; model: string }>;
   rpm_limit: number | null;
   max_concurrency: number | null;
   enabled: boolean;

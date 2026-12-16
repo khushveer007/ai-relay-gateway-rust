@@ -174,6 +174,7 @@ fn bench_routing_and_selection(c: &mut Criterion) {
         key_hash: "h".into(),
         key_prefix: "sk-gw-1".into(),
         route_id: None,
+        model_map: Default::default(),
         rpm_limit: None,
         max_concurrency: None,
         enabled: true,

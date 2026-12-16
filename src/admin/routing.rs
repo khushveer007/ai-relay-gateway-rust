@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::admin::{extract_client_ip, AdminError, AdminResult};
 use crate::crypto::{generate_gateway_key, sha256_hex};
-use crate::db::models::{ErrorAction, RuleOrigin};
+use crate::db::models::{ErrorAction, GatewayModelTarget, RuleOrigin};
 use crate::db::{bump_config_version, parse_gateway_key_row, parse_rule_row, record_audit};
 use crate::domain::error_rules::{classify, compile_rule_regex, validate_status_codes};
 use crate::state::AppState;
@@ -454,6 +454,7 @@ async fn list_gateway_keys(State(state): State<AppState>) -> AdminResult<impl In
 struct CreateGatewayKeyBody {
     name: String,
     route_id: Option<i64>,
+    model_map: Option<std::collections::BTreeMap<String, GatewayModelTarget>>,
     rpm_limit: Option<i64>,
     max_concurrency: Option<i64>,
 }
@@ -472,18 +473,21 @@ async fn create_gateway_key(
     let key_hash = sha256_hex(&key);
     let key_prefix: String = key.chars().take(12).collect();
     let route_id = body.route_id.filter(|&id| id > 0);
+    let model_map = validate_gateway_model_map(body.model_map.unwrap_or_default())?;
+    validate_gateway_model_providers(&state.db, &model_map).await?;
     let rpm_limit = body.rpm_limit.filter(|&v| v > 0);
     let max_concurrency = body.max_concurrency.filter(|&v| v > 0);
 
     let mut tx = state.db.begin().await?;
     let res = sqlx::query(
-        "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, rpm_limit, max_concurrency)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&key_hash)
     .bind(&key_prefix)
     .bind(route_id)
+    .bind(serde_json::to_string(&model_map).unwrap())
     .bind(rpm_limit)
     .bind(max_concurrency)
     .execute(&mut *tx)
@@ -510,6 +514,7 @@ async fn create_gateway_key(
 struct UpdateGatewayKeyBody {
     name: String,
     route_id: Option<i64>,
+    model_map: Option<std::collections::BTreeMap<String, GatewayModelTarget>>,
     rpm_limit: Option<i64>,
     max_concurrency: Option<i64>,
     enabled: Option<bool>,
@@ -527,16 +532,21 @@ async fn update_gateway_key(
         return Err(AdminError::bad("name is required (max 60 chars)"));
     }
     let route_id = body.route_id.filter(|&r| r > 0);
+    let model_map = body.model_map.map(validate_gateway_model_map).transpose()?;
+    if let Some(model_map) = &model_map {
+        validate_gateway_model_providers(&state.db, model_map).await?;
+    }
     let rpm_limit = body.rpm_limit.filter(|&v| v > 0);
     let max_concurrency = body.max_concurrency.filter(|&v| v > 0);
     let enabled = body.enabled.unwrap_or(true);
 
     let mut tx = state.db.begin().await?;
     sqlx::query(
-        "UPDATE gateway_keys SET name = ?, route_id = ?, rpm_limit = ?, max_concurrency = ?, enabled = ? WHERE id = ?",
+        "UPDATE gateway_keys SET name = ?, route_id = ?, model_map = COALESCE(?, model_map), rpm_limit = ?, max_concurrency = ?, enabled = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(route_id)
+    .bind(model_map.map(|map| serde_json::to_string(&map).unwrap()))
     .bind(rpm_limit)
     .bind(max_concurrency)
     .bind(if enabled { 1i64 } else { 0i64 })
@@ -558,6 +568,64 @@ async fn update_gateway_key(
     )
     .await;
     Ok(Json(json!({ "ok": true })))
+}
+
+fn validate_gateway_model_map(
+    model_map: std::collections::BTreeMap<String, GatewayModelTarget>,
+) -> AdminResult<std::collections::BTreeMap<String, GatewayModelTarget>> {
+    let mut validated = std::collections::BTreeMap::new();
+    for (pattern, target) in model_map {
+        let pattern = pattern.trim().to_string();
+        let model = target.model.trim().to_string();
+        if pattern.is_empty() || pattern.len() > 200 || model.is_empty() || model.len() > 200 {
+            return Err(AdminError::bad(
+                "model patterns and upstream model names must be 1–200 characters",
+            ));
+        }
+        if target.provider_id <= 0 {
+            return Err(AdminError::bad(
+                "model mapping provider_id must be positive",
+            ));
+        }
+        if validated
+            .insert(
+                pattern,
+                GatewayModelTarget {
+                    provider_id: target.provider_id,
+                    model,
+                },
+            )
+            .is_some()
+        {
+            return Err(AdminError::bad("model mapping patterns must be unique"));
+        }
+        if validated.len() > 128 {
+            return Err(AdminError::bad(
+                "a gateway key can have at most 128 model mappings",
+            ));
+        }
+    }
+    Ok(validated)
+}
+
+async fn validate_gateway_model_providers(
+    pool: &sqlx::SqlitePool,
+    model_map: &std::collections::BTreeMap<String, GatewayModelTarget>,
+) -> AdminResult<()> {
+    let ids: std::collections::HashSet<i64> = sqlx::query_scalar("SELECT id FROM providers")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    if model_map
+        .values()
+        .any(|target| !ids.contains(&target.provider_id))
+    {
+        return Err(AdminError::bad(
+            "model mapping references an unknown provider",
+        ));
+    }
+    Ok(())
 }
 
 async fn delete_gateway_key(

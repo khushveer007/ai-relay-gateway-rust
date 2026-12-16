@@ -22,7 +22,9 @@ use crate::db::ConfigSnapshot;
 use crate::domain::error_rules::{classify, parse_retry_after, Classification};
 use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, PriceIndex, PriceResolution, TokenUsage};
-use crate::domain::routing::{candidate_providers, resolve_route};
+use crate::domain::routing::{
+    candidate_providers, mapped_provider, resolve_gateway_model, resolve_route,
+};
 use crate::domain::runtime::{patch_for_action, KeyPermit};
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format,
@@ -132,6 +134,19 @@ pub async fn handle_models(State(state): State<AppState>, req: Request<Body>) ->
 
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
+    for (model, target) in &gk.model_map {
+        if model.contains('*') || model.contains('?') {
+            continue;
+        }
+        if let Some(provider) = config
+            .providers
+            .get(&target.provider_id)
+            .filter(|p| p.enabled)
+        {
+            seen.insert(model.clone(), provider.name.clone());
+            order.push(model.clone());
+        }
+    }
     for route in routes {
         for pid in &route.provider_ids {
             let Some(p) = config.providers.get(pid) else {
@@ -316,7 +331,11 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     };
     log.model = model.clone();
 
-    let Some(route) = resolve_route(&config, &gk, model.as_deref()) else {
+    let mapped_target = model
+        .as_deref()
+        .and_then(|model| resolve_gateway_model(&gk, model));
+    let route = resolve_route(&config, &gk, model.as_deref());
+    if route.is_none() && mapped_target.is_none() {
         log.status = 503;
         log.error = Some("no route configured".to_string());
         log.latency_ms = started_instant.elapsed().as_millis() as i64;
@@ -328,20 +347,36 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             "api_error",
             &[],
         );
-    };
-    log.route_id = Some(route.id);
+    }
+    log.route_id = route.map(|route| route.id);
 
-    let candidates = candidate_providers(&config, route, format, model.as_deref());
+    let candidates = if let Some(target) = mapped_target {
+        mapped_provider(&config, target, format)
+            .into_iter()
+            .collect()
+    } else {
+        route
+            .map(|route| candidate_providers(&config, route, format, model.as_deref()))
+            .unwrap_or_default()
+    };
     if candidates.is_empty() {
-        let msg = format!(
-            "No enabled provider on route \"{}\" supports format \"{}\"{}.",
-            route.name,
-            format.as_str(),
-            model
-                .as_deref()
-                .map(|m| format!(" and model \"{m}\""))
-                .unwrap_or_default()
-        );
+        let msg = if mapped_target.is_some() {
+            format!(
+                "No enabled mapped provider supports format \"{}\" for model \"{}\".",
+                format.as_str(),
+                model.as_deref().unwrap_or_default()
+            )
+        } else {
+            format!(
+                "No enabled provider on route \"{}\" supports format \"{}\"{}.",
+                route.map(|route| route.name.as_str()).unwrap_or_default(),
+                format.as_str(),
+                model
+                    .as_deref()
+                    .map(|m| format!(" and model \"{m}\""))
+                    .unwrap_or_default()
+            )
+        };
         log.status = 503;
         log.error = Some(msg.clone());
         log.latency_ms = started_instant.elapsed().as_millis() as i64;
@@ -408,7 +443,11 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             format
         };
 
-        let upstream_model = model.as_deref().map(|m| map_model(provider, m));
+        let upstream_model = model.as_deref().map(|m| {
+            mapped_target
+                .map(|target| target.model.clone())
+                .unwrap_or_else(|| map_model(provider, m))
+        });
         let mapped_body: Option<Bytes> = raw_body.as_ref().map(|bytes| {
             if let Some(ref um) = upstream_model {
                 if model.as_deref() != Some(um.as_str()) {
@@ -992,7 +1031,11 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         .unwrap_or_default();
     let msg = format!(
         "[gateway] All providers on route \"{}\" failed ({}).{}",
-        route.name, summary, last_msg
+        route
+            .map(|route| route.name.as_str())
+            .unwrap_or("gateway key model mapping"),
+        summary,
+        last_msg
     );
 
     log.status = status;

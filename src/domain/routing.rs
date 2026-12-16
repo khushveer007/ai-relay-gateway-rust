@@ -1,4 +1,4 @@
-use crate::db::models::{GatewayKey, Provider, Route, WireFormat};
+use crate::db::models::{GatewayKey, GatewayModelTarget, Provider, Route, WireFormat};
 use crate::db::ConfigSnapshot;
 use crate::domain::model_map::{glob_match, supports_model};
 
@@ -43,6 +43,32 @@ pub fn candidate_providers<'a>(
         .filter_map(|pid| config.providers.get(pid))
         .filter(|p| p.enabled && supports_format(p, format) && supports_model(p, model))
         .collect()
+}
+
+pub fn resolve_gateway_model<'a>(
+    gateway_key: &'a GatewayKey,
+    model: &str,
+) -> Option<&'a GatewayModelTarget> {
+    gateway_key.model_map.get(model).or_else(|| {
+        gateway_key
+            .model_map
+            .iter()
+            .find(|(pattern, _)| {
+                (pattern.contains('*') || pattern.contains('?')) && glob_match(pattern, model)
+            })
+            .map(|(_, target)| target)
+    })
+}
+
+pub fn mapped_provider<'a>(
+    config: &'a ConfigSnapshot,
+    target: &GatewayModelTarget,
+    format: WireFormat,
+) -> Option<&'a Provider> {
+    config
+        .providers
+        .get(&target.provider_id)
+        .filter(|provider| provider.enabled && supports_format(provider, format))
 }
 
 fn supports_format(provider: &Provider, format: WireFormat) -> bool {
@@ -117,6 +143,7 @@ mod tests {
             key_hash: "h".into(),
             key_prefix: "sk-gw-1".into(),
             route_id: Some(3),
+            model_map: std::collections::BTreeMap::new(),
             rpm_limit: None,
             max_concurrency: None,
             enabled: true,
@@ -144,5 +171,49 @@ mod tests {
             resolve_route(&cfg, &auto_key, Some("gpt-4o")).unwrap().id,
             1
         );
+    }
+
+    #[test]
+    fn gateway_model_mapping_prefers_exact_name_then_matches_globs() {
+        let key = GatewayKey {
+            id: 1,
+            name: "mapped".into(),
+            key_hash: "h".into(),
+            key_prefix: "sk-gw-1".into(),
+            route_id: None,
+            model_map: std::collections::BTreeMap::from([
+                (
+                    "gpt-6-*".into(),
+                    GatewayModelTarget {
+                        provider_id: 1,
+                        model: "gpt-6.1-sol".into(),
+                    },
+                ),
+                (
+                    "gpt-6.3-astra".into(),
+                    GatewayModelTarget {
+                        provider_id: 2,
+                        model: "gpt-6.3-astra".into(),
+                    },
+                ),
+            ]),
+            rpm_limit: None,
+            max_concurrency: None,
+            enabled: true,
+            last_used_at: None,
+            created_at: 0,
+        };
+
+        assert_eq!(
+            resolve_gateway_model(&key, "gpt-6-luna").unwrap().model,
+            "gpt-6.1-sol"
+        );
+        assert_eq!(
+            resolve_gateway_model(&key, "gpt-6.3-astra")
+                .unwrap()
+                .provider_id,
+            2
+        );
+        assert!(resolve_gateway_model(&key, "gpt-5").is_none());
     }
 }

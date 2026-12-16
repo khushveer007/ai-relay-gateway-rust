@@ -272,12 +272,14 @@ pub fn parse_rule_row(r: &sqlx::sqlite::SqliteRow) -> ErrorRule {
 }
 
 pub fn parse_gateway_key_row(r: &sqlx::sqlite::SqliteRow) -> GatewayKey {
+    let model_map: String = r.get("model_map");
     GatewayKey {
         id: r.get("id"),
         name: r.get("name"),
         key_hash: r.get("key_hash"),
         key_prefix: r.get("key_prefix"),
         route_id: r.get("route_id"),
+        model_map: serde_json::from_str(&model_map).unwrap_or_default(),
         rpm_limit: r.get("rpm_limit"),
         max_concurrency: r.get("max_concurrency"),
         enabled: r.get::<i64, _>("enabled") == 1,
@@ -887,10 +889,18 @@ pub struct GatewayKeyBackup {
     pub key_hash: String,
     pub key_prefix: String,
     pub route_name: Option<String>,
+    #[serde(default)]
+    pub model_map: BTreeMap<String, GatewayModelTargetBackup>,
     pub rpm_limit: Option<i64>,
     pub max_concurrency: Option<i64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayModelTargetBackup {
+    pub provider_name: String,
+    pub model: String,
 }
 
 /// Export configuration (with encrypted keys intact — never plaintext secrets).
@@ -1000,6 +1010,24 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
             route_name: g
                 .route_id
                 .and_then(|rid| route_name_by_id.get(&rid).cloned()),
+            model_map: g
+                .model_map
+                .into_iter()
+                .filter_map(|(pattern, target)| {
+                    provider_name_by_id
+                        .get(&target.provider_id)
+                        .cloned()
+                        .map(|provider_name| {
+                            (
+                                pattern,
+                                GatewayModelTargetBackup {
+                                    provider_name,
+                                    model: target.model,
+                                },
+                            )
+                        })
+                })
+                .collect(),
             rpm_limit: g.rpm_limit,
             max_concurrency: g.max_concurrency,
             enabled: g.enabled,
@@ -1206,14 +1234,33 @@ pub async fn restore_config_bundle(
             .route_name
             .as_ref()
             .and_then(|n| route_ids.get(n).copied());
+        let model_map: BTreeMap<String, GatewayModelTarget> = gk
+            .model_map
+            .iter()
+            .filter_map(|(pattern, target)| {
+                provider_ids
+                    .get(&target.provider_name)
+                    .copied()
+                    .map(|provider_id| {
+                        (
+                            pattern.clone(),
+                            GatewayModelTarget {
+                                provider_id,
+                                model: target.model.clone(),
+                            },
+                        )
+                    })
+            })
+            .collect();
         sqlx::query(
-            "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, rpm_limit, max_concurrency, enabled)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency, enabled)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&gk.name)
         .bind(&gk.key_hash)
         .bind(&gk.key_prefix)
         .bind(rid)
+        .bind(serde_json::to_string(&model_map)?)
         .bind(gk.rpm_limit)
         .bind(gk.max_concurrency)
         .bind(if gk.enabled { 1i64 } else { 0i64 })
@@ -1429,6 +1476,7 @@ pub async fn import_from_legacy_sqlite(
                 key_hash: r.get("key_hash"),
                 key_prefix: r.get("key_prefix"),
                 route_name: rid.and_then(|id| rname_by_id.get(&id).cloned()),
+                model_map: BTreeMap::new(),
                 rpm_limit: None,
                 max_concurrency: None,
                 enabled: r.get::<i64, _>("enabled") == 1,
