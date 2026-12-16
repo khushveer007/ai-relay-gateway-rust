@@ -901,7 +901,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         }
                     }
                 }
-                ErrorAction::Exhausted | ErrorAction::InvalidKey | ErrorAction::RateLimited => {
+                ErrorAction::Exhausted | ErrorAction::InvalidKey => {
                     if let Some(patch) = patch_for_action(
                         provider,
                         action,
@@ -920,6 +920,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             }
                         });
                     }
+                    last_failure = Some(failure);
+                }
+                ErrorAction::RateLimited => {
+                    // Fail over to the next key/provider for this request without putting the key on cooldown.
                     last_failure = Some(failure);
                 }
                 ErrorAction::UpstreamError => {
@@ -952,7 +956,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         if circuit_skipped == candidate_count {
             "all providers temporarily isolated by circuit breaker".to_string()
         } else {
-            "no usable keys (all exhausted, invalid, disabled, cooling down, or at concurrency limit)".to_string()
+            "no usable keys (all exhausted, invalid, disabled, or at concurrency limit)".to_string()
         }
     } else {
         attempts
@@ -962,29 +966,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             .join(", ")
     };
 
-    let now = now_ms();
-    let cooling_until = if attempts.is_empty() {
-        candidates
-            .iter()
-            .filter_map(|provider| config.keys_by_provider.get(&provider.id))
-            .flatten()
-            .filter_map(|key| {
-                let health = state.runtime.key_runtime(key).health();
-                health
-                    .cooldown_until
-                    .filter(|&until| health.status == KeyStatus::RateLimited && until > now)
-            })
-            .min()
-    } else {
-        None
-    };
     let actions: HashSet<&str> = attempts.iter().map(|a| a.action.as_str()).collect();
     let (status, err_type) = if retry_budget_exhausted {
         (503, "retry_budget_exhausted")
-    } else if attempts.is_empty() && circuit_skipped == candidate_count {
-        (503, "circuit_open")
-    } else if cooling_until.is_some() {
-        (429, "rate_limit_error")
     } else if attempts.is_empty() && circuit_skipped > 0 {
         (503, "circuit_open")
     } else if attempts.is_empty()
@@ -1025,15 +1009,12 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         ("x-request-id", request_id),
     ];
     if status == 429 {
-        let retry_after = cooling_until
-            .map(|until| (until - now + 999) / 1_000)
-            .or_else(|| {
-                let failure = last_failure.as_ref()?;
-                if failure.cls.action != ErrorAction::RateLimited {
-                    return None;
-                }
-                upstream_retry_after(failure.headers.as_ref()?)
-            });
+        let retry_after = last_failure.as_ref().and_then(|failure| {
+            if failure.cls.action != ErrorAction::RateLimited {
+                return None;
+            }
+            upstream_retry_after(failure.headers.as_ref()?)
+        });
         if let Some(seconds) = retry_after {
             headers.push(("retry-after", seconds.to_string()));
         }

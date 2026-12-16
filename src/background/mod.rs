@@ -204,15 +204,14 @@ async fn run_db_maintenance_worker(state: AppState) {
     }
 }
 
-/// Clear all rate-limited keys whose `cooldown_until` has expired.
+/// Clear any legacy rate-limited / cooling-down keys immediately.
 pub async fn clear_expired_cooldowns(state: &AppState) -> anyhow::Result<u64> {
     let now = now_ms();
     let res = sqlx::query(
         "UPDATE provider_keys
-            SET status = 'active', status_reason = NULL, cooldown_until = NULL, status_changed_at = ?
-          WHERE status = 'rate_limited' AND cooldown_until IS NOT NULL AND cooldown_until <= ?",
+            SET status = 'active', status_reason = NULL, status_code = NULL, cooldown_until = NULL, status_changed_at = ?
+          WHERE status = 'rate_limited' OR cooldown_until IS NOT NULL",
     )
-    .bind(now)
     .bind(now)
     .execute(&state.db)
     .await?;

@@ -580,7 +580,7 @@ async fn test_key_rotation_failover_and_client_error_no_retry() {
     .fetch_all(&h.state.db)
     .await
     .unwrap();
-    assert_eq!(statuses, vec!["exhausted", "rate_limited"]);
+    assert_eq!(statuses, vec!["exhausted", "active"]);
 
     // Now test that CLIENT_ERROR (400) is NEVER retried
     let p_bad = h
@@ -627,7 +627,7 @@ async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
             let hits = server_hits.clone();
             async move {
                 let (message, retry_after) = match hits.fetch_add(1, Ordering::SeqCst) {
-                    2 | 6 | 8 => {
+                    2 | 6 | 8 | 10 => {
                         return (
                             [(CONTENT_TYPE, "text/event-stream")],
                             "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
@@ -712,11 +712,16 @@ async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
     let res = send().await.unwrap();
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(res.headers()["retry-after"], "120");
-    let cooldown = send().await.unwrap();
-    assert_eq!(cooldown.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(cooldown.headers()["x-gateway-attempts"], "0");
-    assert!(cooldown.headers().contains_key("retry-after"));
-    assert_eq!(hits.load(Ordering::SeqCst), 10);
+    let health = h.state.runtime.key_runtime(&key).health();
+    assert_eq!(
+        health.status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+    assert_eq!(health.cooldown_until, None);
+    let next = send().await.unwrap();
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(next.headers()["x-gateway-attempts"], "1");
+    assert_eq!(hits.load(Ordering::SeqCst), 11);
 }
 
 #[tokio::test]
@@ -1840,4 +1845,251 @@ async fn test_image_format_migration_and_default_provider_formats() {
         .await
         .unwrap();
     assert_eq!(img_res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_responses_only_provider_key_test_fallback_and_no_cooldown() {
+    let h = TestHarness::new(true).await;
+
+    let chat_hits = Arc::new(AtomicUsize::new(0));
+    let responses_hits = Arc::new(AtomicUsize::new(0));
+    let chat_hits_srv = chat_hits.clone();
+    let responses_hits_srv = responses_hits.clone();
+
+    let upstream_url = spawn_mock_server(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let chat_hits = chat_hits_srv.clone();
+                    async move {
+                        chat_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": {
+                                    "message": "API 接口 /v1/chat/completions 已关闭 (request id: 20261217063003)"
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| {
+                    let responses_hits = responses_hits_srv.clone();
+                    async move {
+                        responses_hits.fetch_add(1, Ordering::SeqCst);
+                        let model = body["model"].as_str().unwrap_or("");
+                        if model == "stream-only-model" && body["stream"].as_bool() != Some(true) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": { "message": "Stream must be set to true" }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if body["stream"].as_bool() == Some(true) {
+                            return (
+                                [(CONTENT_TYPE, "text/event-stream")],
+                                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"error\":null}}\n\n",
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "id": "resp_123",
+                                "object": "response",
+                                "status": "completed",
+                                "error": null,
+                                "output": [{
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "ok"}]
+                                }],
+                                "usage": {"input_tokens": 2, "output_tokens": 1}
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let pid = h
+        .add_provider(
+            "responses-only-relay",
+            &upstream_url,
+            &["anthropic", "openai-chat", "openai-responses"],
+            "sequential",
+            &["sk-responses-only"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    sqlx::query("UPDATE providers SET test_model = 'gpt-6.3-astra' WHERE id = ?")
+        .bind(pid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.attach_to_default_route(&[pid]).await;
+    h.state.reload_config().await.unwrap();
+
+    // Sign in as admin to exercise POST /api/admin/keys/:id/test
+    let login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": h.admin_password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(login.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+
+    let key = h.state.runtime.config.load().keys_by_provider[&pid][0].clone();
+
+    // 1. Key test tries /v1/chat/completions (403 closed) and falls back to /v1/responses (200 JSON with "error": null).
+    let test_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/keys/{}/test", key.id))
+                .header(CONTENT_TYPE, "application/json")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_res.status(), StatusCode::OK);
+    let test_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(test_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(test_json["ok"], true);
+    assert!(test_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("/v1/responses"));
+    assert_eq!(chat_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(responses_hits.load(Ordering::SeqCst), 1);
+    let health = h.state.runtime.key_runtime(&key).health();
+    assert_eq!(
+        health.status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+    assert_eq!(health.cooldown_until, None);
+
+    // 2. Key test also succeeds when /v1/responses requires stream=true.
+    sqlx::query("UPDATE providers SET test_model = 'stream-only-model' WHERE id = ?")
+        .bind(pid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+    let stream_test_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/keys/{}/test", key.id))
+                .header(CONTENT_TYPE, "application/json")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_test_res.status(), StatusCode::OK);
+    let stream_test_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(stream_test_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stream_test_json["ok"], true);
+
+    // 3. A 403 on /v1/chat/completions does NOT put the key on cooldown; /v1/responses immediately works (non-streaming JSON with "error": null).
+    let gk = h.add_gateway_key("responses-only-gk", None).await;
+    let chat_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let health_after_403 = h.state.runtime.key_runtime(&key).health();
+    assert_eq!(
+        health_after_403.status,
+        ai_relay_gateway::db::models::KeyStatus::Active
+    );
+    assert_eq!(health_after_403.cooldown_until, None);
+
+    let resp_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "hi"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_res.status(), StatusCode::OK);
+    assert_eq!(resp_res.headers()["x-gateway-attempts"], "1");
+    let resp_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_res.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_body["id"], "resp_123");
 }

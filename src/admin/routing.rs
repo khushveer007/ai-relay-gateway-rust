@@ -233,6 +233,7 @@ struct RuleInput {
     status_codes: Option<String>,
     body_regex: Option<String>,
     action: ErrorAction,
+    #[allow(dead_code)]
     cooldown_s: Option<i64>,
     note: Option<String>,
     enabled: Option<bool>,
@@ -271,11 +272,7 @@ fn validate_rule(body: RuleInput) -> AdminResult<ValidatedRule> {
             "a rule needs a status code filter, a body regex, or both",
         ));
     }
-    let cooldown_s = if body.action == ErrorAction::RateLimited {
-        Some(body.cooldown_s.unwrap_or(60).clamp(1, 86400 * 7))
-    } else {
-        None
-    };
+    let cooldown_s = None;
     let note = body
         .note
         .as_deref()

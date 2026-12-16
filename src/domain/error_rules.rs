@@ -196,7 +196,7 @@ pub fn classify(
     provider_id: i64,
     status: u16,
     body: &str,
-    retry_after: Option<&str>,
+    _retry_after: Option<&str>,
 ) -> Classification {
     if status == 0 {
         let reason = if body.trim().is_empty() {
@@ -221,7 +221,6 @@ pub fn classify(
 
     let sample = truncate_utf8(body, MAX_MATCH_SAMPLE_BYTES);
     let message_sample = truncate_utf8(&message, MAX_MATCH_SAMPLE_BYTES);
-    let retry = parse_retry_after(retry_after, chrono::Utc::now().timestamp());
 
     // `rules` are pre-sorted: provider-specific first, then global; each ordered by priority, id.
     for rule in rules {
@@ -254,15 +253,10 @@ pub fn classify(
                 }
             }
         }
-        let cooldown_s = if rule.action == ErrorAction::RateLimited {
-            Some(retry.unwrap_or(rule.cooldown_s.unwrap_or(60)))
-        } else {
-            None
-        };
         return Classification {
             action: rule.action,
             rule_id: Some(rule.id),
-            cooldown_s,
+            cooldown_s: None,
             reason,
         };
     }
@@ -272,7 +266,7 @@ pub fn classify(
         return Classification {
             action: ErrorAction::RateLimited,
             rule_id: None,
-            cooldown_s: Some(retry.unwrap_or(60)),
+            cooldown_s: None,
             reason,
         };
     }
@@ -375,7 +369,7 @@ mod tests {
             Some("120"),
         );
         assert_eq!(c2.action, ErrorAction::RateLimited);
-        assert_eq!(c2.cooldown_s, Some(120));
+        assert_eq!(c2.cooldown_s, None);
 
         let c3 = classify(
             &rules,

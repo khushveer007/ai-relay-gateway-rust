@@ -111,7 +111,9 @@ pub fn is_error_event(ev: &str) -> bool {
         return false;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if val.get("error").is_some() || val.get("type").and_then(|v| v.as_str()) == Some("error") {
+        if val.get("error").is_some_and(|v| !v.is_null())
+            || val.get("type").and_then(|v| v.as_str()) == Some("error")
+        {
             return true;
         }
     }

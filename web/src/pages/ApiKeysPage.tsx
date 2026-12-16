@@ -418,7 +418,6 @@ export function ApiKeysPage() {
           <div className="w-64 space-y-1 wrap-anywhere text-sm">
             {key.status_code !== null ? <p>HTTP {key.status_code}</p> : null}
             {key.status_reason ? <p className="text-muted">{key.status_reason}</p> : null}
-            {key.cooldown_until ? <p>Cooldown ends {fmtRelative(key.cooldown_until)}</p> : null}
             {key.next_recheck_at ? <p>Next recheck {fmtRelative(key.next_recheck_at)}</p> : null}
             <div aria-live="polite" className="space-y-1">
               {pending[key.id] === 'status' ? <p>Updating key status…</p> : null}

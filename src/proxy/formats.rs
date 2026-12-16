@@ -442,13 +442,15 @@ pub fn looks_like_json_error(text: &str) -> bool {
         return false;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let has_error = val.get("error").is_some_and(|v| !v.is_null());
         if val.get("choices").is_some()
             || val.get("content").and_then(|v| v.as_array()).is_some()
-            || (val.get("data").and_then(|v| v.as_array()).is_some() && val.get("error").is_none())
+            || (val.get("output").and_then(|v| v.as_array()).is_some() && !has_error)
+            || (val.get("data").and_then(|v| v.as_array()).is_some() && !has_error)
         {
             return false;
         }
-        if val.get("error").is_some()
+        if has_error
             || val.get("type").and_then(|v| v.as_str()) == Some("error")
             || val.get("success").and_then(|v| v.as_bool()) == Some(false)
         {
@@ -632,6 +634,12 @@ mod tests {
     fn looks_like_json_error_fast_paths_image_data_and_catches_errors() {
         assert!(!looks_like_json_error(
             r#"{"created":1700000000,"data":[{"b64_json":"AAAA"}]}"#
+        ));
+        assert!(!looks_like_json_error(
+            r#"{"id":"resp_123","object":"response","status":"completed","error":null,"output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}"#
+        ));
+        assert!(looks_like_json_error(
+            r#"{"id":"resp_123","object":"response","status":"failed","error":{"code":"server_error","message":"boom"},"output":[]}"#
         ));
         assert!(looks_like_json_error(
             r#"{"error":{"message":"insufficient quota"}}"#

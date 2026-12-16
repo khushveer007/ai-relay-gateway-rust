@@ -49,13 +49,9 @@ impl KeyRuntime {
         self.health.read().expect("key health lock").clone()
     }
 
-    pub fn is_usable(&self, now: i64) -> bool {
+    pub fn is_usable(&self, _now: i64) -> bool {
         let h = self.health.read().expect("key health lock");
-        match h.status {
-            KeyStatus::Active => true,
-            KeyStatus::RateLimited => h.cooldown_until.unwrap_or(0) <= now,
-            _ => false,
-        }
+        matches!(h.status, KeyStatus::Active | KeyStatus::RateLimited)
     }
 
     /// Apply a state transition atomically in memory, respecting protected statuses (`invalid`/`disabled`) unless forced.
@@ -546,7 +542,7 @@ pub fn patch_for_action(
     provider: &Provider,
     action: ErrorAction,
     reason: &str,
-    cooldown_s: Option<i64>,
+    _cooldown_s: Option<i64>,
     status: u16,
     now: i64,
 ) -> Option<KeyStatePatch> {
@@ -574,14 +570,7 @@ pub fn patch_for_action(
             cooldown_until: None,
             next_recheck_at: None,
         }),
-        ErrorAction::RateLimited => Some(KeyStatePatch {
-            status: KeyStatus::RateLimited,
-            status_reason: Some(truncated),
-            status_code: None,
-            cooldown_until: Some(now + cooldown_s.unwrap_or(60).max(1) * 1000),
-            next_recheck_at: None,
-        }),
-        ErrorAction::UpstreamError | ErrorAction::ClientError => None,
+        ErrorAction::RateLimited | ErrorAction::UpstreamError | ErrorAction::ClientError => None,
     }
 }
 

@@ -1193,7 +1193,7 @@ pub async fn restore_config_bundle(
         .bind(&er.status_codes)
         .bind(&er.body_regex)
         .bind(er.action.as_str())
-        .bind(er.cooldown_s)
+        .bind(None::<i64>)
         .bind(&er.note)
         .bind(if er.enabled { 1i64 } else { 0i64 })
         .bind(er.origin.as_str())

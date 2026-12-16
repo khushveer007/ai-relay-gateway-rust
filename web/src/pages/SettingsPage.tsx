@@ -265,7 +265,7 @@ export function SettingsPage() {
                           <Checkbox.Content>
                             <Label>Keep retrying pending requests</Label>
                             <Description className="text-foreground/80">
-                              Keep retrying HTTP 429 &ldquo;Too many pending requests&rdquo; responses on the same key with no cooldown until the overall request deadline instead of stopping after two retries.
+                              Keep retrying HTTP 429 &ldquo;Too many pending requests&rdquo; responses on the same key until the overall request deadline instead of stopping after two retries.
                             </Description>
                           </Checkbox.Content>
                         </Checkbox>

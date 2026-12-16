@@ -16,7 +16,6 @@ interface RuleDraft {
   status: string;
   regex: string;
   action: ErrorAction;
-  cooldown: string;
   note: string;
   enabled: boolean;
 }
@@ -28,7 +27,7 @@ interface RuleTestResult {
   reason: string;
 }
 
-type RuleErrors = Partial<Record<'priority' | 'status' | 'regex' | 'cooldown', string>>;
+type RuleErrors = Partial<Record<'priority' | 'status' | 'regex', string>>;
 type ReadKey = 'rules' | 'providers';
 type ReadError = Partial<Record<ReadKey, string>>;
 
@@ -38,7 +37,6 @@ const defaultDraft: RuleDraft = {
   status: '',
   regex: '',
   action: 'RATE_LIMITED',
-  cooldown: '60',
   note: '',
   enabled: true,
 };
@@ -62,7 +60,7 @@ function payloadForRule(rule: ErrorRuleDTO) {
     status_codes: rule.status_codes,
     body_regex: rule.body_regex,
     action: rule.action,
-    cooldown_s: rule.action === 'RATE_LIMITED' ? rule.cooldown_s : null,
+    cooldown_s: null,
     note: rule.note,
     enabled: rule.enabled,
   };
@@ -170,7 +168,6 @@ export function ErrorRulesPage() {
       status: rule.status_codes,
       regex: rule.body_regex ?? '',
       action: rule.action,
-      cooldown: String(rule.cooldown_s ?? 60),
       note: rule.note ?? '',
       enabled: rule.enabled,
     } : defaultDraft);
@@ -231,9 +228,6 @@ export function ErrorRulesPage() {
     if (!validStatusRanges(status)) errors.status = 'Enter codes or inclusive ranges from 100 to 999.';
     else if (!status && !regex) errors.status = 'Enter a status filter, a body regex, or both.';
     if (new TextEncoder().encode(regex).length > 2000) errors.regex = 'Enter a body regex of up to 2,000 UTF-8 bytes.';
-    if (draft.action === 'RATE_LIMITED' && !validInteger(draft.cooldown, 1, 604_800)) {
-      errors.cooldown = 'Enter a whole number from 1 to 604,800 seconds.';
-    }
     setFieldErrors(errors);
     const first = Object.keys(errors)[0];
     if (first) {
@@ -247,7 +241,7 @@ export function ErrorRulesPage() {
       status_codes: status,
       body_regex: regex || null,
       action: draft.action,
-      cooldown_s: draft.action === 'RATE_LIMITED' ? Number(draft.cooldown) : null,
+      cooldown_s: null,
       note: draft.note.trim() || null,
       enabled: draft.enabled,
     };
@@ -313,7 +307,6 @@ export function ErrorRulesPage() {
     { key: 'action', label: 'Classification', render: (rule) => (
       <div className="space-y-1">
         <code className="font-mono text-xs">{rule.action}</code>
-        {rule.cooldown_s !== null ? <p className="text-xs">Cooldown {rule.cooldown_s}s</p> : null}
         <p className="text-xs text-foreground/80">{rule.enabled ? 'Enabled' : 'Disabled'}</p>
       </div>
     ) },
@@ -377,11 +370,10 @@ export function ErrorRulesPage() {
         </Form>
         {testError ? <ConsoleFeedback state="error" title="Couldn't classify this sample." description={testError} /> : null}
         {testResult ? (
-          <div role="status"><dl className="grid min-w-0 gap-3 rounded-lg bg-surface-secondary p-4 text-sm sm:grid-cols-3">
+          <div role="status"><dl className="grid min-w-0 gap-3 rounded-lg bg-surface-secondary p-4 text-sm sm:grid-cols-2">
             <div><dt className="font-medium">Action</dt><dd><code className="break-all text-xs">{testResult.action}</code></dd></div>
             <div><dt className="font-medium">Matched rule</dt><dd>{testResult.rule_id === null ? 'Default fallback' : '#' + testResult.rule_id}</dd></div>
-            <div><dt className="font-medium">Cooldown</dt><dd>{testResult.cooldown_s === null ? 'None' : testResult.cooldown_s + ' seconds'}</dd></div>
-            <div className="min-w-0 sm:col-span-3"><dt className="font-medium">Reason</dt><dd className="wrap-anywhere whitespace-pre-wrap">{testResult.reason || 'None returned'}</dd></div>
+            <div className="min-w-0 sm:col-span-2"><dt className="font-medium">Reason</dt><dd className="wrap-anywhere whitespace-pre-wrap">{testResult.reason || 'None returned'}</dd></div>
           </dl></div>
         ) : null}
       </section>
@@ -420,13 +412,6 @@ export function ErrorRulesPage() {
                   {fieldErrors.priority ? <FieldError>{fieldErrors.priority}</FieldError> : null}
                 </TextField>
                 <ConsoleSelect label="Action" value={draft.action} options={actionOptions} onChange={(value) => setField('action', value as ErrorAction)} />
-                {draft.action === 'RATE_LIMITED' ? (
-                  <TextField name="cooldown" type="number" value={draft.cooldown} isRequired isInvalid={!!fieldErrors.cooldown}
-                    onChange={(value) => setField('cooldown', value)}>
-                    <Label>Cooldown (seconds)</Label><Input className="w-full" min={1} max={604_800} step={1} />
-                    {fieldErrors.cooldown ? <FieldError>{fieldErrors.cooldown}</FieldError> : null}
-                  </TextField>
-                ) : null}
               </div>
               <TextField name="status" value={draft.status} isInvalid={!!fieldErrors.status} onChange={(value) => setField('status', value)}>
                 <Label>HTTP status codes</Label><Input className="w-full" placeholder="429, 500-599" />
