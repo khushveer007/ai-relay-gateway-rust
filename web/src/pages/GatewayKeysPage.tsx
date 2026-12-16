@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Button, Checkbox, Chip, Form, Label } from '@heroui/react';
-import { Copy, Plus } from 'lucide-react';
-import { api, type GatewayKeyDTO, type RouteDTO } from '@/lib/api';
+import { Copy, Plus, Trash2 } from 'lucide-react';
+import { api, type GatewayKeyDTO, type ProviderDTO, type RouteDTO } from '@/lib/api';
 import { fmtDateTime, fmtRelative } from '@/lib/format';
 import {
   ConsoleActionsMenu,
@@ -23,6 +23,12 @@ interface GatewayKeyDraft {
   enabled: boolean;
 }
 
+interface ModelMappingDraft {
+  pattern: string;
+  providerId: string;
+  model: string;
+}
+
 const automaticRoute = { value: 'auto', label: 'Auto (match by model pattern → default)' };
 const emptyDraft: GatewayKeyDraft = { name: '', route: automaticRoute.value, rpm: '', concurrency: '', enabled: true };
 const exampleKey = 'sk-gw-your-gateway-key';
@@ -32,8 +38,11 @@ export function GatewayKeysPage() {
   const [keyState, setKeyState] = useState<'loading' | 'ready' | 'error' | 'stale'>('loading');
   const [keyError, setKeyError] = useState('');
   const [routes, setRoutes] = useState<RouteDTO[]>([]);
+  const [providers, setProviders] = useState<ProviderDTO[]>([]);
   const [routesLoading, setRoutesLoading] = useState(true);
   const [routeError, setRouteError] = useState('');
+  const [providerError, setProviderError] = useState('');
+  const [modelMappings, setModelMappings] = useState<ModelMappingDraft[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<GatewayKeyDTO | null>(null);
   const [draft, setDraft] = useState(emptyDraft);
@@ -44,7 +53,7 @@ export function GatewayKeysPage() {
   const [revokeTarget, setRevokeTarget] = useState<GatewayKeyDTO | null>(null);
   const [revokeError, setRevokeError] = useState('');
   const formId = useId();
-  const readRequests = useRef<Partial<Record<'keys' | 'routes', AbortController>>>({});
+  const readRequests = useRef<Partial<Record<'keys' | 'routes' | 'providers', AbortController>>>({});
   const writeRequest = useRef<AbortController | null>(null);
   const keysLoaded = useRef(false);
   const opener = useRef<HTMLElement | null>(null);
@@ -53,7 +62,7 @@ export function GatewayKeysPage() {
   const revealMessage = useRef<HTMLParagraphElement>(null);
   const saving = pending === 'save';
 
-  const load = useCallback(async (scope: 'keys' | 'routes') => {
+  const load = useCallback(async (scope: 'keys' | 'routes' | 'providers') => {
     readRequests.current[scope]?.abort();
     const request = new AbortController();
     readRequests.current[scope] = request;
@@ -75,6 +84,17 @@ export function GatewayKeysPage() {
       return;
     }
 
+    if (scope === 'providers') {
+      setProviderError('');
+      try {
+        const result = await api.get<{ providers: ProviderDTO[] }>('/providers', options);
+        if (!request.signal.aborted) setProviders(result.providers);
+      } catch (error) {
+        if (!request.signal.aborted) setProviderError((error as Error).message);
+      }
+      return;
+    }
+
     setRoutesLoading(true);
     setRouteError('');
     try {
@@ -90,6 +110,7 @@ export function GatewayKeysPage() {
   useEffect(() => {
     void load('keys');
     void load('routes');
+    void load('providers');
     return () => {
       Object.values(readRequests.current).forEach((request) => request.abort());
       writeRequest.current?.abort();
@@ -115,6 +136,11 @@ export function GatewayKeysPage() {
       concurrency: key.max_concurrency === null ? '' : String(key.max_concurrency),
       enabled: key.enabled,
     } : emptyDraft);
+    setModelMappings(key ? Object.entries(key.model_map ?? {}).map(([pattern, target]) => ({
+      pattern,
+      providerId: String(target.provider_id),
+      model: target.model,
+    })) : []);
     setFormError('');
     setModalOpen(true);
   };
@@ -132,6 +158,20 @@ export function GatewayKeysPage() {
   const saveKey = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (writeRequest.current) return;
+    const completedMappings = modelMappings.filter((mapping) =>
+      mapping.pattern.trim() || mapping.providerId || mapping.model.trim(),
+    );
+    if (completedMappings.some((mapping) =>
+      !mapping.pattern.trim() || !mapping.providerId || !mapping.model.trim(),
+    )) {
+      setFormError('Complete or remove each model mapping row before saving.');
+      return;
+    }
+    const patterns = completedMappings.map((mapping) => mapping.pattern.trim());
+    if (new Set(patterns).size !== patterns.length) {
+      setFormError('Each model pattern can only be mapped once.');
+      return;
+    }
     const request = new AbortController();
     writeRequest.current = request;
     setPending('save');
@@ -142,6 +182,10 @@ export function GatewayKeysPage() {
       rpm_limit: draft.rpm.trim() === '' ? null : Number(draft.rpm),
       max_concurrency: draft.concurrency.trim() === '' ? null : Number(draft.concurrency),
       enabled: draft.enabled,
+      model_map: Object.fromEntries(completedMappings.map((mapping) => [mapping.pattern.trim(), {
+        provider_id: Number(mapping.providerId),
+        model: mapping.model.trim(),
+      }])),
     };
     try {
       const options = { signal: request.signal };
@@ -214,10 +258,27 @@ export function GatewayKeysPage() {
     : routeError
       ? <ConsoleFeedback state="partial" title="Some route binding details are unavailable." description={routeError} retryLabel="Retry routes" onRetry={() => void load('routes')} />
       : null;
+  const providerFeedback = providerError
+    ? <ConsoleFeedback state="partial" title="Provider model options are unavailable." description={providerError} retryLabel="Retry providers" onRetry={() => void load('providers')} />
+    : null;
+  const providerOptions = [
+    ...providers.map((provider) => ({
+      value: String(provider.id),
+      label: provider.name + (provider.enabled ? '' : ' (disabled)'),
+    })),
+    ...[...new Set(modelMappings.map((mapping) => mapping.providerId))]
+      .filter((id) => id && !providers.some((provider) => String(provider.id) === id))
+      .map((id) => ({ value: id, label: 'Provider #' + id + ' (unavailable)' })),
+  ];
+
+  const updateModelMapping = (index: number, patch: Partial<ModelMappingDraft>) => {
+    setModelMappings((current) => current.map((mapping, row) => row === index ? { ...mapping, ...patch } : mapping));
+  };
 
   const columns: ConsoleTableColumn<GatewayKeyDTO>[] = [
     { key: 'name', label: 'Name', isRowHeader: true, render: (key) => <span className="block min-w-28 max-w-52 wrap-anywhere">{key.name}</span> },
     { key: 'prefix', label: 'Prefix', render: (key) => <code className="whitespace-nowrap text-xs">{key.key_prefix}…</code> },
+    { key: 'models', label: 'Model Rules', render: (key) => <span>{Object.keys(key.model_map ?? {}).length || 'All route models'}</span> },
     {
       key: 'route', label: 'Route Binding', render: (key) => (
         <span className="block min-w-28 max-w-52 wrap-anywhere">
@@ -267,7 +328,7 @@ export function GatewayKeysPage() {
     <div className="min-w-0 space-y-4">
       <ConsolePageHeader
         title="Gateway Keys"
-        description="Issue client access keys with optional route bindings, rate limits and concurrency limits."
+        description="Issue client access keys with route bindings, provider-specific model mappings, and usage limits."
         actions={
           <Button ref={createButton} className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={pending !== null} onPress={(event) => openForm(null, event.target)}>
             <Plus aria-hidden="true" className="size-4" /> Create Gateway Key
@@ -322,6 +383,83 @@ export function GatewayKeysPage() {
               <ConsoleTextField label="Key Name" isRequired value={draft.name} onChange={(value) => setField('name', value)} />
               {routeFeedback}
               <ConsoleSelect label="Route Binding" value={draft.route} options={routeOptions} onChange={(value) => setField('route', value)} isDisabled={saving} />
+              <section className="space-y-3 rounded-xl bg-surface-secondary p-4" aria-labelledby="gateway-model-mappings-title">
+                <div>
+                  <h2 id="gateway-model-mappings-title" className="font-semibold">Models for this key</h2>
+                  <p className="mt-1 text-sm text-muted">Mappings select their provider directly. Other models use the selected route. Exact names take priority over patterns.</p>
+                </div>
+                {providerFeedback}
+                {modelMappings.map((mapping, index) => {
+                  const provider = providers.find((item) => String(item.id) === mapping.providerId);
+                  const availableModels = provider?.models ?? [];
+                  const modelOptions = availableModels.map((model) => ({ value: model, label: model }));
+                  if (mapping.model && !availableModels.includes(mapping.model)) {
+                    modelOptions.push({ value: mapping.model, label: mapping.model + ' (custom)' });
+                  }
+                  return (
+                    <div key={index} className="grid min-w-0 gap-3 rounded-lg bg-surface p-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_auto] lg:items-end">
+                      <ConsoleTextField
+                        label="Client model or pattern"
+                        placeholder="gpt-6-luna or gpt-6-*"
+                        value={mapping.pattern}
+                        onChange={(value) => updateModelMapping(index, { pattern: value })}
+                      />
+                      <ConsoleSelect
+                        label="Provider"
+                        value={mapping.providerId}
+                        options={providerOptions}
+                        onChange={(value) => {
+                          const selected = providers.find((item) => String(item.id) === value);
+                          updateModelMapping(index, { providerId: value, model: selected?.models[0] ?? '' });
+                        }}
+                        isDisabled={saving}
+                      />
+                      {modelOptions.length > 0 ? (
+                        <ConsoleSelect
+                          label="Provider model"
+                          value={mapping.model}
+                          options={modelOptions}
+                          onChange={(value) => updateModelMapping(index, { model: value })}
+                          isDisabled={saving}
+                        />
+                      ) : (
+                        <ConsoleTextField
+                          label="Provider model"
+                          description="Enter the model ID accepted by this provider."
+                          value={mapping.model}
+                          onChange={(value) => updateModelMapping(index, { model: value })}
+                        />
+                      )}
+                      <Button
+                        aria-label="Remove model mapping"
+                        className="min-h-11"
+                        isDisabled={saving}
+                        onPress={() => setModelMappings((current) => current.filter((_, row) => row !== index))}
+                        type="button"
+                        variant="outline"
+                      >
+                        <Trash2 aria-hidden="true" className="size-4" /> <span className="sm:hidden lg:inline">Remove</span>
+                      </Button>
+                    </div>
+                  );
+                })}
+                <Button
+                  className="min-h-11"
+                  isDisabled={saving || modelMappings.length >= 128}
+                  onPress={() => {
+                    const provider = providers.find((item) => item.enabled);
+                    setModelMappings((current) => [...current, {
+                      pattern: '',
+                      providerId: provider ? String(provider.id) : '',
+                      model: provider?.models[0] ?? '',
+                    }]);
+                  }}
+                  type="button"
+                  variant="outline"
+                >
+                  <Plus aria-hidden="true" className="size-4" /> Add model mapping
+                </Button>
+              </section>
               <div className="grid gap-4 sm:grid-cols-2">
                 <ConsoleTextField label="Rate Limit (RPM)" description="Blank means unlimited." min={1} type="number" value={draft.rpm} onChange={(value) => setField('rpm', value)} />
                 <ConsoleTextField label="Max Concurrency" description="Blank means unlimited." min={1} type="number" value={draft.concurrency} onChange={(value) => setField('concurrency', value)} />

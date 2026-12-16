@@ -370,11 +370,19 @@ pub struct GatewayKey {
     pub key_hash: String,
     pub key_prefix: String,
     pub route_id: Option<i64>,
+    #[serde(default)]
+    pub model_map: BTreeMap<String, GatewayModelTarget>,
     pub rpm_limit: Option<i64>,
     pub max_concurrency: Option<i64>,
     pub enabled: bool,
     pub last_used_at: Option<i64>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayModelTarget {
+    pub provider_id: i64,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
