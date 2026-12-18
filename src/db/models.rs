@@ -410,7 +410,7 @@ impl Default for Settings {
             health_check_interval_s: 300,
             request_timeout_ms: 180_000,
             stream_idle_timeout_ms: 90_000,
-            retry_budget_percent: 25,
+            retry_budget_percent: 0,
             retry_base_backoff_ms: 200,
             keep_retrying_pending_requests: false,
             config_version: 1,

@@ -87,7 +87,7 @@ function emptyForm(): ProviderFormState {
     timeout_ms: '60000',
     stream_idle_timeout_ms: '90000',
     max_concurrency: '0',
-    cb_failure_threshold: '5',
+    cb_failure_threshold: '0',
     cb_cooldown_s: '60',
     extra_headers_text: '',
     drop_codes: '',
@@ -364,7 +364,7 @@ export function ProvidersPage() {
         timeout_ms: Number(form.timeout_ms) || 60000,
         stream_idle_timeout_ms: Number(form.stream_idle_timeout_ms) || 90000,
         max_concurrency: Number(form.max_concurrency) || 0,
-        cb_failure_threshold: Number(form.cb_failure_threshold) || 5,
+        cb_failure_threshold: form.cb_failure_threshold.trim() === '' || !Number.isFinite(Number(form.cb_failure_threshold)) ? 0 : Number(form.cb_failure_threshold),
         cb_cooldown_s: Number(form.cb_cooldown_s) || 60,
         ...(form.extra_headers_text !== original?.extra_headers_text && { extra_headers: parseKeyValueLines(form.extra_headers_text, ':') }),
         drop_codes: form.drop_codes,
@@ -487,7 +487,9 @@ export function ProvidersPage() {
         <Chip color={provider.enabled ? 'success' : 'default'} variant="soft">
           {provider.enabled ? 'Enabled' : 'Disabled'}
         </Chip>
-        {provider.circuit ? (
+        {provider.cb_failure_threshold <= 0 ? (
+          <p className="text-sm text-muted">Circuit breaker off</p>
+        ) : provider.circuit ? (
           <p className="text-sm text-muted">Circuit {provider.circuit.state.replace('_', ' ')}</p>
         ) : <p className="text-sm text-muted">Circuit status unavailable</p>}
       </div>
@@ -699,7 +701,7 @@ export function ProvidersPage() {
                   <ConsoleTextField label="Timeout (ms)" type="number" min={1000} max={300000} value={form.timeout_ms} onChange={(value) => update('timeout_ms', value)} />
                   <ConsoleTextField label="Stream idle timeout (ms)" type="number" min={5000} max={600000} value={form.stream_idle_timeout_ms} onChange={(value) => update('stream_idle_timeout_ms', value)} />
                   <ConsoleTextField label="Max concurrency" description="0 means uncapped." type="number" min={0} max={10000} value={form.max_concurrency} onChange={(value) => update('max_concurrency', value)} />
-                  <ConsoleTextField label="Circuit failure threshold" type="number" min={1} max={100} value={form.cb_failure_threshold} onChange={(value) => update('cb_failure_threshold', value)} />
+                  <ConsoleTextField label="Circuit failure threshold" description="0 disables circuit breaker isolation." type="number" min={0} max={100} value={form.cb_failure_threshold} onChange={(value) => update('cb_failure_threshold', value)} />
                   <ConsoleTextField label="Circuit cooldown (seconds)" type="number" min={5} max={3600} value={form.cb_cooldown_s} onChange={(value) => update('cb_cooldown_s', value)} />
                 </div>
                 <div className="grid gap-4 sm:grid-cols-2">

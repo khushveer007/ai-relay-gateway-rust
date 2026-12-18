@@ -240,6 +240,7 @@ export interface HealthDTO {
     name: string;
     base_url: string;
     enabled: boolean;
+    cb_failure_threshold?: number;
     health_status: string;
     last_health_check_at: number | null;
     last_health_error: string | null;

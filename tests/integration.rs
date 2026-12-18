@@ -69,8 +69,8 @@ impl TestHarness {
         max_concurrency: i64,
     ) -> i64 {
         let res = sqlx::query(
-            "INSERT INTO providers (name, base_url, formats, key_strategy, model_map, models, timeout_ms, max_concurrency, enabled)
-             VALUES (?, ?, ?, ?, ?, '[\"gpt-4o\",\"claude-3-7-sonnet-20250219\"]', ?, ?, 1)",
+            "INSERT INTO providers (name, base_url, formats, key_strategy, model_map, models, timeout_ms, max_concurrency, cb_failure_threshold, enabled)
+             VALUES (?, ?, ?, ?, ?, '[\"gpt-4o\",\"claude-3-7-sonnet-20250219\"]', ?, ?, 0, 1)",
         )
         .bind(name)
         .bind(base_url)
@@ -2302,4 +2302,261 @@ async fn test_responses_only_provider_key_test_fallback_and_no_cooldown() {
     )
     .unwrap();
     assert_eq!(resp_body["id"], "resp_123");
+}
+
+#[tokio::test]
+async fn test_transient_upstream_errors_keep_retrying_without_circuit_lockout() {
+    let h = TestHarness::new(true).await;
+    sqlx::query("UPDATE settings SET value = '20' WHERE key = 'retry_base_backoff_ms'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE settings SET value = '8' WHERE key = 'max_attempts'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    // Single provider that suffers 5 consecutive transient errors (502, 503, empty SSE, 502, 504),
+    // succeeds on attempt 6, then fails 8 straight attempts (full request cap), then succeeds
+    // immediately on the very next request with no cooldown or half-open lockout, then fails twice
+    // with 429 (no Retry-After) and succeeds on attempt 3.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = server_hits.clone();
+            async move {
+                match hits.fetch_add(1, Ordering::SeqCst) {
+                    0 | 3 => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": {"message": "bad gateway"}})),
+                    )
+                        .into_response(),
+                    1 => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {"message": "temporarily unavailable"}})),
+                    )
+                        .into_response(),
+                    2 => Response::builder()
+                        .status(200)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                    4 => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        Json(json!({"error": {"message": "upstream timeout"}})),
+                    )
+                        .into_response(),
+                    5 | 14 | 17 => (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                    )
+                        .into_response(),
+                    6..=13 => (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error": {"message": "upstream blip"}})),
+                    )
+                        .into_response(),
+                    15 | 16 => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {"message": "busy, try again"}})),
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": {"message": "forced failure"}})),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let pid = h
+        .add_provider(
+            "dobuos",
+            &url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-dobuos"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[pid]).await;
+    let gk = h.add_gateway_key("retry-test", None).await;
+
+    let send = || {
+        h.app.clone().oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+    };
+
+    // 1. Retries past 5 consecutive failures and succeeds on attempt 6 without opening/half-opening.
+    let res1 = send().await.unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res1.headers()["x-gateway-attempts"], "6");
+    let body1 = axum::body::to_bytes(res1.into_body(), 4096).await.unwrap();
+    assert!(std::str::from_utf8(&body1)
+        .unwrap()
+        .contains("response.created"));
+    let snap1 = h
+        .state
+        .runtime
+        .provider_circuit(pid)
+        .snapshot(pid, chrono::Utc::now().timestamp_millis());
+    assert_eq!(
+        snap1.state,
+        ai_relay_gateway::domain::runtime::CircuitState::Closed
+    );
+    assert_eq!(snap1.open_until_ms, None);
+    assert_eq!(snap1.total_failures, 5);
+    assert_eq!(snap1.total_successes, 1);
+
+    // 2. Exhausting all 8 attempts returns 502, STILL keeps circuit closed (no cooldown / half-open),
+    //    and the very next request succeeds on attempt 1.
+    let res2 = send().await.unwrap();
+    assert_eq!(res2.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(res2.headers()["x-gateway-attempts"], "8");
+    let snap2 = h
+        .state
+        .runtime
+        .provider_circuit(pid)
+        .snapshot(pid, chrono::Utc::now().timestamp_millis());
+    assert_eq!(
+        snap2.state,
+        ai_relay_gateway::domain::runtime::CircuitState::Closed
+    );
+    assert_eq!(snap2.open_until_ms, None);
+
+    let res3 = send().await.unwrap();
+    assert_eq!(res3.status(), StatusCode::OK);
+    assert_eq!(res3.headers()["x-gateway-attempts"], "1");
+
+    // 3. Short-lived 429 without Retry-After retries across rounds and succeeds on attempt 3.
+    let res4 = send().await.unwrap();
+    assert_eq!(res4.status(), StatusCode::OK);
+    assert_eq!(res4.headers()["x-gateway-attempts"], "3");
+    assert_eq!(hits.load(Ordering::SeqCst), 18);
+
+    // 4. Multi-provider route tries provider 2 before retrying provider 1 in round 2.
+    let p1_hits = Arc::new(AtomicUsize::new(0));
+    let p2_hits = Arc::new(AtomicUsize::new(0));
+    let p1_srv = p1_hits.clone();
+    let p2_srv = p2_hits.clone();
+    let url_p1 = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = p1_srv.clone();
+            async move {
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::BAD_GATEWAY, "p1 blip").into_response()
+                } else {
+                    Json(json!({"id": "from-p1-round-2", "output": []})).into_response()
+                }
+            }
+        }),
+    ))
+    .await;
+    let url_p2 = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = p2_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::SERVICE_UNAVAILABLE, "p2 blip").into_response()
+            }
+        }),
+    ))
+    .await;
+    let p1 = h
+        .add_provider(
+            "multi-p1",
+            &url_p1,
+            &["openai-responses"],
+            "sequential",
+            &["sk-p1"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let p2 = h
+        .add_provider(
+            "multi-p2",
+            &url_p2,
+            &["openai-responses"],
+            "sequential",
+            &["sk-p2"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[p1, p2]).await;
+
+    let multi_res = send().await.unwrap();
+    assert_eq!(multi_res.status(), StatusCode::OK);
+    assert_eq!(multi_res.headers()["x-gateway-provider"], "multi-p1");
+    assert_eq!(multi_res.headers()["x-gateway-attempts"], "3");
+    assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(p2_hits.load(Ordering::SeqCst), 1);
+
+    // 5. Explicit opt-in circuit breaker threshold > 0 still opens after threshold and closes when disabled.
+    h.attach_to_default_route(&[pid]).await;
+    sqlx::query("UPDATE providers SET cb_failure_threshold = 1, cb_cooldown_s = 60 WHERE id = ?")
+        .bind(pid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let cb_res = send().await.unwrap();
+    assert_eq!(cb_res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(cb_res.headers()["x-gateway-attempts"], "1");
+    let snap_open = h
+        .state
+        .runtime
+        .provider_circuit(pid)
+        .snapshot(pid, chrono::Utc::now().timestamp_millis());
+    assert_eq!(
+        snap_open.state,
+        ai_relay_gateway::domain::runtime::CircuitState::Open
+    );
+
+    // Migration 0006 resets cb_failure_threshold and retry_budget_percent to 0 and closes the circuit.
+    sqlx::query("UPDATE settings SET value = '25' WHERE key = 'retry_budget_percent'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0006_disable_provider_circuit_breaker_by_default.sql"
+    ))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let cfg = h.state.runtime.config.load();
+    assert_eq!(cfg.providers[&pid].cb_failure_threshold, 0);
+    assert_eq!(cfg.settings.retry_budget_percent, 0);
+    let snap_reset = h
+        .state
+        .runtime
+        .provider_circuit(pid)
+        .snapshot(pid, chrono::Utc::now().timestamp_millis());
+    assert_eq!(
+        snap_reset.state,
+        ai_relay_gateway::domain::runtime::CircuitState::Closed
+    );
 }

@@ -370,7 +370,7 @@ async fn create_provider(
         .unwrap_or(90_000)
         .clamp(5_000, 600_000);
     let max_concurrency = body.max_concurrency.unwrap_or(0).clamp(0, 10_000);
-    let cb_failure_threshold = body.cb_failure_threshold.unwrap_or(5).clamp(1, 100);
+    let cb_failure_threshold = body.cb_failure_threshold.unwrap_or(0).clamp(0, 100);
     let cb_cooldown_s = body.cb_cooldown_s.unwrap_or(60).clamp(5, 3600);
     let enabled = body.enabled.unwrap_or(true);
 
@@ -592,7 +592,7 @@ async fn update_provider(
     let cb_failure_threshold = body
         .cb_failure_threshold
         .unwrap_or(existing.cb_failure_threshold)
-        .clamp(1, 100);
+        .clamp(0, 100);
     let cb_cooldown_s = body
         .cb_cooldown_s
         .unwrap_or(existing.cb_cooldown_s)

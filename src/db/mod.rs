@@ -814,7 +814,7 @@ fn default_idle_timeout_ms() -> i64 {
     90_000
 }
 fn default_cb_threshold() -> i64 {
-    5
+    0
 }
 fn default_cb_cooldown() -> i64 {
     60
@@ -1413,7 +1413,7 @@ pub async fn import_from_legacy_sqlite(
             timeout_ms: r.get("timeout_ms"),
             stream_idle_timeout_ms: 90_000,
             max_concurrency: 0,
-            cb_failure_threshold: 5,
+            cb_failure_threshold: 0,
             cb_cooldown_s: 60,
             extra_headers: serde_json::from_str(&r.get::<String, _>("extra_headers"))
                 .unwrap_or_default(),

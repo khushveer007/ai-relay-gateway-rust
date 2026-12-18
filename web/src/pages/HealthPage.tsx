@@ -145,7 +145,7 @@ export function HealthPage() {
                           if (element) providerHeadings.current.set(id, element);
                           else providerHeadings.current.delete(id);
                         }} className="max-w-full wrap-anywhere text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">{provider.name}</h2>
-                        <Chip size="sm" variant="soft">Circuit {statusLabel(provider.circuit.state)}</Chip>
+                        <Chip size="sm" variant="soft">{provider.cb_failure_threshold === 0 ? 'Circuit off' : `Circuit ${statusLabel(provider.circuit.state)}`}</Chip>
                         <Chip size="sm" variant="soft" color={provider.enabled ? 'success' : 'default'}>{provider.enabled ? 'Enabled' : 'Disabled'}</Chip>
                         <Chip size="sm" variant="soft" color={provider.health_status === 'healthy' ? 'success' : 'warning'}>Health {statusLabel(provider.health_status)}</Chip>
                       </div>
