@@ -286,6 +286,7 @@ If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that sett
 
 - **Health Endpoints**: `GET /healthz` (liveness) and `GET /readyz` (readiness verifying SQLite & loaded config).
 - **Reverse Proxy**: [`deploy/Caddyfile`](deploy/Caddyfile) enables automatic Let's Encrypt HTTPS and sets `flush_interval -1` so SSE streams are never buffered.
+- **Per-Provider Cloudflare Worker Proxy**: [`docs/cloudflare-worker-proxy.md`](docs/cloudflare-worker-proxy.md) + [`deploy/cloudflare-worker-proxy.js`](deploy/cloudflare-worker-proxy.js) document routing an individual upstream provider through Cloudflare's edge when a VPS IP range is blocked or rate-limited.
 - **Systemd Service**: [`deploy/ai-relay-gateway.service`](deploy/ai-relay-gateway.service) runs unprivileged with strict filesystem sandboxing (`ProtectSystem=strict`, `NoNewPrivileges=true`).
 - **Maintenance Scripts**:
   - `./scripts/install.sh` — Interactive VPS setup
