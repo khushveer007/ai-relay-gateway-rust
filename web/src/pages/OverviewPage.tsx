@@ -225,8 +225,8 @@ export function OverviewPage({ liveTick }: { liveTick: number }) {
               <section key={provider.id} className="min-w-0 space-y-3 rounded-xl border border-border bg-surface p-4 text-surface-foreground">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <h3 className="min-w-0 wrap-anywhere font-semibold">{providerName(provider)}</h3>
-                  <Chip variant="soft" color={!provider.enabled ? 'default' : provider.circuit?.state === 'closed' ? 'success' : 'warning'}>
-                    {!provider.enabled ? 'Disabled' : provider.circuit ? `Circuit ${provider.circuit.state.replaceAll('_', ' ')}` : 'Circuit unavailable'}
+                  <Chip variant="soft" color={!provider.enabled ? 'default' : provider.cb_failure_threshold <= 0 || provider.circuit?.state === 'closed' ? 'success' : 'warning'}>
+                    {!provider.enabled ? 'Disabled' : provider.cb_failure_threshold <= 0 ? 'Circuit off' : provider.circuit ? `Circuit ${provider.circuit.state.replaceAll('_', ' ')}` : 'Circuit unavailable'}
                   </Chip>
                 </div>
                 {provider.keys.length === 0 ? (

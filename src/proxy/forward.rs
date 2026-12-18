@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 
 use crate::crypto::{decrypt_secret, sha256_hex};
 use crate::db::models::{
-    now_ms, Attempt, ErrorAction, GatewayKey, KeyStatePatch, KeyStatus, ProtocolMode, Provider,
-    RequestLogEntry, WireFormat,
+    now_ms, Attempt, ErrorAction, GatewayKey, KeyStatePatch, KeyStatus, KeyStrategy, ProtocolMode,
+    Provider, RequestLogEntry, WireFormat,
 };
 use crate::db::ConfigSnapshot;
 use crate::domain::error_rules::{classify, parse_retry_after, Classification};
@@ -46,6 +46,13 @@ struct FailureInfo {
     text: String,
     headers: Option<HeaderMap>,
     cls: Classification,
+}
+
+struct PreparedProvider {
+    target_format: WireFormat,
+    upstream_model: Option<String>,
+    upstream_body: Option<Bytes>,
+    upstream_url: String,
 }
 
 struct GatewayConcurrencyGuard {
@@ -257,10 +264,12 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     };
 
     state.runtime.total_requests.fetch_add(1, Ordering::Relaxed);
-    state
-        .runtime
-        .retry_budget
-        .deposit_request(config.settings.retry_budget_percent);
+    if config.settings.retry_budget_percent > 0 {
+        state
+            .runtime
+            .retry_budget
+            .deposit_request(config.settings.retry_budget_percent);
+    }
 
     let mut log = RequestLogEntry {
         ts: started_ms,
@@ -392,6 +401,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         + Duration::from_millis(config.settings.request_timeout_ms.max(5_000) as u64);
     let base_backoff_ms = config.settings.retry_base_backoff_ms.clamp(20, 5_000) as u64;
     let keep_retrying_pending = config.settings.keep_retrying_pending_requests;
+    let enforce_retry_budget = config.settings.retry_budget_percent > 0;
 
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut last_failure: Option<FailureInfo> = None;
@@ -400,594 +410,749 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let mut gateway_overhead_ms: i64 = 0;
     let mut processing_mark = body_ready_instant;
     let candidate_count = candidates.len();
+    let mut prepared: Vec<Option<Option<PreparedProvider>>> =
+        (0..candidate_count).map(|_| None).collect();
+    let mut provider_retryable = vec![true; candidate_count];
+    let mut round = 0usize;
 
-    'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
-        let has_more_providers = provider_idx + 1 < candidate_count;
-        if Instant::now() >= overall_deadline {
-            break 'providers;
+    'rounds: loop {
+        if attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
+            break 'rounds;
         }
-        let now = now_ms();
-        let circuit = state.runtime.provider_circuit(provider.id);
-        let mut circuit_permit = match circuit.acquire_permit(now) {
-            Some(p) => Some(p),
-            None => {
-                circuit_skipped += 1;
+        let mut round_made_attempt = false;
+        let mut next_round_retryable = vec![false; candidate_count];
+        let mut round_min_delay = Duration::ZERO;
+        circuit_skipped = 0;
+
+        'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
+            if !provider_retryable[provider_idx] {
                 continue 'providers;
             }
-        };
-
-        let provider_keys = config
-            .keys_by_provider
-            .get(&provider.id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let ordered_keys = state.runtime.select_keys(provider, provider_keys, now);
-        if ordered_keys.is_empty() {
-            continue 'providers;
-        }
-
-        // Compute target format, mapped model, and rewritten body once per provider.
-        let target_format = if provider.formats.contains(&format) {
-            format
-        } else if provider.protocol_mode == ProtocolMode::Translate {
-            match format {
-                WireFormat::OpenAiChat if provider.formats.contains(&WireFormat::Anthropic) => {
-                    WireFormat::Anthropic
-                }
-                WireFormat::Anthropic if provider.formats.contains(&WireFormat::OpenAiChat) => {
-                    WireFormat::OpenAiChat
-                }
-                _ => format,
+            let has_more_providers = provider_retryable
+                .iter()
+                .skip(provider_idx + 1)
+                .any(|&eligible| eligible);
+            if attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
+                break 'rounds;
             }
-        } else {
-            format
-        };
-
-        let upstream_model = model.as_deref().map(|m| {
-            mapped_target
-                .map(|target| target.model.clone())
-                .unwrap_or_else(|| map_model(provider, m))
-        });
-        let mapped_body: Option<Bytes> = raw_body.as_ref().map(|bytes| {
-            if let Some(ref um) = upstream_model {
-                if model.as_deref() != Some(um.as_str()) {
-                    return replace_request_model_bytes(bytes, model_span, um);
+            let now = now_ms();
+            let circuit = state.runtime.provider_circuit(provider.id);
+            let mut circuit_permit = match circuit.acquire_permit(now) {
+                Some(p) => Some(p),
+                None => {
+                    circuit_skipped += 1;
+                    continue 'providers;
                 }
+            };
+
+            let provider_keys = config
+                .keys_by_provider
+                .get(&provider.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut ordered_keys = state.runtime.select_keys(provider, provider_keys, now);
+            if ordered_keys.is_empty() {
+                continue 'providers;
             }
-            bytes.clone()
-        });
-
-        let (upstream_path, upstream_body) = if let Some(ref b) = mapped_body {
-            if target_format != format {
-                if let Some((tp, tb)) = translate_request_if_needed(format, target_format, &path, b)
-                {
-                    (tp, Some(tb))
-                } else {
-                    (path.clone(), Some(b.clone()))
-                }
-            } else {
-                (path.clone(), Some(b.clone()))
-            }
-        } else {
-            (path.clone(), None)
-        };
-
-        let upstream_url = build_upstream_url(&provider.base_url, &upstream_path, &search);
-        if let Err(err) = validate_upstream_url(&upstream_url, state.config.allow_private_upstreams)
-        {
-            tracing::warn!(provider = %provider.name, error = %err, "SSRF check blocked provider URL");
-            continue 'providers;
-        }
-
-        let key_count = ordered_keys.len();
-        let mut keys = ordered_keys
-            .into_iter()
-            .enumerate()
-            .map(|(idx, key)| (idx, key, 0));
-        let mut retry_key = None;
-        while let Some((key_idx, key, queue_retries)) = retry_key.take().or_else(|| keys.next()) {
-            let has_more_keys = key_idx + 1 < key_count;
-            let unlimited_queue_retry = keep_retrying_pending && queue_retries > 0;
-            if (!unlimited_queue_retry && attempts.len() >= max_attempts)
-                || Instant::now() >= overall_deadline
+            if round > 0
+                && provider.key_strategy == KeyStrategy::Sequential
+                && ordered_keys.len() > 1
             {
-                break 'providers;
-            }
-            let kr = state.runtime.key_runtime(&key);
-            if !kr.is_usable(now_ms()) {
-                continue;
+                let rot = round % ordered_keys.len();
+                ordered_keys.rotate_left(rot);
             }
 
-            // Acquire per-key concurrency permit (released automatically when dropped or stream ends)
-            let key_conc_limit = key
-                .max_concurrency
-                .unwrap_or(provider.max_concurrency)
-                .max(0) as u32;
-            let Some(permit) = kr.try_acquire(key_conc_limit) else {
-                continue;
-            };
-
-            let api_key = match decrypt_secret(&key.key_enc, state.config.encryption_key.as_str()) {
-                Ok(k) => k,
-                Err(_) => {
-                    let reason = "cannot decrypt key (ENCRYPTION_KEY changed?)".to_string();
-                    attempts.push(Attempt {
-                        provider_id: provider.id,
-                        provider: provider.name.clone(),
-                        key_id: key.id,
-                        key: if key.alias.is_empty() {
-                            key.key_hint.clone()
-                        } else {
-                            key.alias.clone()
-                        },
-                        model: upstream_model
-                            .clone()
-                            .or_else(|| model.clone())
-                            .unwrap_or_default(),
-                        status: 0,
-                        action: ErrorAction::InvalidKey.as_str().to_string(),
-                        reason: Some(reason.clone()),
-                        ms: 0,
-                    });
-                    last_failure = Some(FailureInfo {
-                        status: 0,
-                        text: reason.clone(),
-                        headers: None,
-                        cls: Classification {
-                            action: ErrorAction::InvalidKey,
-                            rule_id: None,
-                            cooldown_s: None,
-                            reason,
-                        },
-                    });
-                    continue;
-                }
-            };
-
-            if !attempts.is_empty()
-                && !unlimited_queue_retry
-                && !state.runtime.retry_budget.try_consume_retry()
-            {
-                if queue_retries > 0 {
-                    continue;
-                }
-                retry_budget_exhausted = true;
-                break 'providers;
-            }
-
-            let upstream_headers = build_upstream_headers(
-                &incoming_headers,
-                target_format,
-                api_key.as_str(),
-                &provider.extra_headers,
-            );
-            let attempt_started = Instant::now();
-            gateway_overhead_ms += processing_mark.elapsed().as_millis() as i64;
-
-            let remaining_deadline = overall_deadline.saturating_duration_since(Instant::now());
-            let provider_timeout =
-                Duration::from_millis(provider.timeout_ms.clamp(1_000, 300_000) as u64);
-            let req_timeout = remaining_deadline.min(provider_timeout);
-
-            let mut req_builder = state
-                .upstream
-                .http()
-                .request(method.clone(), &upstream_url)
-                .headers(upstream_headers);
-            if let Some(ref b) = upstream_body {
-                req_builder = req_builder.body(b.clone());
-            }
-
-            let send_res = tokio::time::timeout(req_timeout, req_builder.send()).await;
-
-            let attempt_key_label = if key.alias.is_empty() {
-                key.key_hint.clone()
-            } else {
-                key.alias.clone()
-            };
-            let attempt_model = upstream_model
-                .clone()
-                .or_else(|| model.clone())
-                .unwrap_or_default();
-
-            let mut attempt_record = Attempt {
-                provider_id: provider.id,
-                provider: provider.name.clone(),
-                key_id: key.id,
-                key: attempt_key_label,
-                model: attempt_model,
-                status: 0,
-                action: "OK".to_string(),
-                reason: None,
-                ms: 0,
-            };
-
-            let failure: FailureInfo = match send_res {
-                Err(_) => {
-                    let msg = format!("timeout after {} ms", req_timeout.as_millis());
-                    attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                    FailureInfo {
-                        status: 0,
-                        text: msg.clone(),
-                        headers: None,
-                        cls: classify(&config.rules, provider.id, 0, &msg, None),
-                    }
-                }
-                Ok(Err(err)) => {
-                    let msg = format!("network error: {err}");
-                    attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                    FailureInfo {
-                        status: 0,
-                        text: msg.clone(),
-                        headers: None,
-                        cls: classify(&config.rules, provider.id, 0, &msg, None),
-                    }
-                }
-                Ok(Ok(up_res)) => {
-                    let status = up_res.status().as_u16();
-                    let up_headers = up_res.headers().clone();
-                    attempt_record.status = status;
-
-                    let content_type = up_headers
-                        .get(axum::http::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let retry_after = up_headers
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-
-                    if !(200..300).contains(&status) {
-                        let body_text = up_res.text().await.unwrap_or_default();
-                        attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                        FailureInfo {
-                            status,
-                            cls: classify(
-                                &config.rules,
-                                provider.id,
-                                status,
-                                &body_text,
-                                retry_after.as_deref(),
-                            ),
-                            text: body_text,
-                            headers: Some(up_headers),
+            // Compute target format, mapped model, rewritten body, and SSRF check once per provider.
+            if prepared[provider_idx].is_none() {
+                let target_format = if provider.formats.contains(&format) {
+                    format
+                } else if provider.protocol_mode == ProtocolMode::Translate {
+                    match format {
+                        WireFormat::OpenAiChat
+                            if provider.formats.contains(&WireFormat::Anthropic) =>
+                        {
+                            WireFormat::Anthropic
                         }
-                    } else if content_type.contains("text/event-stream") {
-                        let peek_timeout = req_timeout
-                            .saturating_sub(attempt_started.elapsed())
-                            .max(Duration::from_secs(2));
-                        let byte_stream = up_res.bytes_stream();
-                        match peek_sse_stream(byte_stream, peek_timeout).await {
-                            Err(err_msg) => {
-                                attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                                FailureInfo {
-                                    status: 0,
-                                    cls: classify(&config.rules, provider.id, 0, &err_msg, None),
-                                    text: err_msg,
-                                    headers: Some(up_headers),
-                                }
-                            }
-                            Ok(PeekOutcome::Error { head_text }) => {
-                                attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                                FailureInfo {
-                                    status: 200,
-                                    cls: classify(
-                                        &config.rules,
-                                        provider.id,
-                                        200,
-                                        &head_text,
-                                        None,
-                                    ),
-                                    text: head_text,
-                                    headers: Some(up_headers),
-                                }
-                            }
-                            Ok(PeekOutcome::Content { head, rest }) => {
-                                let upstream_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
-                                let ttfb_ms = started_instant.elapsed().as_millis() as i64;
-                                attempt_record.ms = upstream_ttfb_ms as u64;
-                                attempts.push(attempt_record);
+                        WireFormat::Anthropic
+                            if provider.formats.contains(&WireFormat::OpenAiChat) =>
+                        {
+                            WireFormat::OpenAiChat
+                        }
+                        _ => format,
+                    }
+                } else {
+                    format
+                };
 
-                                if let Some(cp) = circuit_permit.take() {
-                                    cp.record_success(upstream_ttfb_ms as f64);
-                                }
-                                if kr.health().status != KeyStatus::Active {
-                                    let st = state.clone();
-                                    let k = key.clone();
-                                    tokio::spawn(async move {
-                                        let _ = st
-                                            .apply_key_patch(&k, KeyStatePatch::active(), false)
-                                            .await;
-                                    });
-                                }
+                let upstream_model = model.as_deref().map(|m| {
+                    mapped_target
+                        .map(|target| target.model.clone())
+                        .unwrap_or_else(|| map_model(provider, m))
+                });
+                let mapped_body: Option<Bytes> = raw_body.as_ref().map(|bytes| {
+                    if let Some(ref um) = upstream_model {
+                        if model.as_deref() != Some(um.as_str()) {
+                            return replace_request_model_bytes(bytes, model_span, um);
+                        }
+                    }
+                    bytes.clone()
+                });
 
-                                log.provider_id = Some(provider.id);
-                                log.key_id = Some(key.id);
-                                log.upstream_model = upstream_model.clone();
-                                log.status = status;
-                                log.stream = true;
-                                log.gateway_overhead_ms = gateway_overhead_ms;
-                                log.upstream_ttfb_ms = Some(upstream_ttfb_ms);
-                                log.ttfb_ms = Some(ttfb_ms);
-                                log.failovers = attempts.len().saturating_sub(1) as i64;
-                                log.attempts = attempts;
-
-                                let resolution =
-                                    resolve_price(&config.prices, upstream_model.as_deref());
-                                let idle_timeout = Duration::from_millis(
-                                    provider
-                                        .stream_idle_timeout_ms
-                                        .max(config.settings.stream_idle_timeout_ms)
-                                        .clamp(5_000, 600_000)
-                                        as u64,
-                                );
-
-                                return stream_response_to_client(
-                                    state,
-                                    provider,
-                                    status,
-                                    &up_headers,
-                                    head,
-                                    rest,
-                                    log,
-                                    started_instant,
-                                    config.prices.clone(),
-                                    resolution,
-                                    target_format,
-                                    idle_timeout,
-                                    permit,
-                                );
-                            }
+                let (upstream_path, upstream_body) = if let Some(ref b) = mapped_body {
+                    if target_format != format {
+                        if let Some((tp, tb)) =
+                            translate_request_if_needed(format, target_format, &path, b)
+                        {
+                            (tp, Some(tb))
+                        } else {
+                            (path.clone(), Some(b.clone()))
                         }
                     } else {
-                        // Non-streaming 2xx response
-                        let upstream_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
-                        let body_bytes = match up_res.bytes().await {
-                            Ok(b) => b,
-                            Err(err) => {
-                                let msg = format!("upstream read error: {err}");
-                                attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                                attempts.push(Attempt {
-                                    action: ErrorAction::UpstreamError.as_str().to_string(),
-                                    reason: Some(msg.clone()),
-                                    ..attempt_record
-                                });
-                                if let Some(cp) = circuit_permit.take() {
-                                    cp.record_upstream_failure(
-                                        provider.cb_failure_threshold as u32,
-                                        provider.cb_cooldown_s,
-                                        &msg,
-                                        now_ms(),
-                                    );
-                                }
-                                processing_mark = Instant::now();
-                                continue 'providers;
-                            }
-                        };
-                        let starts_json_obj = body_bytes
-                            .iter()
-                            .find(|b| !b.is_ascii_whitespace())
-                            .is_some_and(|&b| b == b'{');
-                        let body_text = if starts_json_obj {
-                            Some(String::from_utf8_lossy(&body_bytes))
-                        } else {
-                            None
-                        };
-                        if let Some(bt) = body_text.as_deref().filter(|t| looks_like_json_error(t))
-                        {
+                        (path.clone(), Some(b.clone()))
+                    }
+                } else {
+                    (path.clone(), None)
+                };
+
+                let upstream_url = build_upstream_url(&provider.base_url, &upstream_path, &search);
+                if let Err(err) =
+                    validate_upstream_url(&upstream_url, state.config.allow_private_upstreams)
+                {
+                    tracing::warn!(provider = %provider.name, error = %err, "SSRF check blocked provider URL");
+                    prepared[provider_idx] = Some(None);
+                } else {
+                    prepared[provider_idx] = Some(Some(PreparedProvider {
+                        target_format,
+                        upstream_model,
+                        upstream_body,
+                        upstream_url,
+                    }));
+                }
+            }
+            let Some(prep) = prepared[provider_idx].as_ref().and_then(Option::as_ref) else {
+                continue 'providers;
+            };
+            let target_format = prep.target_format;
+            let upstream_model = &prep.upstream_model;
+            let upstream_body = &prep.upstream_body;
+            let upstream_url = &prep.upstream_url;
+
+            let key_count = ordered_keys.len();
+            let mut keys = ordered_keys
+                .into_iter()
+                .enumerate()
+                .map(|(idx, key)| (idx, key, 0));
+            let mut retry_key = None;
+            while let Some((key_idx, key, queue_retries)) = retry_key.take().or_else(|| keys.next())
+            {
+                let has_more_keys = key_idx + 1 < key_count;
+                let unlimited_queue_retry = keep_retrying_pending && queue_retries > 0;
+                if (!unlimited_queue_retry && attempts.len() >= max_attempts)
+                    || Instant::now() >= overall_deadline
+                {
+                    break 'rounds;
+                }
+                let kr = state.runtime.key_runtime(&key);
+                if !kr.is_usable(now_ms()) {
+                    continue;
+                }
+
+                // Acquire per-key concurrency permit (released automatically when dropped or stream ends)
+                let key_conc_limit = key
+                    .max_concurrency
+                    .unwrap_or(provider.max_concurrency)
+                    .max(0) as u32;
+                let Some(permit) = kr.try_acquire(key_conc_limit) else {
+                    continue;
+                };
+
+                let api_key =
+                    match decrypt_secret(&key.key_enc, state.config.encryption_key.as_str()) {
+                        Ok(k) => k,
+                        Err(_) => {
+                            let reason = "cannot decrypt key (ENCRYPTION_KEY changed?)".to_string();
+                            attempts.push(Attempt {
+                                provider_id: provider.id,
+                                provider: provider.name.clone(),
+                                key_id: key.id,
+                                key: if key.alias.is_empty() {
+                                    key.key_hint.clone()
+                                } else {
+                                    key.alias.clone()
+                                },
+                                model: upstream_model
+                                    .clone()
+                                    .or_else(|| model.clone())
+                                    .unwrap_or_default(),
+                                status: 0,
+                                action: ErrorAction::InvalidKey.as_str().to_string(),
+                                reason: Some(reason.clone()),
+                                ms: 0,
+                            });
+                            last_failure = Some(FailureInfo {
+                                status: 0,
+                                text: reason.clone(),
+                                headers: None,
+                                cls: Classification {
+                                    action: ErrorAction::InvalidKey,
+                                    rule_id: None,
+                                    cooldown_s: None,
+                                    reason,
+                                },
+                            });
+                            continue;
+                        }
+                    };
+
+                if enforce_retry_budget
+                    && !attempts.is_empty()
+                    && !unlimited_queue_retry
+                    && !state.runtime.retry_budget.try_consume_retry()
+                {
+                    if queue_retries > 0 {
+                        continue;
+                    }
+                    retry_budget_exhausted = true;
+                    break 'rounds;
+                }
+
+                let upstream_headers = build_upstream_headers(
+                    &incoming_headers,
+                    target_format,
+                    api_key.as_str(),
+                    &provider.extra_headers,
+                );
+                let attempt_started = Instant::now();
+                gateway_overhead_ms += processing_mark.elapsed().as_millis() as i64;
+
+                let remaining_deadline = overall_deadline.saturating_duration_since(Instant::now());
+                let provider_timeout =
+                    Duration::from_millis(provider.timeout_ms.clamp(1_000, 300_000) as u64);
+                let req_timeout = remaining_deadline.min(provider_timeout);
+
+                let mut req_builder = state
+                    .upstream
+                    .http()
+                    .request(method.clone(), upstream_url)
+                    .headers(upstream_headers);
+                if let Some(ref b) = upstream_body {
+                    req_builder = req_builder.body(b.clone());
+                }
+
+                let send_res = tokio::time::timeout(req_timeout, req_builder.send()).await;
+                round_made_attempt = true;
+
+                let attempt_key_label = if key.alias.is_empty() {
+                    key.key_hint.clone()
+                } else {
+                    key.alias.clone()
+                };
+                let attempt_model = upstream_model
+                    .clone()
+                    .or_else(|| model.clone())
+                    .unwrap_or_default();
+
+                let mut attempt_record = Attempt {
+                    provider_id: provider.id,
+                    provider: provider.name.clone(),
+                    key_id: key.id,
+                    key: attempt_key_label,
+                    model: attempt_model,
+                    status: 0,
+                    action: "OK".to_string(),
+                    reason: None,
+                    ms: 0,
+                };
+
+                let failure: FailureInfo = match send_res {
+                    Err(_) => {
+                        let msg = format!("timeout after {} ms", req_timeout.as_millis());
+                        attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
+                        FailureInfo {
+                            status: 0,
+                            text: msg.clone(),
+                            headers: None,
+                            cls: classify(&config.rules, provider.id, 0, &msg, None),
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("network error: {err}");
+                        attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
+                        FailureInfo {
+                            status: 0,
+                            text: msg.clone(),
+                            headers: None,
+                            cls: classify(&config.rules, provider.id, 0, &msg, None),
+                        }
+                    }
+                    Ok(Ok(up_res)) => {
+                        let status = up_res.status().as_u16();
+                        let up_headers = up_res.headers().clone();
+                        attempt_record.status = status;
+
+                        let content_type = up_headers
+                            .get(axum::http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let retry_after = up_headers
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+
+                        if !(200..300).contains(&status) {
+                            let body_text = up_res.text().await.unwrap_or_default();
                             attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
                             FailureInfo {
-                                status: 200,
-                                cls: classify(&config.rules, provider.id, 200, bt, None),
-                                text: bt.to_string(),
+                                status,
+                                cls: classify(
+                                    &config.rules,
+                                    provider.id,
+                                    status,
+                                    &body_text,
+                                    retry_after.as_deref(),
+                                ),
+                                text: body_text,
                                 headers: Some(up_headers),
                             }
-                        } else {
-                            let ttfb_ms = started_instant.elapsed().as_millis() as i64;
-                            let latency_ms = ttfb_ms;
-                            attempt_record.ms = attempt_started.elapsed().as_millis() as u64;
-                            attempts.push(attempt_record);
+                        } else if content_type.contains("text/event-stream") {
+                            let peek_timeout = req_timeout
+                                .saturating_sub(attempt_started.elapsed())
+                                .max(Duration::from_secs(2));
+                            let byte_stream = up_res.bytes_stream();
+                            match peek_sse_stream(byte_stream, peek_timeout).await {
+                                Err(err_msg) => {
+                                    attempt_record.ms =
+                                        attempt_started.elapsed().as_millis() as u64;
+                                    FailureInfo {
+                                        status: 0,
+                                        cls: classify(
+                                            &config.rules,
+                                            provider.id,
+                                            0,
+                                            &err_msg,
+                                            None,
+                                        ),
+                                        text: err_msg,
+                                        headers: Some(up_headers),
+                                    }
+                                }
+                                Ok(PeekOutcome::Error { head_text }) => {
+                                    attempt_record.ms =
+                                        attempt_started.elapsed().as_millis() as u64;
+                                    FailureInfo {
+                                        status: 200,
+                                        cls: classify(
+                                            &config.rules,
+                                            provider.id,
+                                            200,
+                                            &head_text,
+                                            None,
+                                        ),
+                                        text: head_text,
+                                        headers: Some(up_headers),
+                                    }
+                                }
+                                Ok(PeekOutcome::Content { head, rest }) => {
+                                    let upstream_ttfb_ms =
+                                        attempt_started.elapsed().as_millis() as i64;
+                                    let ttfb_ms = started_instant.elapsed().as_millis() as i64;
+                                    attempt_record.ms = upstream_ttfb_ms as u64;
+                                    attempts.push(attempt_record);
 
-                            if let Some(cp) = circuit_permit.take() {
-                                cp.record_success(upstream_ttfb_ms as f64);
-                            }
-                            if kr.health().status != KeyStatus::Active {
-                                let st = state.clone();
-                                let k = key.clone();
-                                tokio::spawn(async move {
-                                    let _ = st
-                                        .apply_key_patch(&k, KeyStatePatch::active(), false)
-                                        .await;
-                                });
-                            }
+                                    if let Some(cp) = circuit_permit.take() {
+                                        cp.record_success(upstream_ttfb_ms as f64);
+                                    }
+                                    if kr.health().status != KeyStatus::Active {
+                                        let st = state.clone();
+                                        let k = key.clone();
+                                        tokio::spawn(async move {
+                                            let _ = st
+                                                .apply_key_patch(&k, KeyStatePatch::active(), false)
+                                                .await;
+                                        });
+                                    }
 
-                            let mut usage = TokenUsage::default();
-                            if provider.parse_usage
-                                && !matches!(
-                                    target_format,
-                                    WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit
-                                )
-                            {
-                                if let Some(ref bt) = body_text {
-                                    let mut tap = UsageTap::new(target_format);
-                                    tap.read_body(bt);
-                                    usage = tap.usage;
+                                    log.provider_id = Some(provider.id);
+                                    log.key_id = Some(key.id);
+                                    log.upstream_model = upstream_model.clone();
+                                    log.status = status;
+                                    log.stream = true;
+                                    log.gateway_overhead_ms = gateway_overhead_ms;
+                                    log.upstream_ttfb_ms = Some(upstream_ttfb_ms);
+                                    log.ttfb_ms = Some(ttfb_ms);
+                                    log.failovers = attempts.len().saturating_sub(1) as i64;
+                                    log.attempts = attempts;
+
+                                    let resolution =
+                                        resolve_price(&config.prices, upstream_model.as_deref());
+                                    let idle_timeout = Duration::from_millis(
+                                        provider
+                                            .stream_idle_timeout_ms
+                                            .max(config.settings.stream_idle_timeout_ms)
+                                            .clamp(5_000, 600_000)
+                                            as u64,
+                                    );
+
+                                    return stream_response_to_client(
+                                        state,
+                                        provider,
+                                        status,
+                                        &up_headers,
+                                        head,
+                                        rest,
+                                        log,
+                                        started_instant,
+                                        config.prices.clone(),
+                                        resolution,
+                                        target_format,
+                                        idle_timeout,
+                                        permit,
+                                    );
                                 }
                             }
+                        } else {
+                            // Non-streaming 2xx response
+                            let upstream_ttfb_ms = attempt_started.elapsed().as_millis() as i64;
+                            match up_res.bytes().await {
+                                Err(err) => {
+                                    let msg = format!("upstream read error: {err}");
+                                    attempt_record.ms =
+                                        attempt_started.elapsed().as_millis() as u64;
+                                    FailureInfo {
+                                        status: 0,
+                                        text: msg.clone(),
+                                        headers: Some(up_headers),
+                                        cls: classify(&config.rules, provider.id, 0, &msg, None),
+                                    }
+                                }
+                                Ok(body_bytes) => {
+                                    let starts_json_obj = body_bytes
+                                        .iter()
+                                        .find(|b| !b.is_ascii_whitespace())
+                                        .is_some_and(|&b| b == b'{');
+                                    let body_text = if starts_json_obj {
+                                        Some(String::from_utf8_lossy(&body_bytes))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(bt) =
+                                        body_text.as_deref().filter(|t| looks_like_json_error(t))
+                                    {
+                                        attempt_record.ms =
+                                            attempt_started.elapsed().as_millis() as u64;
+                                        FailureInfo {
+                                            status: 200,
+                                            cls: classify(
+                                                &config.rules,
+                                                provider.id,
+                                                200,
+                                                bt,
+                                                None,
+                                            ),
+                                            text: bt.to_string(),
+                                            headers: Some(up_headers),
+                                        }
+                                    } else {
+                                        let ttfb_ms = started_instant.elapsed().as_millis() as i64;
+                                        let latency_ms = ttfb_ms;
+                                        attempt_record.ms =
+                                            attempt_started.elapsed().as_millis() as u64;
+                                        attempts.push(attempt_record);
 
-                            let resolution =
-                                resolve_price(&config.prices, upstream_model.as_deref());
-                            let priced = price_usage(
-                                &config.prices,
-                                &resolution,
-                                target_format.as_str(),
-                                &usage,
-                            );
+                                        if let Some(cp) = circuit_permit.take() {
+                                            cp.record_success(upstream_ttfb_ms as f64);
+                                        }
+                                        if kr.health().status != KeyStatus::Active {
+                                            let st = state.clone();
+                                            let k = key.clone();
+                                            tokio::spawn(async move {
+                                                let _ = st
+                                                    .apply_key_patch(
+                                                        &k,
+                                                        KeyStatePatch::active(),
+                                                        false,
+                                                    )
+                                                    .await;
+                                            });
+                                        }
 
-                            log.provider_id = Some(provider.id);
-                            log.key_id = Some(key.id);
-                            log.upstream_model = upstream_model;
-                            log.status = status;
-                            log.stream = false;
-                            log.latency_ms = latency_ms;
-                            log.gateway_overhead_ms = gateway_overhead_ms;
-                            log.upstream_ttfb_ms = Some(upstream_ttfb_ms);
-                            log.ttfb_ms = Some(ttfb_ms);
-                            log.input_tokens = usage.input;
-                            log.output_tokens = usage.output;
-                            log.cache_tokens = usage.cache;
-                            log.cache_write_tokens = usage.cache_write;
-                            log.cost_nano_usd = priced.cost_nano_usd;
-                            log.cost_reason = priced.cost_reason;
-                            log.priced_model = priced.priced_model;
-                            log.price_match_type =
-                                Some(priced.price_match_type.as_str().to_string());
-                            log.price_tier_threshold_tokens = priced.price_tier_threshold_tokens;
-                            log.cache_read_savings_nano_usd = priced.cache_read_savings_nano_usd;
-                            log.failovers = attempts.len().saturating_sub(1) as i64;
-                            log.attempts = attempts;
+                                        let mut usage = TokenUsage::default();
+                                        if provider.parse_usage
+                                            && !matches!(
+                                                target_format,
+                                                WireFormat::OpenAiImageGeneration
+                                                    | WireFormat::OpenAiImageEdit
+                                            )
+                                        {
+                                            if let Some(ref bt) = body_text {
+                                                let mut tap = UsageTap::new(target_format);
+                                                tap.read_body(bt);
+                                                usage = tap.usage;
+                                            }
+                                        }
 
-                            let extra_headers = [
-                                ("x-gateway-provider", provider.name.clone()),
-                                ("x-gateway-attempts", log.attempts.len().to_string()),
-                                ("x-gateway-overhead-ms", gateway_overhead_ms.to_string()),
-                                ("x-request-id", request_id),
-                            ];
-                            let client_headers = build_client_headers(&up_headers, &extra_headers);
-                            state.enqueue_log(log);
+                                        let resolution = resolve_price(
+                                            &config.prices,
+                                            upstream_model.as_deref(),
+                                        );
+                                        let priced = price_usage(
+                                            &config.prices,
+                                            &resolution,
+                                            target_format.as_str(),
+                                            &usage,
+                                        );
 
-                            let mut res = (
-                                StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
-                                body_bytes,
-                            )
-                                .into_response();
-                            *res.headers_mut() = client_headers;
-                            return res;
-                        }
-                    }
-                }
-            };
+                                        log.provider_id = Some(provider.id);
+                                        log.key_id = Some(key.id);
+                                        log.upstream_model = upstream_model.clone();
+                                        log.status = status;
+                                        log.stream = false;
+                                        log.latency_ms = latency_ms;
+                                        log.gateway_overhead_ms = gateway_overhead_ms;
+                                        log.upstream_ttfb_ms = Some(upstream_ttfb_ms);
+                                        log.ttfb_ms = Some(ttfb_ms);
+                                        log.input_tokens = usage.input;
+                                        log.output_tokens = usage.output;
+                                        log.cache_tokens = usage.cache;
+                                        log.cache_write_tokens = usage.cache_write;
+                                        log.cost_nano_usd = priced.cost_nano_usd;
+                                        log.cost_reason = priced.cost_reason;
+                                        log.priced_model = priced.priced_model;
+                                        log.price_match_type =
+                                            Some(priced.price_match_type.as_str().to_string());
+                                        log.price_tier_threshold_tokens =
+                                            priced.price_tier_threshold_tokens;
+                                        log.cache_read_savings_nano_usd =
+                                            priced.cache_read_savings_nano_usd;
+                                        log.failovers = attempts.len().saturating_sub(1) as i64;
+                                        log.attempts = attempts;
 
-            // Release concurrency permit before backoff or failover
-            drop(permit);
+                                        let extra_headers = [
+                                            ("x-gateway-provider", provider.name.clone()),
+                                            ("x-gateway-attempts", log.attempts.len().to_string()),
+                                            (
+                                                "x-gateway-overhead-ms",
+                                                gateway_overhead_ms.to_string(),
+                                            ),
+                                            ("x-request-id", request_id),
+                                        ];
+                                        let client_headers =
+                                            build_client_headers(&up_headers, &extra_headers);
+                                        state.enqueue_log(log);
 
-            attempt_record.action = failure.cls.action.as_str().to_string();
-            attempt_record.reason = Some(failure.cls.reason.clone());
-            attempts.push(attempt_record);
-
-            let action = failure.cls.action;
-            let reason = failure.cls.reason.clone();
-            let cooldown_s = failure.cls.cooldown_s;
-            let fail_status = failure.status;
-
-            match action {
-                ErrorAction::ClientError => {
-                    // Never retry client validation errors; return upstream 4xx directly.
-                    log.provider_id = Some(provider.id);
-                    log.key_id = Some(key.id);
-                    log.upstream_model = upstream_model;
-                    log.status = if fail_status > 0 { fail_status } else { 400 };
-                    log.latency_ms = started_instant.elapsed().as_millis() as i64;
-                    log.gateway_overhead_ms = gateway_overhead_ms;
-                    log.failovers = attempts.len().saturating_sub(1) as i64;
-                    log.error = Some(reason);
-                    log.attempts = attempts;
-
-                    let extra = [
-                        ("x-gateway-provider", provider.name.clone()),
-                        ("x-gateway-attempts", log.attempts.len().to_string()),
-                        ("x-request-id", request_id),
-                    ];
-                    let client_headers = failure
-                        .headers
-                        .as_ref()
-                        .map(|h| build_client_headers(h, &extra))
-                        .unwrap_or_else(|| {
-                            let mut h = HeaderMap::new();
-                            h.insert(
-                                axum::http::header::CONTENT_TYPE,
-                                HeaderValue::from_static("application/json"),
-                            );
-                            h
-                        });
-                    let status_code =
-                        StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
-                    state.enqueue_log(log);
-                    let mut res = (status_code, failure.text).into_response();
-                    *res.headers_mut() = client_headers;
-                    return res;
-                }
-                ErrorAction::RateLimited if is_pending_queue_rejection(fail_status, &reason) => {
-                    // The provider rejected admission to its queue. The key remains usable.
-                    let retry_after = failure.headers.as_ref().and_then(upstream_retry_after);
-                    last_failure = Some(failure);
-                    if keep_retrying_pending || attempts.len() < max_attempts {
-                        let jitter_ms = rand::thread_rng().gen_range(0..=250);
-                        if let Some(delay) = pending_queue_retry_delay(
-                            queue_retries,
-                            base_backoff_ms,
-                            jitter_ms,
-                            retry_after,
-                            keep_retrying_pending,
-                        ) {
-                            if Instant::now() + delay < overall_deadline {
-                                tokio::time::sleep(delay).await;
-                                processing_mark = Instant::now();
-                                retry_key = Some((key_idx, key, queue_retries.saturating_add(1)));
-                                continue;
+                                        let mut res = (
+                                            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                                            body_bytes,
+                                        )
+                                            .into_response();
+                                        *res.headers_mut() = client_headers;
+                                        return res;
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                ErrorAction::Exhausted | ErrorAction::InvalidKey => {
-                    if let Some(patch) = patch_for_action(
-                        provider,
-                        action,
-                        &reason,
-                        cooldown_s,
-                        fail_status,
-                        now_ms(),
-                    ) {
-                        // Apply immediately in-memory so concurrent requests skip this key without delay
-                        kr.apply_patch(&patch, now_ms(), false);
-                        let st = state.clone();
-                        let k = key.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = st.apply_key_patch(&k, patch, false).await {
-                                tracing::warn!(key_id = k.id, error = %err, "failed to persist key patch");
-                            }
-                        });
+                };
+
+                // Release concurrency permit before backoff or failover
+                drop(permit);
+
+                attempt_record.action = failure.cls.action.as_str().to_string();
+                attempt_record.reason = Some(failure.cls.reason.clone());
+                attempts.push(attempt_record);
+
+                let action = failure.cls.action;
+                let reason = failure.cls.reason.clone();
+                let cooldown_s = failure.cls.cooldown_s;
+                let fail_status = failure.status;
+
+                match action {
+                    ErrorAction::ClientError => {
+                        // Never retry client validation errors; return upstream 4xx directly.
+                        log.provider_id = Some(provider.id);
+                        log.key_id = Some(key.id);
+                        log.upstream_model = upstream_model.clone();
+                        log.status = if fail_status > 0 { fail_status } else { 400 };
+                        log.latency_ms = started_instant.elapsed().as_millis() as i64;
+                        log.gateway_overhead_ms = gateway_overhead_ms;
+                        log.failovers = attempts.len().saturating_sub(1) as i64;
+                        log.error = Some(reason);
+                        log.attempts = attempts;
+
+                        let extra = [
+                            ("x-gateway-provider", provider.name.clone()),
+                            ("x-gateway-attempts", log.attempts.len().to_string()),
+                            ("x-request-id", request_id),
+                        ];
+                        let client_headers = failure
+                            .headers
+                            .as_ref()
+                            .map(|h| build_client_headers(h, &extra))
+                            .unwrap_or_else(|| {
+                                let mut h = HeaderMap::new();
+                                h.insert(
+                                    axum::http::header::CONTENT_TYPE,
+                                    HeaderValue::from_static("application/json"),
+                                );
+                                h
+                            });
+                        let status_code =
+                            StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
+                        state.enqueue_log(log);
+                        let mut res = (status_code, failure.text).into_response();
+                        *res.headers_mut() = client_headers;
+                        return res;
                     }
-                    last_failure = Some(failure);
-                }
-                ErrorAction::RateLimited => {
-                    // Fail over to the next key/provider for this request without putting the key on cooldown.
-                    last_failure = Some(failure);
-                }
-                ErrorAction::UpstreamError => {
-                    if let Some(cp) = circuit_permit.take() {
-                        cp.record_upstream_failure(
-                            provider.cb_failure_threshold as u32,
-                            provider.cb_cooldown_s,
+                    ErrorAction::RateLimited
+                        if is_pending_queue_rejection(fail_status, &reason) =>
+                    {
+                        // The provider rejected admission to its queue. The key remains usable.
+                        let retry_after = failure.headers.as_ref().and_then(upstream_retry_after);
+                        last_failure = Some(failure);
+                        if keep_retrying_pending || attempts.len() < max_attempts {
+                            let jitter_ms = rand::thread_rng().gen_range(0..=250);
+                            if let Some(delay) = pending_queue_retry_delay(
+                                queue_retries,
+                                base_backoff_ms,
+                                jitter_ms,
+                                retry_after,
+                                keep_retrying_pending,
+                            ) {
+                                if Instant::now() + delay < overall_deadline {
+                                    tokio::time::sleep(delay).await;
+                                    processing_mark = Instant::now();
+                                    retry_key =
+                                        Some((key_idx, key, queue_retries.saturating_add(1)));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    ErrorAction::Exhausted | ErrorAction::InvalidKey => {
+                        if let Some(patch) = patch_for_action(
+                            provider,
+                            action,
                             &reason,
+                            cooldown_s,
+                            fail_status,
                             now_ms(),
-                        );
+                        ) {
+                            // Apply immediately in-memory so concurrent requests skip this key without delay
+                            kr.apply_patch(&patch, now_ms(), false);
+                            let st = state.clone();
+                            let k = key.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) = st.apply_key_patch(&k, patch, false).await {
+                                    tracing::warn!(key_id = k.id, error = %err, "failed to persist key patch");
+                                }
+                            });
+                        }
+                        last_failure = Some(failure);
                     }
-                    last_failure = Some(failure);
-                    if attempts.len() < max_attempts && has_more_providers {
-                        apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline)
-                            .await;
+                    ErrorAction::RateLimited => {
+                        // Fail over to the next key/provider without putting the key on cooldown.
+                        // Retry short-lived 429s across rounds unless upstream requested a long Retry-After.
+                        let retry_after = failure.headers.as_ref().and_then(upstream_retry_after);
+                        if fail_status != 403 {
+                            match retry_after {
+                                None => {
+                                    next_round_retryable[provider_idx] = true;
+                                }
+                                Some(secs) if secs <= PENDING_QUEUE_MAX_DELAY_SECS as i64 => {
+                                    next_round_retryable[provider_idx] = true;
+                                    round_min_delay = round_min_delay
+                                        .max(Duration::from_secs(secs.max(0) as u64));
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        last_failure = Some(failure);
                     }
-                    processing_mark = Instant::now();
-                    continue 'providers; // provider unhealthy -> try next provider
+                    ErrorAction::UpstreamError => {
+                        if let Some(cp) = circuit_permit.take() {
+                            cp.record_upstream_failure(
+                                provider.cb_failure_threshold.max(0) as u32,
+                                provider.cb_cooldown_s,
+                                &reason,
+                                now_ms(),
+                            );
+                        }
+                        if let Some(secs) = failure.headers.as_ref().and_then(upstream_retry_after)
+                        {
+                            if secs <= PENDING_QUEUE_MAX_DELAY_SECS as i64 {
+                                round_min_delay =
+                                    round_min_delay.max(Duration::from_secs(secs.max(0) as u64));
+                            }
+                        }
+                        next_round_retryable[provider_idx] = true;
+                        last_failure = Some(failure);
+                        if attempts.len() < max_attempts
+                            && has_more_providers
+                            && !apply_jittered_backoff(
+                                attempts.len(),
+                                base_backoff_ms,
+                                Duration::ZERO,
+                                overall_deadline,
+                            )
+                            .await
+                        {
+                            break 'rounds;
+                        }
+                        processing_mark = Instant::now();
+                        continue 'providers; // try next provider in this round before retrying this one
+                    }
                 }
+                if attempts.len() < max_attempts
+                    && (has_more_keys || has_more_providers)
+                    && !apply_jittered_backoff(
+                        attempts.len(),
+                        base_backoff_ms,
+                        Duration::ZERO,
+                        overall_deadline,
+                    )
+                    .await
+                {
+                    break 'rounds;
+                }
+                processing_mark = Instant::now();
             }
-            if attempts.len() < max_attempts && (has_more_keys || has_more_providers) {
-                apply_jittered_backoff(attempts.len(), base_backoff_ms, overall_deadline).await;
-            }
-            processing_mark = Instant::now();
         }
+
+        if !round_made_attempt
+            || attempts.len() >= max_attempts
+            || Instant::now() >= overall_deadline
+        {
+            break 'rounds;
+        }
+
+        let now = now_ms();
+        let any_candidate_available = candidates.iter().enumerate().any(|(idx, p)| {
+            next_round_retryable[idx]
+                && !matches!(prepared[idx], Some(None))
+                && state.runtime.provider_circuit(p.id).can_attempt_now(now)
+                && config.keys_by_provider.get(&p.id).is_some_and(|keys| {
+                    keys.iter()
+                        .any(|k| state.runtime.key_runtime(k).is_usable(now))
+                })
+        });
+        if !any_candidate_available {
+            break 'rounds;
+        }
+
+        if !apply_jittered_backoff(
+            attempts.len(),
+            base_backoff_ms,
+            round_min_delay,
+            overall_deadline,
+        )
+        .await
+        {
+            break 'rounds;
+        }
+        processing_mark = Instant::now();
+        provider_retryable = next_round_retryable;
+        round += 1;
     }
 
     // All candidate providers/keys failed or were unavailable.
@@ -1100,18 +1265,28 @@ fn upstream_retry_after(headers: &HeaderMap) -> Option<i64> {
     parse_retry_after(Some(value), chrono::Utc::now().timestamp())
 }
 
-async fn apply_jittered_backoff(attempt_num: usize, base_ms: u64, deadline: Instant) {
+async fn apply_jittered_backoff(
+    attempt_num: usize,
+    base_ms: u64,
+    min_delay: Duration,
+    deadline: Instant,
+) -> bool {
     let shift = attempt_num.saturating_sub(1).min(4) as u32;
     let cap = (base_ms.saturating_mul(1u64 << shift)).min(2_000);
+    let low = cap / 2;
     let sleep_ms = {
         let mut rng = rand::thread_rng();
-        rng.gen_range(0..=cap)
+        rng.gen_range(low..=cap)
     };
+    let dur = Duration::from_millis(sleep_ms).max(min_delay);
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let dur = Duration::from_millis(sleep_ms).min(remaining);
+    if dur >= remaining {
+        return false;
+    }
     if !dur.is_zero() {
         tokio::time::sleep(dur).await;
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -19,6 +19,7 @@ interface SettingField {
   min: number;
   max: number;
   step: number;
+  hint?: string;
 }
 
 const groups: { label: string; fields: SettingField[] }[] = [
@@ -26,7 +27,7 @@ const groups: { label: string; fields: SettingField[] }[] = [
     label: 'Retries',
     fields: [
       { key: 'max_attempts', label: 'Maximum failover attempts', unit: 'attempts', min: 1, max: 40, step: 1 },
-      { key: 'retry_budget_percent', label: 'Retry budget', unit: 'percent', min: 5, max: 100, step: 1 },
+      { key: 'retry_budget_percent', label: 'Retry budget', unit: 'percent', min: 0, max: 100, step: 1, hint: '0 disables the retry budget cap' },
       { key: 'retry_base_backoff_ms', label: 'Retry base backoff', unit: 'ms', min: 20, max: 5000, step: 1 },
     ],
   },
@@ -247,7 +248,7 @@ export function SettingsPage() {
                         >
                           <Label>{field.label}</Label>
                           <Input className="min-h-11 w-full text-base tabular-nums" min={field.min} max={field.max} step={field.step} />
-                          <Description className="text-foreground/80">{range(field)}{field.step === 0.5 ? ' in half-hour increments' : ''}</Description>
+                          <Description className="text-foreground/80">{range(field)}{field.step === 0.5 ? ' in half-hour increments' : ''}{field.hint ? ` · ${field.hint}` : ''}</Description>
                           {errors[field.key] ? <FieldError className="text-danger-soft-foreground">{errors[field.key]}</FieldError> : null}
                         </TextField>
                       ))}

@@ -253,6 +253,24 @@ impl ProviderCircuit {
         }
     }
 
+    /// Read-only check for whether this circuit currently allows a new attempt.
+    pub fn can_attempt_now(&self, now: i64) -> bool {
+        let inner = self.inner.read().expect("circuit lock");
+        match inner.state {
+            CircuitState::Closed => true,
+            CircuitState::Open => inner.open_until_ms.unwrap_or(0) <= now,
+            CircuitState::HalfOpen => !inner.half_open_probe_in_flight,
+        }
+    }
+
+    /// Ensure an isolated circuit closes immediately when circuit breaking is disabled (`threshold == 0`).
+    pub fn close_if_disabled(&self) {
+        let mut inner = self.inner.write().expect("circuit lock");
+        inner.state = CircuitState::Closed;
+        inner.open_until_ms = None;
+        inner.half_open_probe_in_flight = false;
+    }
+
     fn release_half_open_probe(&self) {
         let mut inner = self.inner.write().expect("circuit lock");
         if inner.state == CircuitState::HalfOpen {
@@ -284,10 +302,12 @@ impl ProviderCircuit {
         inner.half_open_probe_in_flight = false;
         inner.last_error = Some(reason.chars().take(240).collect());
 
-        let effective_threshold = threshold.max(1);
-        if inner.state == CircuitState::HalfOpen
-            || inner.consecutive_failures >= effective_threshold
-        {
+        if threshold == 0 {
+            inner.state = CircuitState::Closed;
+            inner.open_until_ms = None;
+            return;
+        }
+        if inner.state == CircuitState::HalfOpen || inner.consecutive_failures >= threshold {
             inner.state = CircuitState::Open;
             inner.open_until_ms = Some(now + cooldown_s.max(5) * 1000);
         }
@@ -345,7 +365,7 @@ impl RetryBudget {
     /// Deposit budget credits on every incoming request (`budget_percent` of 100).
     pub fn deposit_request(&self, budget_percent: i64) {
         self.refill_time();
-        let credit = budget_percent.clamp(5, 100);
+        let credit = budget_percent.clamp(1, 100);
         let mut cur = self.tokens.load(Ordering::Relaxed);
         loop {
             let next = (cur + credit).min(self.max_tokens);
@@ -460,10 +480,15 @@ impl RuntimeState {
         }
         self.key_runtimes.retain(|id, _| live_key_ids.contains(id));
 
-        for &pid in next.providers.keys() {
-            self.circuits
+        for (&pid, provider) in &next.providers {
+            let circuit = self
+                .circuits
                 .entry(pid)
-                .or_insert_with(|| Arc::new(ProviderCircuit::default()));
+                .or_insert_with(|| Arc::new(ProviderCircuit::default()))
+                .clone();
+            if provider.cb_failure_threshold <= 0 {
+                circuit.close_if_disabled();
+            }
         }
         self.circuits
             .retain(|pid, _| next.providers.contains_key(pid));
@@ -718,5 +743,34 @@ mod tests {
         let next_probe = cb.acquire_permit(12_100).expect("probe slot released");
         next_probe.record_success(20.0);
         assert!(cb.acquire_permit(12_200).is_some());
+    }
+
+    #[test]
+    fn circuit_breaker_disabled_when_threshold_is_zero() {
+        let cb = Arc::new(ProviderCircuit::default());
+        for i in 0..10 {
+            let permit = cb.acquire_permit(1000 + i).expect("never isolated");
+            permit.record_upstream_failure(0, 60, "502 bad gateway", 1000 + i);
+        }
+        let snap = cb.snapshot(1, 2000);
+        assert_eq!(snap.state, CircuitState::Closed);
+        assert_eq!(snap.open_until_ms, None);
+        assert_eq!(snap.consecutive_failures, 10);
+        assert_eq!(snap.total_failures, 10);
+        assert!(cb.can_attempt_now(2000));
+        assert!(cb.acquire_permit(2000).is_some());
+
+        // Re-opening explicitly then disabling closes immediately while keeping counters.
+        cb.acquire_permit(2000)
+            .unwrap()
+            .record_upstream_failure(1, 60, "503", 2000);
+        assert_eq!(cb.snapshot(1, 2500).state, CircuitState::Open);
+        assert!(!cb.can_attempt_now(2500));
+        cb.close_if_disabled();
+        let closed = cb.snapshot(1, 2500);
+        assert_eq!(closed.state, CircuitState::Closed);
+        assert_eq!(closed.open_until_ms, None);
+        assert_eq!(closed.total_failures, 11);
+        assert!(cb.can_attempt_now(2500));
     }
 }

@@ -122,7 +122,7 @@ async fn update_settings(
             "retry_budget_percent",
             body.retry_budget_percent
                 .unwrap_or(cur.retry_budget_percent)
-                .clamp(5, 100)
+                .clamp(0, 100)
                 .to_string(),
         ),
         (
@@ -552,6 +552,7 @@ async fn get_system_health(State(state): State<AppState>) -> AdminResult<impl In
             "name": p.name,
             "base_url": p.base_url,
             "enabled": p.enabled,
+            "cb_failure_threshold": p.cb_failure_threshold,
             "health_status": p.health_status,
             "last_health_check_at": p.last_health_check_at,
             "last_health_error": p.last_health_error,
