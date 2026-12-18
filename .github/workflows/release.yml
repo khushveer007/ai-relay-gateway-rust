@@ -351,7 +351,7 @@ jobs:
             org.opencontainers.image.revision=${{ needs.prepare.outputs.ref }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=docker-{0},ignore-error=true', matrix.arch) || '' }}
       - name: Export image digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
