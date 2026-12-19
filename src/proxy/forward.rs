@@ -28,10 +28,10 @@ use crate::domain::routing::{
 use crate::domain::runtime::{patch_for_action, KeyPermit};
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format,
-    error_response, extract_client_tokens, extract_request_model, looks_like_json_error,
-    replace_request_model_bytes, translate_request_if_needed,
+    disable_request_streaming, error_response, extract_client_tokens, extract_request_model,
+    looks_like_json_error, replace_request_model_bytes, translate_request_if_needed,
 };
-use crate::proxy::sse::{peek_sse_stream, PeekOutcome, UsageTap};
+use crate::proxy::sse::{peek_sse_stream, synthesize_sse_from_json, PeekOutcome, UsageTap};
 use crate::security::validate_upstream_url;
 use crate::state::AppState;
 
@@ -53,6 +53,7 @@ struct PreparedProvider {
     upstream_model: Option<String>,
     upstream_body: Option<Bytes>,
     upstream_url: String,
+    forced_non_stream: bool,
 }
 
 struct GatewayConcurrencyGuard {
@@ -498,7 +499,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     bytes.clone()
                 });
 
-                let (upstream_path, upstream_body) = if let Some(ref b) = mapped_body {
+                let (upstream_path, mut upstream_body) = if let Some(ref b) = mapped_body {
                     if target_format != format {
                         if let Some((tp, tb)) =
                             translate_request_if_needed(format, target_format, &path, b)
@@ -514,6 +515,16 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     (path.clone(), None)
                 };
 
+                let mut forced_non_stream = false;
+                if !provider.supports_streaming {
+                    if let Some(ref body) = upstream_body {
+                        if let Some(rewritten) = disable_request_streaming(body, target_format) {
+                            upstream_body = Some(rewritten);
+                            forced_non_stream = true;
+                        }
+                    }
+                }
+
                 let upstream_url = build_upstream_url(&provider.base_url, &upstream_path, &search);
                 if let Err(err) =
                     validate_upstream_url(&upstream_url, state.config.allow_private_upstreams)
@@ -526,6 +537,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         upstream_model,
                         upstream_body,
                         upstream_url,
+                        forced_non_stream,
                     }));
                 }
             }
@@ -616,12 +628,23 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     break 'rounds;
                 }
 
-                let upstream_headers = build_upstream_headers(
+                let mut upstream_headers = build_upstream_headers(
                     &incoming_headers,
                     target_format,
                     api_key.as_str(),
                     &provider.extra_headers,
                 );
+                if prep.forced_non_stream
+                    && !provider
+                        .extra_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("accept"))
+                {
+                    upstream_headers.insert(
+                        axum::http::header::ACCEPT,
+                        HeaderValue::from_static("application/json"),
+                    );
+                }
                 let attempt_started = Instant::now();
                 gateway_overhead_ms += processing_mark.elapsed().as_millis() as i64;
 
@@ -903,11 +926,18 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                             &usage,
                                         );
 
+                                        let synthesized_sse = if prep.forced_non_stream {
+                                            synthesize_sse_from_json(target_format, &body_bytes)
+                                        } else {
+                                            None
+                                        };
+                                        let is_synthesized_sse = synthesized_sse.is_some();
+
                                         log.provider_id = Some(provider.id);
                                         log.key_id = Some(key.id);
                                         log.upstream_model = upstream_model.clone();
                                         log.status = status;
-                                        log.stream = false;
+                                        log.stream = is_synthesized_sse;
                                         log.latency_ms = latency_ms;
                                         log.gateway_overhead_ms = gateway_overhead_ms;
                                         log.upstream_ttfb_ms = Some(upstream_ttfb_ms);
@@ -937,13 +967,33 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                             ),
                                             ("x-request-id", request_id),
                                         ];
-                                        let client_headers =
+                                        let mut client_headers =
                                             build_client_headers(&up_headers, &extra_headers);
+                                        let response_body = if let Some(sse_bytes) = synthesized_sse
+                                        {
+                                            client_headers.insert(
+                                                axum::http::header::CONTENT_TYPE,
+                                                HeaderValue::from_static(
+                                                    "text/event-stream; charset=utf-8",
+                                                ),
+                                            );
+                                            client_headers.insert(
+                                                axum::http::header::CACHE_CONTROL,
+                                                HeaderValue::from_static("no-cache, no-transform"),
+                                            );
+                                            client_headers.insert(
+                                                HeaderName::from_static("x-accel-buffering"),
+                                                HeaderValue::from_static("no"),
+                                            );
+                                            sse_bytes
+                                        } else {
+                                            body_bytes
+                                        };
                                         state.enqueue_log(log);
 
                                         let mut res = (
                                             StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
-                                            body_bytes,
+                                            response_body,
                                         )
                                             .into_response();
                                         *res.headers_mut() = client_headers;

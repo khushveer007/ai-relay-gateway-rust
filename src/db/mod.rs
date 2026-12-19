@@ -216,6 +216,7 @@ pub fn parse_provider_row(r: &sqlx::sqlite::SqliteRow) -> Provider {
         recheck_hours: r.get("recheck_hours"),
         test_model: r.get("test_model"),
         parse_usage: r.get::<i64, _>("parse_usage") == 1,
+        supports_streaming: r.get::<i64, _>("supports_streaming") == 1,
         timeout_ms: r.get("timeout_ms"),
         stream_idle_timeout_ms: r.get("stream_idle_timeout_ms"),
         max_concurrency: r.get("max_concurrency"),
@@ -768,6 +769,8 @@ pub struct ProviderBackup {
     pub test_model: Option<String>,
     #[serde(default = "default_true")]
     pub parse_usage: bool,
+    #[serde(default = "default_true")]
+    pub supports_streaming: bool,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: i64,
     #[serde(default = "default_idle_timeout_ms")]
@@ -949,6 +952,7 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
             recheck_hours: p.recheck_hours,
             test_model: p.test_model,
             parse_usage: p.parse_usage,
+            supports_streaming: p.supports_streaming,
             timeout_ms: p.timeout_ms,
             stream_idle_timeout_ms: p.stream_idle_timeout_ms,
             max_concurrency: p.max_concurrency,
@@ -1115,9 +1119,9 @@ pub async fn restore_config_bundle(
                 name, provider_type, base_url, formats, protocol_mode, key_strategy,
                 model_map, models, model_allowlist, balance_mode, balance_path, balance_field,
                 balance_divisor, recheck_mode, recheck_hours, test_model, parse_usage,
-                timeout_ms, stream_idle_timeout_ms, max_concurrency, cb_failure_threshold,
-                cb_cooldown_s, extra_headers, enabled
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                supports_streaming, timeout_ms, stream_idle_timeout_ms, max_concurrency,
+                cb_failure_threshold, cb_cooldown_s, extra_headers, enabled
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&p.name)
         .bind(&p.provider_type)
@@ -1136,6 +1140,7 @@ pub async fn restore_config_bundle(
         .bind(p.recheck_hours)
         .bind(&p.test_model)
         .bind(if p.parse_usage { 1i64 } else { 0i64 })
+        .bind(if p.supports_streaming { 1i64 } else { 0i64 })
         .bind(p.timeout_ms)
         .bind(p.stream_idle_timeout_ms)
         .bind(p.max_concurrency)
@@ -1410,6 +1415,7 @@ pub async fn import_from_legacy_sqlite(
             recheck_hours: r.get("recheck_hours"),
             test_model: r.get("test_model"),
             parse_usage: r.get::<i64, _>("parse_usage") == 1,
+            supports_streaming: true,
             timeout_ms: r.get("timeout_ms"),
             stream_idle_timeout_ms: 90_000,
             max_concurrency: 0,

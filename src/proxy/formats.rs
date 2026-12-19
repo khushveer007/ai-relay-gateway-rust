@@ -360,6 +360,82 @@ pub fn replace_model_bytes(body: &Bytes, span: Option<ModelByteSpan>, new_model:
     out.freeze()
 }
 
+/// Structural top-level JSON scanner that reports whether `"stream": true` is set
+/// without parsing the full request payload into a DOM.
+pub fn request_wants_stream(body: &[u8]) -> bool {
+    let mut i = skip_ws(body, 0);
+    if i >= body.len() || body[i] != b'{' {
+        return false;
+    }
+    i += 1;
+
+    loop {
+        i = skip_ws(body, i);
+        if i >= body.len() || body[i] == b'}' {
+            return false;
+        }
+        if body[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if body[i] != b'"' {
+            return false;
+        }
+        let Some((key_start, key_end)) = scan_json_string(body, i) else {
+            return false;
+        };
+        let key_slice = &body[key_start + 1..key_end - 1];
+        i = skip_ws(body, key_end);
+        if i >= body.len() || body[i] != b':' {
+            return false;
+        }
+        i = skip_ws(body, i + 1);
+        if i >= body.len() {
+            return false;
+        }
+
+        if key_slice == b"stream" {
+            return body.get(i..i + 4) == Some(b"true")
+                && body
+                    .get(i + 4)
+                    .is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'));
+        }
+
+        let Some(next) = skip_json_value(body, i) else {
+            return false;
+        };
+        i = next;
+    }
+}
+
+/// Rewrite a streaming JSON request body to `"stream": false` for providers that do not support
+/// upstream streaming, preserving all unknown fields. Removes `"stream_options"` on OpenAI Chat
+/// requests because upstreams reject `stream_options` when `stream` is `false`.
+pub fn disable_request_streaming(body: &Bytes, format: WireFormat) -> Option<Bytes> {
+    if !matches!(
+        format,
+        WireFormat::OpenAiChat | WireFormat::OpenAiResponses | WireFormat::Anthropic
+    ) {
+        return None;
+    }
+    if !request_wants_stream(body) {
+        return None;
+    }
+    let Value::Object(mut obj) = serde_json::from_slice::<Value>(body).ok()? else {
+        return None;
+    };
+    if obj.get("stream").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    obj.insert("stream".to_string(), Value::Bool(false));
+    if format == WireFormat::OpenAiChat {
+        obj.remove("stream_options");
+    }
+    serde_json::to_vec(&Value::Object(obj))
+        .ok()
+        .map(Bytes::from)
+}
+
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
         i += 1;
@@ -659,5 +735,51 @@ mod tests {
             build_upstream_url("https://relay.example.com", "/v1/chat/completions", "?x=1"),
             "https://relay.example.com/v1/chat/completions?x=1"
         );
+    }
+
+    #[test]
+    fn request_wants_stream_scans_top_level_only() {
+        assert!(request_wants_stream(
+            br#"{"model":"gpt-5","stream":true,"messages":[]}"#
+        ));
+        assert!(request_wants_stream(
+            br#"{"messages":[{"content":"hello"}],"stream": true }"#
+        ));
+        assert!(!request_wants_stream(
+            br#"{"model":"gpt-5","stream":false}"#
+        ));
+        assert!(!request_wants_stream(
+            br#"{"model":"gpt-5","messages":[{"content":"\"stream\":true"}],"nested":{"stream":true}}"#
+        ));
+        assert!(!request_wants_stream(
+            br#"{"model":"gpt-5","stream":"true"}"#
+        ));
+        assert!(!request_wants_stream(b"not json"));
+    }
+
+    #[test]
+    fn disable_request_streaming_rewrites_and_preserves_unknown_fields() {
+        let chat = Bytes::from_static(
+            br#"{"model":"gpt-5","stream":true,"stream_options":{"include_usage":true},"extra":{"keep":42},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let rewritten = disable_request_streaming(&chat, WireFormat::OpenAiChat).unwrap();
+        let parsed: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["stream"], false);
+        assert!(parsed.get("stream_options").is_none());
+        assert_eq!(parsed["extra"]["keep"], 42);
+        assert_eq!(parsed["model"], "gpt-5");
+
+        let responses = Bytes::from_static(
+            br#"{"model":"gpt-5","stream":true,"reasoning":{"effort":"high"},"input":"hi"}"#,
+        );
+        let rewritten_resp =
+            disable_request_streaming(&responses, WireFormat::OpenAiResponses).unwrap();
+        let parsed_resp: Value = serde_json::from_slice(&rewritten_resp).unwrap();
+        assert_eq!(parsed_resp["stream"], false);
+        assert_eq!(parsed_resp["reasoning"]["effort"], "high");
+
+        let non_stream = Bytes::from_static(br#"{"model":"gpt-5","stream":false}"#);
+        assert!(disable_request_streaming(&non_stream, WireFormat::OpenAiChat).is_none());
+        assert!(disable_request_streaming(&chat, WireFormat::OpenAiImageGeneration).is_none());
     }
 }

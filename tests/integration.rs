@@ -2560,3 +2560,715 @@ async fn test_transient_upstream_errors_keep_retrying_without_circuit_lockout() 
         ai_relay_gateway::domain::runtime::CircuitState::Closed
     );
 }
+
+#[tokio::test]
+async fn test_provider_supports_streaming_option_proxy_admin_backup_and_failover() {
+    use axum::http::header::ACCEPT;
+    use tokio::sync::Mutex;
+
+    let h = TestHarness::new(true).await;
+    sqlx::query("UPDATE settings SET value = '20' WHERE key = 'retry_base_backoff_ms'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    // 1. Admin API: default supports_streaming=true, explicit supports_streaming=false, and PUT toggle.
+    let login = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": h.admin_password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let login_body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(login.into_body(), 4096).await.unwrap())
+            .unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap().to_string();
+
+    type CapturedChatReq = (Value, Option<String>);
+    let captured_chat: Arc<Mutex<Vec<CapturedChatReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_resp: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_anth: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_chat_srv = captured_chat.clone();
+    let captured_resp_srv = captured_resp.clone();
+    let captured_anth_srv = captured_anth.clone();
+
+    let non_stream_url = spawn_mock_server(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                    let captured = captured_chat_srv.clone();
+                    async move {
+                        let accept = headers
+                            .get(ACCEPT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        captured.lock().await.push((body.clone(), accept));
+                        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": {"message": "streaming not supported"}})),
+                            )
+                                .into_response();
+                        }
+                        if body.get("stream_options").is_some() {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": {"message": "stream_options requires stream=true"}})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "id": "chatcmpl-nonstream",
+                            "object": "chat.completion",
+                            "created": 1700000000,
+                            "model": "gemini-4-neon",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Hello from non-streaming chat!",
+                                    "reasoning_content": "Brief reasoning",
+                                    "tool_calls": [{
+                                        "id": "call_chat_1",
+                                        "type": "function",
+                                        "function": {"name": "lookup", "arguments": "{\"q\":\"rust\"}"}
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 100,
+                                "completion_tokens": 40,
+                                "total_tokens": 140
+                            }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |Json(body): Json<Value>| {
+                    let captured = captured_resp_srv.clone();
+                    async move {
+                        captured.lock().await.push(body.clone());
+                        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({"error": {"message": "streaming unsupported"}})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "id": "resp-nonstream",
+                            "object": "response",
+                            "created_at": 1700000000,
+                            "status": "completed",
+                            "model": "gpt-6.3-astra",
+                            "output": [
+                                {
+                                    "id": "msg_nonstream",
+                                    "type": "message",
+                                    "status": "completed",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "Hello from responses!", "annotations": []}]
+                                },
+                                {
+                                    "id": "fc_nonstream",
+                                    "type": "function_call",
+                                    "status": "completed",
+                                    "call_id": "call_resp_1",
+                                    "name": "read_file",
+                                    "arguments": "{\"path\":\"Cargo.toml\"}"
+                                }
+                            ],
+                            "usage": {
+                                "input_tokens": 200,
+                                "output_tokens": 55,
+                                "total_tokens": 255
+                            }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(move |Json(body): Json<Value>| {
+                    let captured = captured_anth_srv.clone();
+                    async move {
+                        captured.lock().await.push(body.clone());
+                        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"type": "error", "error": {"type": "invalid_request_error", "message": "streaming unsupported"}})),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "id": "msg-nonstream",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-5-5",
+                            "content": [
+                                {"type": "thinking", "thinking": "Thinking...", "signature": "sig_1"},
+                                {"type": "text", "text": "Hello from Anthropic!"},
+                                {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "pwd"}}
+                            ],
+                            "stop_reason": "tool_use",
+                            "stop_sequence": null,
+                            "usage": {
+                                "input_tokens": 80,
+                                "output_tokens": 30
+                            }
+                        }))
+                        .into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    // Create provider with default supports_streaming (true) via Admin API
+    let create_default = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "default-stream-provider",
+                        "base_url": non_stream_url,
+                        "keys": "sk-default-stream",
+                        "add_to_default": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_default.status(), StatusCode::CREATED);
+    let default_created: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_default.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let default_pid = default_created["id"].as_i64().unwrap();
+
+    // Create provider with supports_streaming=false via Admin API
+    let create_non_stream = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "non-stream-provider",
+                        "base_url": non_stream_url,
+                        "supports_streaming": false,
+                        "keys": "sk-non-stream",
+                        "add_to_default": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_non_stream.status(), StatusCode::CREATED);
+    let non_stream_created: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_non_stream.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let non_stream_pid = non_stream_created["id"].as_i64().unwrap();
+
+    // Verify GET /api/admin/providers exposes supports_streaming accurately
+    let list_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/providers")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_res.into_body(), 32_768)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let providers = list_body["providers"].as_array().unwrap();
+    assert_eq!(
+        providers.iter().find(|p| p["id"] == default_pid).unwrap()["supports_streaming"],
+        true
+    );
+    assert_eq!(
+        providers
+            .iter()
+            .find(|p| p["id"] == non_stream_pid)
+            .unwrap()["supports_streaming"],
+        false
+    );
+
+    // Toggle supports_streaming via PUT /api/admin/providers/:id and back to false
+    let toggle_on = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/admin/providers/{non_stream_pid}"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"supports_streaming": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggle_on.status(), StatusCode::OK);
+    assert!(h.state.runtime.config.load().providers[&non_stream_pid].supports_streaming);
+
+    let toggle_off = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/admin/providers/{non_stream_pid}"))
+                .header(COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"supports_streaming": false}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggle_off.status(), StatusCode::OK);
+    assert!(!h.state.runtime.config.load().providers[&non_stream_pid].supports_streaming);
+
+    // 2. Backup/restore preserves supports_streaming=false and defaults missing field to true.
+    let bundle = export_config_bundle(&h.state.db).await.unwrap();
+    assert!(
+        !bundle
+            .providers
+            .iter()
+            .find(|p| p.name == "non-stream-provider")
+            .unwrap()
+            .supports_streaming
+    );
+    let mut bundle_val = serde_json::to_value(&bundle).unwrap();
+    // Simulate a pre-migration backup missing `supports_streaming` on the default provider
+    for p in bundle_val["providers"].as_array_mut().unwrap() {
+        if p["name"] == "default-stream-provider" {
+            p.as_object_mut().unwrap().remove("supports_streaming");
+        }
+    }
+    let decoded_bundle: ai_relay_gateway::db::ConfigBackupBundle =
+        serde_json::from_value(bundle_val).unwrap();
+    assert!(
+        decoded_bundle
+            .providers
+            .iter()
+            .find(|p| p.name == "default-stream-provider")
+            .unwrap()
+            .supports_streaming
+    );
+    restore_config_bundle(&h.state.db, &decoded_bundle, true)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+    let reloaded = h.state.runtime.config.load();
+    let restored_non_stream_pid = reloaded
+        .providers
+        .values()
+        .find(|p| p.name == "non-stream-provider")
+        .unwrap()
+        .id;
+    assert!(!reloaded.providers[&restored_non_stream_pid].supports_streaming);
+    assert!(
+        reloaded
+            .providers
+            .values()
+            .find(|p| p.name == "default-stream-provider")
+            .unwrap()
+            .supports_streaming
+    );
+
+    h.attach_to_default_route(&[restored_non_stream_pid]).await;
+    let gk = h.add_gateway_key("non-stream-client", None).await;
+
+    // 3. OpenAI Chat streaming client -> non-streaming provider
+    let chat_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-neon",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "extra_passthrough": "keep-me",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status(), StatusCode::OK);
+    assert!(chat_res.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let chat_body = axum::body::to_bytes(chat_res.into_body(), 16_384)
+        .await
+        .unwrap();
+    let chat_sse = std::str::from_utf8(&chat_body).unwrap();
+    assert!(chat_sse.contains("Hello from non-streaming chat!"));
+    assert!(chat_sse.contains("\"reasoning_content\":\"Brief reasoning\""));
+    assert!(chat_sse.contains("\"index\":0"));
+    assert!(chat_sse.contains("\"finish_reason\":\"tool_calls\""));
+    assert!(chat_sse.contains("\"completion_tokens\":40"));
+    assert!(chat_sse.ends_with("data: [DONE]\n\n"));
+
+    let chat_reqs = captured_chat.lock().await;
+    assert_eq!(chat_reqs.len(), 1);
+    assert_eq!(chat_reqs[0].0["stream"], false);
+    assert!(chat_reqs[0].0.get("stream_options").is_none());
+    assert_eq!(chat_reqs[0].0["extra_passthrough"], "keep-me");
+    assert_eq!(chat_reqs[0].1.as_deref(), Some("application/json"));
+    drop(chat_reqs);
+
+    // 4. OpenAI Responses streaming client -> non-streaming provider
+    let resp_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gpt-6.3-astra",
+                        "stream": true,
+                        "input": "hello"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_res.status(), StatusCode::OK);
+    assert!(resp_res.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let resp_body = axum::body::to_bytes(resp_res.into_body(), 32_768)
+        .await
+        .unwrap();
+    let resp_sse = std::str::from_utf8(&resp_body).unwrap();
+    assert!(resp_sse.contains("event: response.created\n"));
+    assert!(resp_sse.contains("event: response.output_text.delta\n"));
+    assert!(resp_sse.contains("Hello from responses!"));
+    assert!(resp_sse.contains("event: response.function_call_arguments.delta\n"));
+    assert!(resp_sse.contains("event: response.output_item.done\n"));
+    assert!(resp_sse.contains("event: response.completed\n"));
+    assert_eq!(captured_resp.lock().await[0]["stream"], false);
+
+    // 5. Anthropic Messages streaming client -> non-streaming provider
+    let anth_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", &gk)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "claude-sonnet-5-5",
+                        "max_tokens": 128,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hello"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anth_res.status(), StatusCode::OK);
+    assert!(anth_res.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("text/event-stream"));
+    let anth_body = axum::body::to_bytes(anth_res.into_body(), 32_768)
+        .await
+        .unwrap();
+    let anth_sse = std::str::from_utf8(&anth_body).unwrap();
+    assert!(anth_sse.contains("event: message_start\n"));
+    assert!(anth_sse.contains("thinking_delta"));
+    assert!(anth_sse.contains("signature_delta"));
+    assert!(anth_sse.contains("Hello from Anthropic!"));
+    assert!(anth_sse.contains("input_json_delta"));
+    assert!(anth_sse.contains("event: message_delta\n"));
+    assert!(anth_sse.contains("event: message_stop\n"));
+    assert_eq!(captured_anth.lock().await[0]["stream"], false);
+
+    // 6. Non-streaming client request to non-streaming provider stays JSON (not converted to SSE).
+    let plain_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "gemini-4-neon",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": "plain"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_res.status(), StatusCode::OK);
+    assert!(plain_res.headers()[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .contains("application/json"));
+    let plain_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(plain_res.into_body(), 16_384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plain_json["id"], "chatcmpl-nonstream");
+
+    // Wait (poll without fixed sleep flakiness) for all 4 request logs to flush and verify tokens + stream flag.
+    let mut logged: Vec<(String, i64, Option<i64>, Option<i64>)> = Vec::new();
+    for _ in 0..80 {
+        logged = sqlx::query_as(
+            "SELECT path, stream, input_tokens, output_tokens FROM request_logs ORDER BY id ASC",
+        )
+        .fetch_all(&h.state.db)
+        .await
+        .unwrap();
+        if logged.len() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(logged.len(), 4);
+    assert_eq!(
+        logged[0],
+        ("/v1/chat/completions".into(), 1, Some(100), Some(40))
+    );
+    assert_eq!(logged[1], ("/v1/responses".into(), 1, Some(200), Some(55)));
+    assert_eq!(logged[2], ("/v1/messages".into(), 1, Some(80), Some(30)));
+    assert_eq!(
+        logged[3],
+        ("/v1/chat/completions".into(), 0, Some(100), Some(40))
+    );
+
+    // 7. Failover from non-streaming primary (503) to streaming fallback preserves stream=true on fallback.
+    let p1_seen_stream = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
+    let p2_seen_stream = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
+    let p1_seen_srv = p1_seen_stream.clone();
+    let p2_seen_srv = p2_seen_stream.clone();
+
+    let failing_non_stream_url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let seen = p1_seen_srv.clone();
+            async move {
+                seen.lock()
+                    .await
+                    .push(body.get("stream").and_then(Value::as_bool));
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": "temporarily busy"}})),
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let streaming_fallback_url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let seen = p2_seen_srv.clone();
+            async move {
+                seen.lock()
+                    .await
+                    .push(body.get("stream").and_then(Value::as_bool));
+                (
+                    [(CONTENT_TYPE, "text/event-stream")],
+                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_native_sse\"}}\n\n",
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+
+    let fail_p1 = h
+        .add_provider(
+            "fail-non-stream",
+            &failing_non_stream_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-fail-p1"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    sqlx::query("UPDATE providers SET supports_streaming = 0 WHERE id = ?")
+        .bind(fail_p1)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let ok_p2 = h
+        .add_provider(
+            "ok-stream-fallback",
+            &streaming_fallback_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-ok-p2"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[fail_p1, ok_p2]).await;
+
+    let fo_res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fo_res.status(), StatusCode::OK);
+    assert_eq!(fo_res.headers()["x-gateway-provider"], "ok-stream-fallback");
+    let fo_body = axum::body::to_bytes(fo_res.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&fo_body)
+        .unwrap()
+        .contains("resp_native_sse"));
+    assert_eq!(*p1_seen_stream.lock().await, vec![Some(false)]);
+    assert_eq!(*p2_seen_stream.lock().await, vec![Some(true)]);
+
+    // 8. Key test on a supports_streaming=false Responses provider does not retry with stream=true.
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let probe_hits_srv = probe_hits.clone();
+    let probe_url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let hits = probe_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(body.get("stream").and_then(Value::as_bool), Some(true));
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": "stream parameter rejected"}})),
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await;
+    let probe_pid = h
+        .add_provider(
+            "no-stream-probe",
+            &probe_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-probe"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    sqlx::query("UPDATE providers SET supports_streaming = 0 WHERE id = ?")
+        .bind(probe_pid)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let cfg = h.state.runtime.config.load_full();
+    let provider = &cfg.providers[&probe_pid];
+    let key = &cfg.keys_by_provider[&probe_pid][0];
+    let probe_result = h
+        .state
+        .upstream
+        .test_key(
+            provider,
+            key,
+            &cfg.rules,
+            h.state.config.encryption_key.as_str(),
+        )
+        .await;
+    assert!(!probe_result.ok);
+    assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
+}
