@@ -575,6 +575,7 @@ impl UpstreamClient {
                 .send_test_probe(provider, rules, api_key.as_str(), format, &model, false)
                 .await;
             if !result.ok
+                && provider.supports_streaming
                 && format == WireFormat::OpenAiResponses
                 && result.status == 400
                 && result.message.to_ascii_lowercase().contains("stream")

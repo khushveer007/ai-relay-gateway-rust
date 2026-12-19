@@ -281,6 +281,7 @@ pub struct Provider {
     pub recheck_hours: f64,
     pub test_model: Option<String>,
     pub parse_usage: bool,
+    pub supports_streaming: bool,
     pub timeout_ms: i64,
     pub stream_idle_timeout_ms: i64,
     pub max_concurrency: i64,

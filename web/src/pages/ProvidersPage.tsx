@@ -52,6 +52,7 @@ interface ProviderFormState {
   recheck_hours: string;
   test_model: string;
   parse_usage: boolean;
+  supports_streaming: boolean;
   timeout_ms: string;
   stream_idle_timeout_ms: string;
   max_concurrency: string;
@@ -84,6 +85,7 @@ function emptyForm(): ProviderFormState {
     recheck_hours: '6',
     test_model: '',
     parse_usage: true,
+    supports_streaming: true,
     timeout_ms: '60000',
     stream_idle_timeout_ms: '90000',
     max_concurrency: '0',
@@ -123,6 +125,7 @@ function formFromProvider(p: ProviderDTO): ProviderFormState {
     recheck_hours: String(p.recheck_hours ?? 6),
     test_model: p.test_model ?? '',
     parse_usage: p.parse_usage,
+    supports_streaming: p.supports_streaming,
     timeout_ms: String(p.timeout_ms),
     stream_idle_timeout_ms: String(p.stream_idle_timeout_ms),
     max_concurrency: String(p.max_concurrency),
@@ -361,6 +364,7 @@ export function ProvidersPage() {
         recheck_hours: Number(form.recheck_hours) || 6,
         test_model: editing ? form.test_model : form.test_model || null,
         parse_usage: form.parse_usage,
+        supports_streaming: form.supports_streaming,
         timeout_ms: Number(form.timeout_ms) || 60000,
         stream_idle_timeout_ms: Number(form.stream_idle_timeout_ms) || 90000,
         max_concurrency: Number(form.max_concurrency) || 0,
@@ -498,6 +502,7 @@ export function ProvidersPage() {
       <div className="w-52 space-y-1 text-sm">
         <p>{provider.key_strategy} · {provider.protocol_mode}</p>
         {provider.model_allowlist ? <p>Strict allowlist</p> : null}
+        {!provider.supports_streaming ? <p>Non-streaming</p> : null}
         <p className="wrap-anywhere font-mono text-muted">{provider.formats.join(', ')}</p>
       </div>
     ) },
@@ -684,6 +689,12 @@ export function ProvidersPage() {
           </div>
           <ConsoleTextarea label="Model mapping" description="Use client=upstream, one mapping per line. Supports * and ? globs." value={form.model_map_text} onChange={(value) => update('model_map_text', value)} />
           <ProviderCheckbox label="Strict model allowlist" value={form.model_allowlist} onChange={(value) => update('model_allowlist', value)} />
+          <div className="space-y-1">
+            <ProviderCheckbox label="Supports streaming" value={form.supports_streaming} onChange={(value) => update('supports_streaming', value)} />
+            <p className="text-sm text-muted">
+              Disable when this provider or its models do not support upstream SSE streaming. Streaming client requests will be sent upstream with stream=false and converted back to SSE.
+            </p>
+          </div>
           {!editing ? (
             <>
               <ConsoleTextarea label="Initial API keys" description="Separate keys with newlines or commas." value={form.keys} onChange={(value) => update('keys', value)} />

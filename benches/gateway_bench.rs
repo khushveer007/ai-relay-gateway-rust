@@ -46,6 +46,7 @@ fn sample_snapshot() -> ConfigSnapshot {
                 recheck_hours: 6.0,
                 test_model: None,
                 parse_usage: true,
+                supports_streaming: true,
                 timeout_ms: 60_000,
                 stream_idle_timeout_ms: 90_000,
                 max_concurrency: 0,

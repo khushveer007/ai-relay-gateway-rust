@@ -292,6 +292,7 @@ struct ProviderUpsertBody {
     recheck_hours: Option<f64>,
     test_model: Option<Option<String>>,
     parse_usage: Option<bool>,
+    supports_streaming: Option<bool>,
     timeout_ms: Option<i64>,
     stream_idle_timeout_ms: Option<i64>,
     max_concurrency: Option<i64>,
@@ -364,6 +365,7 @@ async fn create_provider(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let parse_usage = body.parse_usage.unwrap_or(true);
+    let supports_streaming = body.supports_streaming.unwrap_or(true);
     let timeout_ms = body.timeout_ms.unwrap_or(60_000).clamp(1_000, 300_000);
     let stream_idle_timeout_ms = body
         .stream_idle_timeout_ms
@@ -395,9 +397,9 @@ async fn create_provider(
             name, provider_type, base_url, formats, protocol_mode, key_strategy,
             model_map, model_allowlist, balance_mode, balance_path, balance_field,
             balance_divisor, recheck_mode, recheck_hours, test_model, parse_usage,
-            timeout_ms, stream_idle_timeout_ms, max_concurrency, cb_failure_threshold,
-            cb_cooldown_s, extra_headers, enabled
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            supports_streaming, timeout_ms, stream_idle_timeout_ms, max_concurrency,
+            cb_failure_threshold, cb_cooldown_s, extra_headers, enabled
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&provider_type)
@@ -415,6 +417,7 @@ async fn create_provider(
     .bind(recheck_hours)
     .bind(&test_model)
     .bind(if parse_usage { 1i64 } else { 0i64 })
+    .bind(if supports_streaming { 1i64 } else { 0i64 })
     .bind(timeout_ms)
     .bind(stream_idle_timeout_ms)
     .bind(max_concurrency)
@@ -577,6 +580,9 @@ async fn update_provider(
         None => existing.test_model,
     };
     let parse_usage = body.parse_usage.unwrap_or(existing.parse_usage);
+    let supports_streaming = body
+        .supports_streaming
+        .unwrap_or(existing.supports_streaming);
     let timeout_ms = body
         .timeout_ms
         .unwrap_or(existing.timeout_ms)
@@ -605,9 +611,9 @@ async fn update_provider(
             name = ?, provider_type = ?, base_url = ?, formats = ?, protocol_mode = ?,
             key_strategy = ?, model_map = ?, model_allowlist = ?, balance_mode = ?,
             balance_path = ?, balance_field = ?, balance_divisor = ?, recheck_mode = ?,
-            recheck_hours = ?, test_model = ?, parse_usage = ?, timeout_ms = ?,
-            stream_idle_timeout_ms = ?, max_concurrency = ?, cb_failure_threshold = ?,
-            cb_cooldown_s = ?, extra_headers = ?, enabled = ?
+            recheck_hours = ?, test_model = ?, parse_usage = ?, supports_streaming = ?,
+            timeout_ms = ?, stream_idle_timeout_ms = ?, max_concurrency = ?,
+            cb_failure_threshold = ?, cb_cooldown_s = ?, extra_headers = ?, enabled = ?
           WHERE id = ?",
     )
     .bind(&name)
@@ -626,6 +632,7 @@ async fn update_provider(
     .bind(recheck_hours)
     .bind(&test_model)
     .bind(if parse_usage { 1i64 } else { 0i64 })
+    .bind(if supports_streaming { 1i64 } else { 0i64 })
     .bind(timeout_ms)
     .bind(stream_idle_timeout_ms)
     .bind(max_concurrency)

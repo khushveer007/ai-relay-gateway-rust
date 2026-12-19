@@ -58,6 +58,7 @@ export interface ProviderDTO {
   recheck_hours: number;
   test_model: string | null;
   parse_usage: boolean;
+  supports_streaming: boolean;
   timeout_ms: number;
   stream_idle_timeout_ms: number;
   max_concurrency: number;
