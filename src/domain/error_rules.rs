@@ -291,6 +291,71 @@ pub fn escape_literal_regex(text: &str) -> String {
     regex::escape(text)
 }
 
+/// Returns `true` when an upstream balance error explicitly reports that a single request's
+/// pre-authorized/estimated cost exceeded a strictly positive remaining balance
+/// (e.g. `Insufficient balance (estimated ¥4.47, current ¥4.02); no fee was charged.`).
+///
+/// Unlike a genuinely depleted key (`current ¥0.00`, `overdue`, or `exceeded your current quota`),
+/// the key still holds positive funds and remains usable for smaller requests or once concurrent
+/// in-flight pre-holds settle.
+pub fn is_per_request_balance_shortfall(text: &str) -> bool {
+    let sample = truncate_utf8(text, MAX_MATCH_SAMPLE_BYTES);
+    let lower = sample.to_ascii_lowercase();
+    if lower.contains("overdue") || sample.contains("欠费") {
+        return false;
+    }
+
+    static EST_THEN_CUR_RE: OnceLock<Regex> = OnceLock::new();
+    static CUR_THEN_EST_RE: OnceLock<Regex> = OnceLock::new();
+
+    // Optional negative sign before or after currency token so both `-¥0.50` and `¥-0.50` parse as negative.
+    let est_then_cur = EST_THEN_CUR_RE.get_or_init(|| {
+        RegexBuilder::new(
+            r"(?:(?:\b(?:estimated|required|needed)(?:\s+(?:cost|amount|quota))?)|预计(?:消耗)?|预估|预扣(?:费)?|需要)\s*[:：=]?\s*(?P<es1>-?)\s*(?:(?:CNY|RMB|USD|EUR|GBP|[¥￥$€£])\s*)?(?P<es2>-?)(?P<en>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[,;，；/]\s*|\s+)(?:(?:\b(?:current|available|remaining)(?:\s+(?:balance|credit|credits|quota|funds))?)|当前(?:余额)?|可用(?:余额)?|剩余(?:余额|额度)?)\s*[:：=]?\s*(?P<cs1>-?)\s*(?:(?:CNY|RMB|USD|EUR|GBP|[¥￥$€£])\s*)?(?P<cs2>-?)(?P<cn>\d+(?:,\d{3})*(?:\.\d+)?)",
+        )
+        .case_insensitive(true)
+        .build()
+        .expect("valid est_then_cur regex")
+    });
+    let cur_then_est = CUR_THEN_EST_RE.get_or_init(|| {
+        RegexBuilder::new(
+            r"(?:(?:\b(?:current|available|remaining)(?:\s+(?:balance|credit|credits|quota|funds))?)|当前(?:余额)?|可用(?:余额)?|剩余(?:余额|额度)?)\s*[:：=]?\s*(?P<cs1>-?)\s*(?:(?:CNY|RMB|USD|EUR|GBP|[¥￥$€£])\s*)?(?P<cs2>-?)(?P<cn>\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:[,;，；/]\s*|\s+)(?:(?:\b(?:estimated|required|needed)(?:\s+(?:cost|amount|quota))?)|预计(?:消耗)?|预估|预扣(?:费)?|需要)\s*[:：=]?\s*(?P<es1>-?)\s*(?:(?:CNY|RMB|USD|EUR|GBP|[¥￥$€£])\s*)?(?P<es2>-?)(?P<en>\d+(?:,\d{3})*(?:\.\d+)?)",
+        )
+        .case_insensitive(true)
+        .build()
+        .expect("valid cur_then_est regex")
+    });
+
+    let parse_amount = |caps: &regex::Captures<'_>, s1: &str, s2: &str, n: &str| -> Option<f64> {
+        let negative = caps.name(s1).is_some_and(|m| m.as_str() == "-")
+            || caps.name(s2).is_some_and(|m| m.as_str() == "-");
+        let raw = caps.name(n)?.as_str();
+        let val: f64 = if raw.contains(',') {
+            raw.replace(',', "").parse().ok()?
+        } else {
+            raw.parse().ok()?
+        };
+        if !val.is_finite() {
+            return None;
+        }
+        Some(if negative { -val } else { val })
+    };
+
+    for re in [est_then_cur, cur_then_est] {
+        for caps in re.captures_iter(sample) {
+            if let (Some(estimated), Some(current)) = (
+                parse_amount(&caps, "es1", "es2", "en"),
+                parse_amount(&caps, "cs1", "cs2", "cn"),
+            ) {
+                if current > 0.0 && estimated >= current {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +466,53 @@ mod tests {
         assert!(validate_status_codes("200", 400, 599).is_err());
         assert!(status_matches("408,500-599", 529));
         assert!(!status_matches("408,500-599", 429));
+    }
+
+    #[test]
+    fn detects_per_request_balance_shortfall_with_positive_balance_only() {
+        assert!(is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥4.47, current ¥4.02); no fee was charged. Top up ¥20+"
+        ));
+        assert!(is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥2.83, current ¥2.66); no fee was charged."
+        ));
+        assert!(is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥4.47, current ¥4.47); no fee was charged."
+        ));
+        assert!(is_per_request_balance_shortfall(
+            "Insufficient balance: required $1,250.50, available $1,000.00"
+        ));
+        assert!(is_per_request_balance_shortfall(
+            "Insufficient balance: current balance $3.20, estimated cost $5.10"
+        ));
+        assert!(is_per_request_balance_shortfall(
+            "余额不足（预计消耗 ¥4.47，当前余额 ¥4.02）"
+        ));
+
+        // Genuinely depleted / overdue / negative / unrelated messages must still exhaust the key.
+        assert!(!is_per_request_balance_shortfall(
+            "Insufficient balance (current ¥0.00); no fee was charged."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥4.47, current ¥0.00); no fee was charged."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥4.47, current -¥0.50); no fee was charged."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥4.47, current ¥-0.50); no fee was charged."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "Your balance is ¥0.04 overdue; no fee was charged."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "You exceeded your current quota, please check your plan and billing details."
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "Insufficient balance (estimated ¥1.00, current ¥5.00)"
+        ));
+        assert!(!is_per_request_balance_shortfall(
+            "concurrent 5, estimated 10"
+        ));
     }
 }

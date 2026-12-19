@@ -3272,3 +3272,403 @@ async fn test_provider_supports_streaming_option_proxy_admin_backup_and_failover
     assert!(!probe_result.ok);
     assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn test_per_request_balance_shortfall_keeps_key_active_and_fails_over() {
+    let h = TestHarness::new(true).await;
+    sqlx::query("UPDATE settings SET value = '20' WHERE key = 'retry_base_backoff_ms'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let low_hits = Arc::new(AtomicUsize::new(0));
+    let high_hits = Arc::new(AtomicUsize::new(0));
+    let low_hits_srv = Arc::clone(&low_hits);
+    let high_hits_srv = Arc::clone(&high_hits);
+
+    let upstream_url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let low_hits = Arc::clone(&low_hits_srv);
+                let high_hits = Arc::clone(&high_hits_srv);
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let input = body.get("input").and_then(Value::as_str).unwrap_or("");
+                    if auth.contains("sk-low-balance") {
+                        low_hits.fetch_add(1, Ordering::SeqCst);
+                        if input == "large" {
+                            (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(json!({
+                                    "error": {
+                                        "message": "Insufficient balance (estimated ¥4.47, current ¥4.02); no fee was charged."
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        } else if input == "empty" {
+                            (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(json!({
+                                    "error": {
+                                        "message": "Insufficient balance (current ¥0.00); no fee was charged."
+                                    }
+                                })),
+                            )
+                                .into_response()
+                        } else {
+                            Json(json!({
+                                "id": "resp_from_low",
+                                "object": "response",
+                                "status": "completed",
+                                "output": [],
+                                "usage": {"input_tokens": 10, "output_tokens": 5}
+                            }))
+                            .into_response()
+                        }
+                    } else {
+                        high_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "id": "resp_from_high",
+                            "object": "response",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 70, "output_tokens": 5}
+                        }))
+                        .into_response()
+                    }
+                }
+            },
+        ),
+    ))
+    .await;
+
+    // 1. Multi-key provider: large request fails over from sk-low-balance to sk-high-balance
+    //    without marking sk-low-balance exhausted; subsequent small request still uses sk-low-balance.
+    let pid_multi = h
+        .add_provider(
+            "infini-multi",
+            &upstream_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-low-balance", "sk-high-balance"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let route_multi = h
+        .add_route("infini-multi-route", &[], 10, &[pid_multi])
+        .await;
+    let gk_multi = h.add_gateway_key("gk-multi", Some(route_multi)).await;
+
+    let res_large = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk_multi}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "large"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_large.status(), StatusCode::OK);
+    assert_eq!(res_large.headers()["x-gateway-attempts"], "2");
+    let body_large = axum::body::to_bytes(res_large.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body_large)
+        .unwrap()
+        .contains("resp_from_high"));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM provider_keys WHERE provider_id = ? ORDER BY priority",
+    )
+    .bind(pid_multi)
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(statuses, vec!["active", "active"]);
+
+    let res_small = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk_multi}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "small"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_small.status(), StatusCode::OK);
+    assert_eq!(res_small.headers()["x-gateway-attempts"], "1");
+    let body_small = axum::body::to_bytes(res_small.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body_small)
+        .unwrap()
+        .contains("resp_from_low"));
+    assert_eq!(low_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(high_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Single-key provider with no concurrent requests: returns 402 after 1 attempt (no retry loop),
+    //    keeps key active so smaller requests still succeed, and still exhausts on `current ¥0.00`.
+    let pid_single = h
+        .add_provider(
+            "infini-single",
+            &upstream_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-low-balance"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    let route_single = h
+        .add_route("infini-single-route", &[], 11, &[pid_single])
+        .await;
+    let gk_single = h.add_gateway_key("gk-single", Some(route_single)).await;
+
+    let res_402 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk_single}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "large"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_402.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(res_402.headers()["x-gateway-attempts"], "1");
+    let err_body = axum::body::to_bytes(res_402.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&err_body)
+        .unwrap()
+        .contains("estimated ¥4.47, current ¥4.02"));
+
+    let res_small_after = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk_single}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "small"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_small_after.status(), StatusCode::OK);
+
+    // Genuinely zero-balance response still marks the key exhausted.
+    let res_empty = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk_single}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "empty"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_empty.status(), StatusCode::PAYMENT_REQUIRED);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let status_after_empty: String =
+        sqlx::query_scalar("SELECT status FROM provider_keys WHERE provider_id = ?")
+            .bind(pid_single)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(status_after_empty, "exhausted");
+}
+
+#[tokio::test]
+async fn test_per_request_balance_shortfall_retries_while_concurrent_request_in_flight() {
+    let h = TestHarness::new(true).await;
+    sqlx::query("UPDATE settings SET value = '20' WHERE key = 'retry_base_backoff_ms'")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let prehold_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+
+    let slow_started_srv = Arc::clone(&slow_started);
+    let release_slow_srv = Arc::clone(&release_slow);
+    let prehold_srv = Arc::clone(&prehold_active);
+    let second_hits_srv = Arc::clone(&second_hits);
+
+    let upstream_url = spawn_mock_server(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let slow_started = Arc::clone(&slow_started_srv);
+            let release_slow = Arc::clone(&release_slow_srv);
+            let prehold = Arc::clone(&prehold_srv);
+            let second_hits = Arc::clone(&second_hits_srv);
+            async move {
+                let input = body.get("input").and_then(Value::as_str).unwrap_or("");
+                if input == "slow-hold" {
+                    prehold.store(true, Ordering::SeqCst);
+                    slow_started.notify_one();
+                    release_slow.notified().await;
+                    prehold.store(false, Ordering::SeqCst);
+                    Json(json!({
+                        "id": "resp_slow",
+                        "object": "response",
+                        "status": "completed",
+                        "output": [],
+                        "usage": {"input_tokens": 20, "output_tokens": 5}
+                    }))
+                    .into_response()
+                } else {
+                    let hit = second_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 && prehold.load(Ordering::SeqCst) {
+                        // Release the concurrent request right after rejecting this first attempt
+                        // so the next retry sees the restored balance.
+                        let release = Arc::clone(&release_slow);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            release.notify_one();
+                        });
+                    }
+                    if prehold.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::PAYMENT_REQUIRED,
+                            Json(json!({
+                                "error": {
+                                    "message": "Insufficient balance (estimated ¥2.83, current ¥2.66); no fee was charged."
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({
+                            "id": "resp_retried_ok",
+                            "object": "response",
+                            "status": "completed",
+                            "output": [],
+                            "usage": {"input_tokens": 45, "output_tokens": 5}
+                        }))
+                        .into_response()
+                    }
+                }
+            }
+        }),
+    ))
+    .await;
+
+    let pid = h
+        .add_provider(
+            "infini-concurrent",
+            &upstream_url,
+            &["openai-responses"],
+            "sequential",
+            &["sk-shared"],
+            BTreeMap::new(),
+            5_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[pid]).await;
+    let gk = h.add_gateway_key("gk-conc", None).await;
+
+    let app1 = h.app.clone();
+    let gk1 = gk.clone();
+    let slow_task = tokio::spawn(async move {
+        app1.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk1}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.2-sol", "input": "slow-hold"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+
+    slow_started.notified().await;
+
+    let res2 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "gpt-6.3-astra", "input": "concurrent-second"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let res1 = slow_task.await.unwrap();
+
+    assert_eq!(res1.status(), StatusCode::OK);
+    assert_eq!(res2.status(), StatusCode::OK);
+    let attempts2: usize = res2.headers()["x-gateway-attempts"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        attempts2 >= 2,
+        "expected retry after concurrent pre-hold settled, got {attempts2}"
+    );
+    assert!(second_hits.load(Ordering::SeqCst) >= 2);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM provider_keys WHERE provider_id = ?")
+            .bind(pid)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "active");
+}

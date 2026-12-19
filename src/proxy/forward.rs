@@ -19,7 +19,9 @@ use crate::db::models::{
     Provider, RequestLogEntry, WireFormat,
 };
 use crate::db::ConfigSnapshot;
-use crate::domain::error_rules::{classify, parse_retry_after, Classification};
+use crate::domain::error_rules::{
+    classify, is_per_request_balance_shortfall, parse_retry_after, Classification,
+};
 use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, PriceIndex, PriceResolution, TokenUsage};
 use crate::domain::routing::{
@@ -1078,6 +1080,23 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                 }
                             }
                         }
+                    }
+                    ErrorAction::Exhausted
+                        if is_per_request_balance_shortfall(&reason)
+                            || is_per_request_balance_shortfall(&failure.text) =>
+                    {
+                        // The upstream rejected this request's pre-hold/estimated cost while the
+                        // key still has positive balance (e.g. `estimated ¥4.47, current ¥4.02`).
+                        // Keep the key active for smaller requests and fail over to any other
+                        // keys/providers. If another request is concurrently in flight on this key
+                        // (holding temporary pre-deducted balance), retry across rounds until it
+                        // settles.
+                        if kr.in_flight.load(Ordering::Acquire) > 0 {
+                            next_round_retryable[provider_idx] = true;
+                            round_min_delay =
+                                round_min_delay.max(Duration::from_millis(base_backoff_ms));
+                        }
+                        last_failure = Some(failure);
                     }
                     ErrorAction::Exhausted | ErrorAction::InvalidKey => {
                         if let Some(patch) = patch_for_action(
