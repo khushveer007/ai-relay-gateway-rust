@@ -306,7 +306,13 @@ If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that sett
 
 ## 🧪 Development & Verification
 
-CI cancels superseded runs for the same pull request. Every PR runs the dashboard build, formatting, Clippy, all-target tests and the dependency audit. Pushes to `main` also compile optimized benchmarks with `cargo bench --no-run`.
+CI cancels superseded runs for the same pull request. Three jobs run in parallel on each PR.
+
+- The test job builds the dashboard while compiling Rust tests. It waits for both builds to succeed before running `cargo test --all-targets` so integration tests can serve the generated assets.
+- The lint job checks formatting and runs Clippy.
+- The dependency audit checks `Cargo.lock` against RustSec advisories.
+
+Pushes to `main` also pass the built dashboard to a separate job that runs `cargo bench --no-run`. Tests, linting and optimized benchmarks each use a separate Rust cache.
 
 ```bash
 # Frontend typecheck & production build

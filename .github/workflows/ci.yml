@@ -13,38 +13,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  frontend:
-    name: Frontend Typecheck & Build
+  test:
+    name: Dashboard build and Rust tests
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22"
+      # Ubuntu runners include Node.js for TypeScript and Vite.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: web/package.json
-      - run: bun ci
-      - run: bun run typecheck
-      - run: bun run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dashboard and compile Rust tests in parallel
+        shell: bash
+        run: |
+          # Debug builds read the dashboard from disk when the tests run.
+          (cd web && bun ci && bun run typecheck && bun run build) &
+          dashboard_pid=$!
+          cargo test --all-targets --no-run
+          wait "$dashboard_pid"
+      - name: Run unit & integration tests
+        run: cargo test --all-targets
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: web-dist
           path: web/dist
+          if-no-files-found: error
 
-  rust:
-    name: Rust Fmt, Clippy, Tests & Bench Compile
-    needs: frontend
+  lint:
+    name: Rust formatting and Clippy
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -53,11 +58,22 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: Run unit & integration tests
-        run: cargo test --all-targets
-      - name: Compile optimized benchmarks
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: cargo bench --no-run
+
+  # Isolate optimized dependencies from the test and lint caches.
+  benchmarks:
+    name: Compile optimized benchmarks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo bench --no-run
 
   security-audit:
     name: Dependency Security Audit
