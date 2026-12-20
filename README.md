@@ -308,7 +308,7 @@ If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that sett
 
 CI cancels superseded runs for the same pull request. Three jobs run in parallel on each PR.
 
-- The test job builds the dashboard before running `cargo test --all-targets` so integration tests can serve the generated assets.
+- The test job builds the dashboard while compiling Rust tests. It waits for both builds to succeed before running `cargo test --all-targets` so integration tests can serve the generated assets.
 - The lint job checks formatting and runs Clippy.
 - The dependency audit checks `Cargo.lock` against RustSec advisories.
 

@@ -20,20 +20,20 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22"
+      # Ubuntu runners include Node.js for TypeScript and Vite.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: web/package.json
-      - working-directory: web
-        run: bun ci
-      - working-directory: web
-        run: bun run typecheck
-      - working-directory: web
-        run: bun run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Build dashboard and compile Rust tests in parallel
+        shell: bash
+        run: |
+          # Debug builds read the dashboard from disk when the tests run.
+          (cd web && bun ci && bun run typecheck && bun run build) &
+          dashboard_pid=$!
+          cargo test --all-targets --no-run
+          wait "$dashboard_pid"
       - name: Run unit & integration tests
         run: cargo test --all-targets
       - uses: actions/upload-artifact@v4
