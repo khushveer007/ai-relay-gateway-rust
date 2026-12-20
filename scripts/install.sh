@@ -28,9 +28,7 @@ if [[ -x "${REPO_ROOT}/target/release/ai-relay-gateway" ]]; then
   BUILD_BIN="${REPO_ROOT}/target/release/ai-relay-gateway"
 elif command -v cargo >/dev/null 2>&1; then
   echo "==> Building embedded frontend and release binary from source..."
-  if command -v npm >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/web" ]]; then
-    (cd "${REPO_ROOT}/web" && npm ci --no-audit --no-fund && npm run build)
-  fi
+  (cd "${REPO_ROOT}/web" && bun ci && bun run typecheck && bun run build)
   (cd "${REPO_ROOT}" && cargo build --release --bin ai-relay-gateway)
   BUILD_BIN="${REPO_ROOT}/target/release/ai-relay-gateway"
 else

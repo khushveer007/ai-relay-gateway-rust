@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
-      '@': path.resolve(__dirname, './src'),
+      '@': path.resolve(import.meta.dirname, './src'),
     },
   },
   server: {
@@ -23,12 +23,15 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom'],
-          charts: ['recharts'],
-          icons: ['lucide-react'],
+        codeSplitting: {
+          groups: [
+            { name: 'react', test: /node_modules\/(react|react-dom)\// },
+            { name: 'ui', test: /node_modules\/@heroui\// },
+            { name: 'charts', test: /node_modules\/recharts\// },
+            { name: 'icons', test: /node_modules\/lucide-react\// },
+          ],
         },
       },
     },

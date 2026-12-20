@@ -43,7 +43,7 @@ Before planning or implementing console UI changes, read [DESIGN.md](DESIGN.md) 
 
 ```bash
 # Frontend checks and production build
-cd web && npm run typecheck && npm run build
+cd web && bun ci && bun run typecheck && bun run build
 
 # Rust formatting, lints, tests, and benchmark compilation
 cargo fmt --all -- --check

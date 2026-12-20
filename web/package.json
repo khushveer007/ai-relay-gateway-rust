@@ -3,6 +3,7 @@
   "version": "1.2.1",
   "private": true,
   "type": "module",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -26,9 +27,9 @@
     "@types/node": "^22.20.8",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
-    "@vitejs/plugin-react": "^4.4.1",
+    "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.1.4",
-    "typescript": "^5.8.3",
-    "vite": "^6.3.3"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
