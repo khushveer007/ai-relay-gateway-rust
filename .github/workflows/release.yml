@@ -154,19 +154,6 @@ jobs:
                       pkg_json.write_text(new_pkg, encoding="utf-8")
                       changed = True
 
-              pkg_lock = Path("web/package-lock.json")
-              if pkg_lock.exists():
-                  old_pl = pkg_lock.read_text(encoding="utf-8")
-                  new_pl, n = re.subn(
-                      r'("name": "ai-relay-gateway-web",\n\s*"version": ")[^"]+(")',
-                      rf'\g<1>{new_ver}\g<2>',
-                      old_pl,
-                      count=2,
-                  )
-                  if n >= 1 and new_pl != old_pl:
-                      pkg_lock.write_text(new_pl, encoding="utf-8")
-                      changed = True
-
               return changed
 
           event = os.environ["EVENT_NAME"]
@@ -232,7 +219,7 @@ jobs:
           sh("git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
 
           if update_versions(version):
-              sh("git", "add", "Cargo.toml", "Cargo.lock", "web/package.json", "web/package-lock.json")
+              sh("git", "add", "Cargo.toml", "Cargo.lock", "web/package.json")
               sh("git", "commit", "-m", f"chore(release): {tag}")
               sh("git", "push", "origin", "HEAD:main")
 
@@ -260,13 +247,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npm run typecheck && npm run build
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: web/package.json
+      - run: bun ci
+      - run: bun run typecheck && bun run build
       - uses: actions/upload-artifact@v4
         with:
           name: web-dist
@@ -287,6 +275,8 @@ jobs:
             runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    # Match the glibc in the runtime image on both native architectures.
+    container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -295,12 +285,9 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} --bin ai-relay-gateway
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin ai-relay-gateway
       - name: Package tarball & checksum
         run: |
           mkdir -p dist
@@ -316,7 +303,7 @@ jobs:
 
   docker-build:
     name: Build Docker (${{ matrix.arch }})
-    needs: prepare
+    needs: [prepare, build-linux]
     if: needs.prepare.outputs.should_release == 'true'
     strategy:
       fail-fast: false
@@ -333,6 +320,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+      - name: Verify and extract release binary
+        run: |
+          archive=ai-relay-gateway-linux-${{ matrix.arch }}.tar.gz
+          sha256sum --check "$archive.sha256"
+          mkdir -p dist
+          tar -C dist -xzf "$archive" ai-relay-gateway
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -344,6 +340,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-contexts: gateway-binary=./dist
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=ghcr.io/${{ needs.prepare.outputs.repo_lower }},push-by-digest=true,name-canonical=true,push=true
           labels: |

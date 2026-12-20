@@ -109,6 +109,8 @@ curl -fsSL https://raw.githubusercontent.com/khushveer007/ai-relay-gateway-rust/
 
 ### Option 2: Native Binary + `systemd` Installer (No Docker)
 
+For a source install or upgrade, make sure Rust, Bun 1.5.0 and Node.js 22.12+ are on the root user's PATH. The installer can also use a prebuilt executable at `target/release/ai-relay-gateway`.
+
 Installs the native binary, generates `ENCRYPTION_KEY` and an Argon2id `ADMIN_PASSWORD_HASH`, locks down secrets (`0640 root:gateway`), applies SQLite migrations, installs a hardened `systemd` unit, optionally configures Caddy HTTPS, and verifies `/readyz`:
 
 ```bash
@@ -137,9 +139,11 @@ docker compose --profile https up -d
 
 ### Option 4: Build & Run from Source
 
+Use Bun 1.5.0 for frozen installs and Node.js 22.12+ for the dashboard tools. The gateway runs without either tool after compilation.
+
 ```bash
 # 1. Build embedded React dashboard
-cd web && npm ci && npm run build && cd ..
+cd web && bun ci && bun run typecheck && bun run build && cd ..
 
 # 2. Build optimized single binary
 cargo build --release --bin ai-relay-gateway
@@ -293,8 +297,8 @@ If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that sett
   - `./scripts/upgrade.sh` — Automated backup → build → atomic binary swap → migrate → restart → `/readyz` verify
   - `./scripts/backup.sh` — Timestamped SQLite + JSON backups with 14-day retention
   - `./scripts/restore.sh` — Restore from `.json` or `.sqlite` backup
-- **Automated Releases (GitHub Actions)**: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds native Linux `amd64`/`arm64` tarballs + `.sha256` checksums, pushes multi-arch Docker images to `ghcr.io/khushveer007/ai-relay-gateway-rust`, and creates a GitHub Release automatically when:
-  - A PR labeled `release:patch`, `release:minor`, or `release:major` is merged into `main` (auto-bumps `Cargo.toml`, `Cargo.lock`, `web/package.json`, `web/package-lock.json`, commits, and tags),
+- **Automated Releases (GitHub Actions)**: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the dashboard once and compiles one Linux binary per architecture. Each Docker image uses the executable from the verified `amd64` or `arm64` release tarball. The workflow publishes a GitHub Release with tarballs and SHA-256 checksums and pushes the multi-arch image to `ghcr.io/khushveer007/ai-relay-gateway-rust` when any of the following conditions apply.
+  - A PR labeled `release:patch`, `release:minor`, or `release:major` is merged into `main` (auto-bumps `Cargo.toml`, `Cargo.lock` and `web/package.json`, commits, and tags),
   - You manually run the **Release** workflow (`Actions → Release → Run workflow`) with a `bump` (`patch`/`minor`/`major`/`current`) or explicit `version`, or
   - You push a `v*` git tag.
 
@@ -302,9 +306,11 @@ If an existing deployment sets `MAX_PROXY_BODY_BYTES=16777216`, update that sett
 
 ## 🧪 Development & Verification
 
+CI cancels superseded runs for the same pull request. Every PR runs the dashboard build, formatting, Clippy, all-target tests and the dependency audit. Pushes to `main` also compile optimized benchmarks with `cargo bench --no-run`.
+
 ```bash
 # Frontend typecheck & production build
-cd web && npm run typecheck && npm run build && cd ..
+cd web && bun ci && bun run typecheck && bun run build && cd ..
 
 # Rust formatting, strict Clippy lints, full unit & mock-upstream integration tests
 cargo fmt --all -- --check

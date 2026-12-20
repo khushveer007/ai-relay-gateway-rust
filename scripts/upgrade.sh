@@ -27,9 +27,7 @@ if [[ -f "${DB_PATH}" ]] && [[ -x "${BIN_PATH}" ]]; then
 fi
 
 echo "==> Building updated frontend and Rust release binary..."
-if [[ -d "${REPO_ROOT}/web" ]]; then
-  (cd "${REPO_ROOT}/web" && npm ci --no-audit --no-fund && npm run typecheck && npm run build)
-fi
+(cd "${REPO_ROOT}/web" && bun ci && bun run typecheck && bun run build)
 (cd "${REPO_ROOT}" && cargo build --release --bin ai-relay-gateway)
 
 echo "==> Installing new binary atomically..."

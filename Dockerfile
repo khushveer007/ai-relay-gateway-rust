@@ -1,12 +1,12 @@
-# Stage 1: Build embedded React admin dashboard (Node is NOT included in final image)
-FROM node:22-alpine AS web-builder
+# Source builds use the same dashboard toolchain as CI.
+FROM node:22-bookworm-slim AS web-builder
+COPY --from=oven/bun:1.5.0 /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /src/web
-COPY web/package.json web/package-lock.json* ./
-RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+COPY web/package.json web/bun.lock ./
+RUN bun ci
 COPY web/ ./
-RUN npm run typecheck && npm run build
+RUN bun run typecheck && bun run build
 
-# Stage 2: Build Rust single binary (supports linux/amd64 and linux/arm64)
 FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -14,9 +14,13 @@ COPY migrations ./migrations
 COPY src ./src
 COPY benches ./benches
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN cargo build --release --bin ai-relay-gateway
+RUN cargo build --locked --release --bin ai-relay-gateway
 
-# Stage 3: Minimal production runtime (no Node.js, non-root user)
+# The release workflow overrides this stage with a named BuildKit context
+# containing the verified tarball binary, skipping both source builders.
+FROM scratch AS gateway-binary
+COPY --from=rust-builder /src/target/release/ai-relay-gateway /ai-relay-gateway
+
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -25,10 +29,11 @@ RUN apt-get update \
     && mkdir -p /data \
     && chown -R gateway:gateway /data
 
-COPY --from=rust-builder /src/target/release/ai-relay-gateway /usr/local/bin/ai-relay-gateway
+COPY --from=gateway-binary /ai-relay-gateway /usr/local/bin/ai-relay-gateway
 
 USER gateway
 WORKDIR /data
+RUN ["/usr/local/bin/ai-relay-gateway", "--version"]
 
 ENV GATEWAY_HOST=0.0.0.0 \
     GATEWAY_PORT=8080 \
