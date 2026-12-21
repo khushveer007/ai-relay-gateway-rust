@@ -93,6 +93,17 @@ impl Drop for UnknownSpendGuard {
         }
         let state = self.state.clone();
         let gateway_key_id = self.gateway_key_id;
+        let is_capped = state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .by_id
+            .get(&gateway_key_id)
+            .is_some_and(|key| key.spend_limit_nano_usd.is_some());
+        if !is_capped {
+            return;
+        }
         // Drop cannot await SQLite. Block admission first, even while another
         // request or configuration reload owns the state lock.
         let request_id = std::mem::take(&mut self.request_id);
@@ -121,10 +132,10 @@ impl Drop for UnknownSpendGuard {
 async fn complete_request_with_guard(
     state: &AppState,
     entry: RequestLogEntry,
-    spend_guard: &mut Option<UnknownSpendGuard>,
+    spend_guard: UnknownSpendGuard,
 ) {
     let request_id = entry.request_id.clone();
-    let completion = spawn_request_completion(state.clone(), entry, spend_guard.take());
+    let completion = spawn_request_completion(state.clone(), entry, Some(spend_guard));
     if let Err(err) = completion.await {
         tracing::error!(error = %err, request_id = %request_id, "request accounting task failed");
     }
@@ -196,7 +207,8 @@ fn authenticate_gateway_key(
     for token in tokens {
         let hash = sha256_hex(&token);
         if let Some(gk) = config.gateway_keys.get(&hash) {
-            let pending_unknown_cost = runtime.pending_unknown_costs.contains_key(&gk.id)
+            let pending_unknown_cost = gk.spend_limit_nano_usd.is_some()
+                && runtime.pending_unknown_costs.contains_key(&gk.id)
                 && gk.disabled_reason.as_deref() != Some("manual");
             if gk.enabled && !pending_unknown_cost {
                 return Ok(gk);
@@ -382,7 +394,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         ts: started_ms,
         request_id: request_id.clone(),
         gateway_key_id: Some(gk.id),
-        upstream_dispatched: false,
+        upstream_completed: false,
         unknown_upstream_cost: false,
         route_id: None,
         format: format.as_str().to_string(),
@@ -411,7 +423,6 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         attempts: Vec::new(),
         error: None,
     };
-    let mut spend_guard = None;
 
     let has_body = method != Method::GET && method != Method::HEAD;
     let max_body = state.config.max_proxy_body_bytes;
@@ -771,10 +782,6 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     req_builder = req_builder.body(b.clone());
                 }
 
-                if spend_guard.is_none() {
-                    spend_guard = Some(UnknownSpendGuard::new(&state, gk.id, &request_id));
-                }
-                log.upstream_dispatched = true;
                 let send_res = tokio::time::timeout(req_timeout, req_builder.send()).await;
                 round_made_attempt = true;
 
@@ -909,6 +916,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         });
                                     }
 
+                                    log.upstream_completed = true;
                                     log.provider_id = Some(provider.id);
                                     log.key_id = Some(key.id);
                                     log.upstream_model = upstream_model.clone();
@@ -929,6 +937,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                             .clamp(5_000, 600_000)
                                             as u64,
                                     );
+                                    let spend_guard =
+                                        Some(UnknownSpendGuard::new(&state, gk.id, &request_id));
 
                                     return stream_response_to_client(
                                         state,
@@ -944,7 +954,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         target_format,
                                         idle_timeout,
                                         permit,
-                                        spend_guard.take(),
+                                        spend_guard,
                                     );
                                 }
                             }
@@ -1053,6 +1063,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         };
                                         let is_synthesized_sse = synthesized_sse.is_some();
 
+                                        log.upstream_completed = true;
                                         log.provider_id = Some(provider.id);
                                         log.key_id = Some(key.id);
                                         log.upstream_model = upstream_model.clone();
@@ -1085,7 +1096,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                                 "x-gateway-overhead-ms",
                                                 gateway_overhead_ms.to_string(),
                                             ),
-                                            ("x-request-id", request_id),
+                                            ("x-request-id", request_id.clone()),
                                         ];
                                         let mut client_headers =
                                             build_client_headers(&up_headers, &extra_headers);
@@ -1109,8 +1120,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         } else {
                                             body_bytes
                                         };
-                                        complete_request_with_guard(&state, log, &mut spend_guard)
-                                            .await;
+                                        let spend_guard =
+                                            UnknownSpendGuard::new(&state, gk.id, &request_id);
+                                        complete_request_with_guard(&state, log, spend_guard).await;
 
                                         let mut res = (
                                             StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
@@ -1137,24 +1149,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 let reason = failure.cls.reason.clone();
                 let cooldown_s = failure.cls.cooldown_s;
                 let fail_status = failure.status;
-                // A retry only reports its own usage. Keep uncertainty from any earlier
-                // timeout, interrupted response, or server error through a later success.
-                if failure_may_have_unknown_spend(&failure) {
-                    log.unknown_upstream_cost = true;
-                } else if !log.unknown_upstream_cost {
-                    // A rejected attempt has ended. Cancellation during retry backoff
-                    // cannot lose an in-flight charge for this attempt.
-                    if let Some(mut guard) = spend_guard.take() {
-                        guard.disarm();
-                    }
-                }
 
                 match action {
                     ErrorAction::ClientError => {
                         // Never retry client validation errors; return upstream 4xx directly.
-                        if !log.unknown_upstream_cost {
-                            log.cost_nano_usd = Some(0);
-                        }
                         log.provider_id = Some(provider.id);
                         log.key_id = Some(key.id);
                         log.upstream_model = upstream_model.clone();
@@ -1184,7 +1182,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             });
                         let status_code =
                             StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
-                        complete_request_with_guard(&state, log, &mut spend_guard).await;
+                        state.enqueue_log(log);
                         let mut res = (status_code, failure.text).into_response();
                         *res.headers_mut() = client_headers;
                         return res;
@@ -1405,10 +1403,6 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         last_msg
     );
 
-    if log.upstream_dispatched && !log.unknown_upstream_cost {
-        // Every attempt was rejected before generation.
-        log.cost_nano_usd = Some(0);
-    }
     log.status = status;
     log.latency_ms = started_instant.elapsed().as_millis() as i64;
     log.gateway_overhead_ms = gateway_overhead_ms;
@@ -1416,7 +1410,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     log.attempts = attempts;
     log.error = Some(msg.clone());
     let attempt_count = log.attempts.len().to_string();
-    complete_request_with_guard(&state, log, &mut spend_guard).await;
+    state.enqueue_log(log);
 
     let mut headers = vec![
         ("x-gateway-attempts", attempt_count),
@@ -1441,13 +1435,6 @@ fn is_pending_queue_rejection(status: u16, reason: &str) -> bool {
         && reason
             .get(..PENDING_QUEUE_MESSAGE.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PENDING_QUEUE_MESSAGE))
-}
-
-fn failure_may_have_unknown_spend(failure: &FailureInfo) -> bool {
-    // Validation, authentication, quota and rate-limit rejections happen before
-    // generation. Never treat a transport failure or HTTP timeout as a rejection.
-    matches!(failure.status, 0 | 408 | 500..=599)
-        || failure.cls.action == ErrorAction::UpstreamError
 }
 
 fn pending_queue_retry_delay(
@@ -1725,13 +1712,29 @@ mod tests {
     }
 
     #[test]
-    fn pending_unknown_cost_blocks_an_enabled_gateway_key() {
-        let token = "sk-gw-test-pending";
-        let key_hash = sha256_hex(token);
-        let key = GatewayKey {
+    fn pending_unknown_cost_blocks_only_capped_gateway_keys() {
+        let capped_token = "sk-gw-test-pending-capped";
+        let uncapped_token = "sk-gw-test-pending-uncapped";
+        let capped = GatewayKey {
             id: 7,
-            name: "pending".to_string(),
-            key_hash,
+            name: "pending-capped".to_string(),
+            key_hash: sha256_hex(capped_token),
+            key_prefix: "sk-gw-".to_string(),
+            route_id: None,
+            model_map: BTreeMap::new(),
+            rpm_limit: None,
+            max_concurrency: None,
+            spend_limit_nano_usd: Some(1_000_000),
+            spend_total_nano_usd: 0,
+            enabled: true,
+            disabled_reason: None,
+            last_used_at: None,
+            created_at: 0,
+        };
+        let uncapped = GatewayKey {
+            id: 8,
+            name: "pending-uncapped".to_string(),
+            key_hash: sha256_hex(uncapped_token),
             key_prefix: "sk-gw-".to_string(),
             route_id: None,
             model_map: BTreeMap::new(),
@@ -1750,24 +1753,38 @@ mod tests {
             keys_by_provider: HashMap::new(),
             routes: vec![],
             rules: vec![],
-            gateway_keys: [key].into_iter().collect(),
+            gateway_keys: [capped, uncapped].into_iter().collect(),
             settings: Settings::default(),
             prices: PriceIndex::default(),
         };
         let runtime = RuntimeState::new(config.clone());
-        let mut headers = HeaderMap::new();
-        headers.insert("x-api-key", HeaderValue::from_static(token));
-        assert!(
-            authenticate_gateway_key(&headers, &config, &runtime, WireFormat::OpenAiChat).is_ok()
-        );
+        let mut capped_headers = HeaderMap::new();
+        capped_headers.insert("x-api-key", HeaderValue::from_static(capped_token));
+        let mut uncapped_headers = HeaderMap::new();
+        uncapped_headers.insert("x-api-key", HeaderValue::from_static(uncapped_token));
+        assert!(authenticate_gateway_key(
+            &capped_headers,
+            &config,
+            &runtime,
+            WireFormat::OpenAiChat
+        )
+        .is_ok());
 
         runtime.pending_unknown_costs.insert(7, "cancelled".into());
+        runtime.pending_unknown_costs.insert(8, "cancelled".into());
         let Err(response) =
-            authenticate_gateway_key(&headers, &config, &runtime, WireFormat::OpenAiChat)
+            authenticate_gateway_key(&capped_headers, &config, &runtime, WireFormat::OpenAiChat)
         else {
-            panic!("pending unknown cost should reject the gateway key");
+            panic!("pending unknown cost should reject a capped gateway key");
         };
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(authenticate_gateway_key(
+            &uncapped_headers,
+            &config,
+            &runtime,
+            WireFormat::OpenAiChat
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -1796,7 +1813,7 @@ mod tests {
             ts: now_ms(),
             request_id: "cancelled-client-accounting".to_string(),
             gateway_key_id: Some(key_id),
-            upstream_dispatched: true,
+            upstream_completed: true,
             unknown_upstream_cost: false,
             route_id: None,
             format: "openai-chat".to_string(),

@@ -131,44 +131,97 @@ impl AppState {
     }
 
     pub(crate) async fn persist_request_logs(&self, entries: &mut [RequestLogEntry]) {
-        // Block a key with missing usage immediately, including when a stream
-        // ends while a different request is writing to SQLite.
-        for entry in entries.iter_mut().filter(|e| e.upstream_dispatched) {
-            entry.unknown_upstream_cost |= entry.cost_nano_usd.is_none();
-            if let Some(id) = entry.gateway_key_id.filter(|_| entry.unknown_upstream_cost) {
-                self.runtime
-                    .pending_unknown_costs
-                    .insert(id, entry.request_id.clone());
+        // Block a capped key with missing completed-response cost immediately,
+        // including when a stream ends while another request is writing to SQLite.
+        let mut inserted_pending = vec![false; entries.len()];
+        {
+            let config = self.runtime.config.load();
+            for (idx, entry) in entries.iter_mut().enumerate() {
+                if !entry.upstream_completed {
+                    continue;
+                }
+                entry.unknown_upstream_cost = entry.cost_nano_usd.is_none();
+                if entry.unknown_upstream_cost {
+                    if let Some(id) = entry.gateway_key_id {
+                        if config
+                            .gateway_keys
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|key| key.spend_limit_nano_usd.is_some())
+                        {
+                            self.runtime
+                                .pending_unknown_costs
+                                .insert(id, entry.request_id.clone());
+                            inserted_pending[idx] = true;
+                        }
+                    }
+                }
             }
         }
         let _guard = self.gateway_key_state_lock.lock().await;
-        for entry in entries.iter_mut().filter(|e| e.unknown_upstream_cost) {
+        for (idx, entry) in entries.iter_mut().enumerate() {
             // An admin may already have acknowledged the lock while we waited.
             // Persist the known portion of the charge in either case.
-            if let Some(id) = entry.gateway_key_id {
-                entry.unknown_upstream_cost = self.runtime.pending_unknown_costs.contains_key(&id);
+            if inserted_pending[idx] {
+                if let Some(id) = entry.gateway_key_id {
+                    entry.unknown_upstream_cost =
+                        self.runtime.pending_unknown_costs.contains_key(&id);
+                }
             }
         }
         match insert_request_logs_batch(&self.db, entries).await {
             Ok(updates) => {
                 for update in updates {
+                    if update.disabled_reason == Some("unknown_cost") {
+                        if let Some(entry) = entries.iter().find(|e| {
+                            e.gateway_key_id == Some(update.gateway_key_id)
+                                && e.unknown_upstream_cost
+                        }) {
+                            tracing::warn!(
+                                gateway_key_id = update.gateway_key_id,
+                                request_id = %entry.request_id,
+                                model = ?entry.model,
+                                upstream_model = ?entry.upstream_model,
+                                status = entry.status,
+                                cost_reason = ?entry.cost_reason,
+                                error = ?entry.error,
+                                "capped gateway key disabled because a completed upstream request had unknown spend"
+                            );
+                        }
+                    }
                     self.runtime.apply_gateway_key_spend(update);
                 }
-                for entry in entries.iter().filter(|e| e.unknown_upstream_cost) {
-                    if let Some(id) = entry.gateway_key_id {
-                        self.runtime
-                            .clear_pending_unknown_cost(id, &entry.request_id);
+                for (idx, entry) in entries.iter().enumerate() {
+                    if inserted_pending[idx] {
+                        if let Some(id) = entry.gateway_key_id {
+                            self.runtime
+                                .clear_pending_unknown_cost(id, &entry.request_id);
+                        }
                     }
                 }
             }
             Err(err) => {
                 tracing::error!(error = %err, count = entries.len(), "failed to persist request logs and spend");
-                for entry in entries.iter().filter(|entry| entry.upstream_dispatched) {
+                let config = self.runtime.config.load();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if !entry.upstream_completed {
+                        continue;
+                    }
                     if let Some(id) = entry.gateway_key_id {
-                        self.runtime
-                            .pending_unknown_costs
-                            .insert(id, entry.request_id.clone());
-                        self.persist_unknown_cost(id, &entry.request_id).await;
+                        if config
+                            .gateway_keys
+                            .by_id
+                            .get(&id)
+                            .is_some_and(|key| key.spend_limit_nano_usd.is_some())
+                        {
+                            self.runtime
+                                .pending_unknown_costs
+                                .insert(id, entry.request_id.clone());
+                            self.persist_unknown_cost(id, &entry.request_id).await;
+                        } else if inserted_pending[idx] {
+                            self.runtime
+                                .clear_pending_unknown_cost(id, &entry.request_id);
+                        }
                     }
                 }
             }
@@ -176,7 +229,7 @@ impl AppState {
     }
 
     /// Caller holds gateway_key_state_lock. Keep the admission override on
-    /// database failure so even a subsequent reload cannot reopen this key.
+    /// database failure so even a subsequent reload cannot reopen a capped key.
     pub(crate) async fn persist_unknown_cost(&self, id: i64, request_id: &str) {
         self.runtime.lock_gateway_key_for_unknown_cost(id);
         match lock_gateway_key_for_unknown_cost(&self.db, id).await {

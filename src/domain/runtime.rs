@@ -513,13 +513,13 @@ impl RuntimeState {
         key.disabled_reason = update.disabled_reason.map(str::to_owned);
     }
 
-    /// Lock a key if its completed request could not be written to durable spend accounting.
+    /// Lock a capped key if its completed request could not be written to durable spend accounting.
     pub fn lock_gateway_key_for_unknown_cost(&self, gateway_key_id: i64) {
         let config = self.config.load();
         let Some(mut key) = config.gateway_keys.by_id.get_mut(&gateway_key_id) else {
             return;
         };
-        if key.disabled_reason.as_deref() != Some("manual") {
+        if key.spend_limit_nano_usd.is_some() && key.disabled_reason.as_deref() != Some("manual") {
             key.enabled = false;
             key.disabled_reason = Some("unknown_cost".to_string());
         }

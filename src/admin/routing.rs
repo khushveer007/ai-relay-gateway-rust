@@ -449,7 +449,8 @@ async fn list_gateway_keys(State(state): State<AppState>) -> AdminResult<impl In
         .await?;
     let mut keys: Vec<_> = rows.iter().map(parse_gateway_key_row).collect();
     for key in &mut keys {
-        if state.runtime.pending_unknown_costs.contains_key(&key.id)
+        if key.spend_limit_nano_usd.is_some()
+            && state.runtime.pending_unknown_costs.contains_key(&key.id)
             && key.disabled_reason.as_deref() != Some("manual")
         {
             key.enabled = false;
@@ -820,7 +821,7 @@ mod tests {
             .runtime
             .pending_unknown_costs
             .insert(id, "first".into());
-        update(json!({"name":"cap", "spend_limit_usd":null}))
+        update(json!({"name":"cap", "spend_limit_usd":"20"}))
             .await
             .unwrap();
         let key = state
@@ -830,7 +831,7 @@ mod tests {
             .gateway_keys
             .get("hash")
             .unwrap();
-        assert_eq!(key.spend_limit_nano_usd, None);
+        assert_eq!(key.spend_limit_nano_usd, Some(20_000_000_000));
         assert_eq!(key.rpm_limit, Some(15));
         assert_eq!(key.max_concurrency, Some(3));
         assert!(!key.enabled);
@@ -862,5 +863,25 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+
+        // Clearing the cap removes the spend limit and clears any unknown_cost lock.
+        state
+            .runtime
+            .pending_unknown_costs
+            .insert(id, "third".into());
+        update(json!({"name":"cap", "spend_limit_usd":null}))
+            .await
+            .unwrap();
+        let uncapped = state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .get("hash")
+            .unwrap();
+        assert_eq!(uncapped.spend_limit_nano_usd, None);
+        assert!(uncapped.enabled);
+        assert_eq!(uncapped.disabled_reason, None);
+        assert!(!state.runtime.pending_unknown_costs.contains_key(&id));
     }
 }
