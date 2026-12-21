@@ -682,28 +682,50 @@ async fn upload_config_restore(
     Json(bundle): Json<ConfigBackupBundle>,
 ) -> AdminResult<impl IntoResponse> {
     let ip = extract_client_ip(&headers, state.config.trust_proxy_headers);
-    restore_config_bundle(&state.db, &bundle, state.config.allow_private_upstreams)
-        .await
-        .map_err(|e| AdminError::bad(e.to_string()))?;
-    state.reload_config().await?;
-    record_audit(
-        &state.db,
-        Some(&ip),
-        "restore.config",
-        Some("config"),
-        None,
-        &format!(
-            "restored {} providers and {} routes",
-            bundle.providers.len(),
-            bundle.routes.len()
-        ),
-        "ok",
-    )
-    .await;
+    let restore_task = tokio::spawn(async move {
+        let state_guard = state.gateway_key_state_lock.lock().await;
+        let mut bundle = bundle;
+        let current = state.runtime.config.load_full();
+        for key in &mut bundle.gateway_keys {
+            if let Some(local) = current.gateway_keys.get(&key.key_hash) {
+                if state.runtime.pending_unknown_costs.contains_key(&local.id) {
+                    key.enabled = false;
+                    key.disabled_reason = Some("unknown_cost".into());
+                }
+            }
+        }
+        restore_config_bundle(&state.db, &bundle, state.config.allow_private_upstreams)
+            .await
+            .map_err(|err| AdminError::bad(err.to_string()))?;
+        state.reload_config_with_lock_held().await?;
+        drop(state_guard);
+        record_audit(
+            &state.db,
+            Some(&ip),
+            "restore.config",
+            Some("config"),
+            None,
+            &format!(
+                "restored {} providers and {} routes",
+                bundle.providers.len(),
+                bundle.routes.len()
+            ),
+            "ok",
+        )
+        .await;
+        Ok::<_, AdminError>((bundle.providers.len(), bundle.routes.len()))
+    });
+    let (providers, routes) = match restore_task.await {
+        Ok(result) => result?,
+        Err(err) => {
+            tracing::error!(error = %err, "configuration restore task failed");
+            return Err(AdminError::internal("configuration restore task failed"));
+        }
+    };
     Ok(Json(json!({
         "ok": true,
-        "providers": bundle.providers.len(),
-        "routes": bundle.routes.len()
+        "providers": providers,
+        "routes": routes
     })))
 }
 

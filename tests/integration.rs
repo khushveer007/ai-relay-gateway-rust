@@ -100,8 +100,26 @@ impl TestHarness {
             .await
             .unwrap();
         }
+        for model in ["gpt-4o", "claude-3-7-sonnet-20250219"] {
+            sqlx::query("INSERT OR IGNORE INTO model_prices (model, catalog_base) VALUES (?, ?)")
+                .bind(model)
+                .bind(json!({"input": 1_000_000, "output": 1_000_000}).to_string())
+                .execute(&self.state.db)
+                .await
+                .unwrap();
+        }
         self.state.reload_config().await.unwrap();
         pid
+    }
+
+    async fn add_model_price(&self, model: &str) {
+        sqlx::query("INSERT OR REPLACE INTO model_prices (model, catalog_base) VALUES (?, ?)")
+            .bind(model)
+            .bind(json!({"input": 1_000_000, "output": 1_000_000}).to_string())
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+        self.state.reload_config().await.unwrap();
     }
 
     async fn attach_to_default_route(&self, provider_ids: &[i64]) {
@@ -378,7 +396,11 @@ async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
                         .lock()
                         .await
                         .push(body["model"].as_str().unwrap_or_default().to_string());
-                    Json(json!({"provider_tag": tag, "model": body["model"]}))
+                    Json(json!({
+                        "provider_tag": tag,
+                        "model": body["model"],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                    }))
                 }
             }),
         )
@@ -410,6 +432,8 @@ async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
         )
         .await;
     h.attach_to_default_route(&[first_provider]).await;
+    h.add_model_price("gpt-6.1-sol").await;
+    h.add_model_price("gpt-6.3-astra").await;
     let gateway_key = h.add_gateway_key("model-map", None).await;
     let model_map = json!({
         "gpt-6-luna": {"provider_id": first_provider, "model": "gpt-6.1-sol"},
@@ -500,7 +524,7 @@ async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
         .runtime
         .config
         .load()
-        .gateway_keys_by_hash
+        .gateway_keys
         .get(&sha256_hex(&gateway_key))
         .unwrap()
         .model_map["gpt-6.3-astra"]
@@ -509,6 +533,318 @@ async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
         h.state.runtime.config.load().providers[&restored].name,
         "model-second"
     );
+}
+
+#[tokio::test]
+async fn spend_cap_upgrade_counts_rolled_and_unrolled_charges_once() {
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../migrations/0001_init.sql"))
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO gateway_keys (name, key_hash, key_prefix, enabled)
+             VALUES ('one', 'a', 'a', 1), ('two', 'b', 'b', 0);
+         INSERT INTO request_logs (ts, gateway_key_id, cost_nano_usd)
+             VALUES (1, 1, 100), (2, 1, 20), (3, 1, NULL), (86400001, 1, 30), (4, 2, 7);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    rollup_completed_days(&db, 86_400_000).await.unwrap();
+    // One rolled row has expired, another is retained. A late log arrived
+    // for the already rolled day, beyond the progress cursor.
+    sqlx::raw_sql(
+        "DELETE FROM request_logs WHERE id = 1;
+         INSERT INTO request_logs (ts, gateway_key_id, cost_nano_usd) VALUES (5, 1, 4);",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0008_gateway_key_spend_caps.sql"
+    ))
+    .execute(&db)
+    .await
+    .unwrap();
+    let rows: Vec<(i64, Option<i64>, bool, Option<String>)> = sqlx::query_as(
+        "SELECT spend_total_nano_usd, spend_limit_nano_usd, enabled, disabled_reason
+         FROM gateway_keys ORDER BY id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (154, None, true, None),
+            (7, None, false, Some("manual".into()))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn spend_cap_allows_in_flight_completion_across_restore() {
+    let h = TestHarness::new(true).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (arrived, resume) = (started.clone(), release.clone());
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let (arrived, resume) = (arrived.clone(), resume.clone());
+            async move {
+                if body["wait"] == true {
+                    arrived.notify_one();
+                    resume.notified().await;
+                }
+                Json(json!({"choices": [], "usage":{"prompt_tokens":1, "completion_tokens":1}}))
+            }
+        }),
+    );
+    let url = spawn_mock_server(upstream).await;
+    let pid = h
+        .add_provider(
+            "overlap",
+            &url,
+            &["openai-chat"],
+            "sequential",
+            &["sk-overlap"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[pid]).await;
+    let key = h.add_gateway_key("limited", None).await;
+    let other = h.add_gateway_key("other", None).await;
+    let hash = sha256_hex(&key);
+    sqlx::query("UPDATE gateway_keys SET spend_limit_nano_usd = 2000 WHERE key_hash = ?")
+        .bind(&hash)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+    let backup = export_config_bundle(&h.state.db).await.unwrap();
+    let send = |token: &str, wait: bool| {
+        h.app.clone().oneshot(
+            Request::post("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model":"gpt-4o", "wait":wait}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let in_flight = tokio::spawn(send(&key, true));
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(send(&key, false).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        send(&key, false).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(send(&other, false).await.unwrap().status(), StatusCode::OK);
+
+    // Restoring an older bundle must neither undo the crossing charge nor
+    // change the identity held by the request that is still running.
+    restore_config_bundle(&h.state.db, &backup, true)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+    assert_eq!(
+        send(&key, false).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    release.notify_one();
+    assert_eq!(in_flight.await.unwrap().unwrap().status(), StatusCode::OK);
+    let saved: (i64, i64, String) = sqlx::query_as(
+        "SELECT spend_total_nano_usd, spend_limit_nano_usd, disabled_reason
+         FROM gateway_keys WHERE key_hash = ?",
+    )
+    .bind(hash)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(saved, (4000, 2000, "spend_limit".into()));
+}
+
+#[tokio::test]
+async fn test_gateway_key_spend_cap_and_unknown_cost_locks() {
+    let h = TestHarness::new(true).await;
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let mut response = json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+            });
+            if body["model"] == "gpt-4o" {
+                response["usage"] = json!({"prompt_tokens": 1000, "completion_tokens": 0});
+            }
+            Json(response)
+        }),
+    );
+    let upstream_url = spawn_mock_server(upstream).await;
+    let provider_id = h
+        .add_provider(
+            "spend-caps",
+            &upstream_url,
+            &["openai-chat"],
+            "sequential",
+            &["sk-spend"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[provider_id]).await;
+
+    let capped_key = h.add_gateway_key("capped", None).await;
+    let capped_id: i64 = sqlx::query_scalar("SELECT id FROM gateway_keys WHERE key_hash = ?")
+        .bind(sha256_hex(&capped_key))
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE gateway_keys SET spend_limit_nano_usd = 500000 WHERE id = ?")
+        .bind(capped_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    h.state.reload_config().await.unwrap();
+
+    let send = |key: String, model: &'static str| {
+        h.app.clone().oneshot(
+            Request::post("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {key}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"model": model}).to_string()))
+                .unwrap(),
+        )
+    };
+    let snapshot = h.state.runtime.config.load_full();
+    let priced = send(capped_key.clone(), "gpt-4o").await.unwrap();
+    assert_eq!(priced.status(), StatusCode::OK);
+    assert!(
+        Arc::ptr_eq(&snapshot, &h.state.runtime.config.load_full()),
+        "a charge must not replace the routing and pricing snapshot"
+    );
+    let stopped = snapshot.gateway_keys.get(&sha256_hex(&capped_key)).unwrap();
+    assert_eq!(stopped.spend_total_nano_usd, 1_000_000);
+    assert_eq!(stopped.disabled_reason.as_deref(), Some("spend_limit"));
+    let blocked = send(capped_key, "gpt-4o").await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let blocked_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(blocked_body["error"]["code"], "spending_limit_reached");
+    let (enabled, total, reason): (i64, i64, String) = sqlx::query_as(
+        "SELECT enabled, spend_total_nano_usd, disabled_reason FROM gateway_keys WHERE id = ?",
+    )
+    .bind(capped_id)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(enabled, 0);
+    assert_eq!(total, 1_000_000);
+    assert_eq!(reason, "spend_limit");
+
+    let unknown_key = h.add_gateway_key("unknown-cost", None).await;
+    let unknown_response = send(unknown_key.clone(), "unpriced-model").await.unwrap();
+    assert_eq!(unknown_response.status(), StatusCode::OK);
+    let unknown_blocked = send(unknown_key, "unpriced-model").await.unwrap();
+    assert_eq!(unknown_blocked.status(), StatusCode::FORBIDDEN);
+    let unknown_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(unknown_blocked.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unknown_body["error"]["code"], "spend_unknown");
+}
+
+#[tokio::test]
+async fn test_unknown_spend_from_failed_retry_locks_key_after_priced_success() {
+    let h = TestHarness::new(true).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let hits = Arc::clone(&upstream_hits);
+            async move {
+                if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::BAD_GATEWAY, "upstream timed out after dispatch").into_response()
+                } else {
+                    Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let upstream_url = spawn_mock_server(upstream).await;
+    let provider_id = h
+        .add_provider(
+            "unknown-retry-spend",
+            &upstream_url,
+            &["openai-chat"],
+            "sequential",
+            &["sk-retry-spend"],
+            BTreeMap::new(),
+            10_000,
+            0,
+        )
+        .await;
+    h.attach_to_default_route(&[provider_id]).await;
+    let gateway_key = h.add_gateway_key("unknown-retry-spend", None).await;
+    let send = || {
+        h.app.clone().oneshot(
+            Request::post("/v1/chat/completions")
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"model": "gpt-4o"}).to_string()))
+                .unwrap(),
+        )
+    };
+
+    let response = send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let key_id: i64 = sqlx::query_scalar("SELECT id FROM gateway_keys WHERE key_hash = ?")
+        .bind(sha256_hex(&gateway_key))
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+    let (enabled, total, reason): (i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT enabled, spend_total_nano_usd, disabled_reason FROM gateway_keys WHERE id = ?",
+    )
+    .bind(key_id)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(enabled, 0);
+    assert_eq!(total, 2_000);
+    assert_eq!(reason.as_deref(), Some("unknown_cost"));
+
+    let blocked = send().await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["code"], "spend_unknown");
 }
 
 #[tokio::test]
@@ -549,6 +885,7 @@ async fn test_image_generation_and_multipart_edit_forwarding() {
         .await;
     h.attach_to_default_route(&[provider_id]).await;
     let gateway_key = h.add_gateway_key("images", None).await;
+    let edit_gateway_key = h.add_gateway_key("image-edits", None).await;
 
     let generated = h
         .app
@@ -589,7 +926,7 @@ async fn test_image_generation_and_multipart_edit_forwarding() {
             Request::builder()
                 .method("POST")
                 .uri("/v1/images/edits")
-                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                .header(AUTHORIZATION, format!("Bearer {edit_gateway_key}"))
                 .header(
                     CONTENT_TYPE,
                     format!("multipart/form-data; boundary={boundary}"),
@@ -763,6 +1100,16 @@ async fn test_key_rotation_failover_and_client_error_no_retry() {
         .unwrap();
     assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(res_bad.headers().get("x-gateway-attempts").unwrap(), "1");
+    let after_rejection = h
+        .state
+        .runtime
+        .config
+        .load()
+        .gateway_keys
+        .get(&sha256_hex(&gk))
+        .unwrap();
+    assert!(after_rejection.enabled);
+    assert_eq!(after_rejection.spend_total_nano_usd, 8_000);
 }
 
 #[tokio::test]
@@ -779,7 +1126,7 @@ async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
                     2 | 6 | 8 | 10 => {
                         return (
                             [(CONTENT_TYPE, "text/event-stream")],
-                            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                            "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
                         )
                             .into_response();
                     }
@@ -815,12 +1162,12 @@ async fn test_pending_queue_retries_without_putting_the_key_on_cooldown() {
         )
         .await;
     h.attach_to_default_route(&[pid]).await;
-    let gk = h.add_gateway_key("queue-test", None).await;
     let key = h.state.runtime.config.load().keys_by_provider[&pid][0].clone();
+    let gateway_key = h.add_gateway_key("queue-test", None).await;
     let send = || {
         h.app.clone().oneshot(
             Request::post("/v1/responses")
-                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"model":"gpt-4o","input":"test","stream":true}"#,
@@ -973,7 +1320,7 @@ async fn test_keep_retrying_pending_requests_setting_and_deadline() {
                 if hit == 4 || hit >= 100 {
                     return (
                         [(CONTENT_TYPE, "text/event-stream")],
-                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
                     )
                         .into_response();
                 }
@@ -1005,12 +1352,12 @@ async fn test_keep_retrying_pending_requests_setting_and_deadline() {
         )
         .await;
     h.attach_to_default_route(&[pid]).await;
-    let gk = h.add_gateway_key("queue-unlimited-test", None).await;
     let key = h.state.runtime.config.load().keys_by_provider[&pid][0].clone();
+    let gateway_key = h.add_gateway_key("queue-unlimited-test", None).await;
     let send = || {
         h.app.clone().oneshot(
             Request::post("/v1/responses")
-                .header(AUTHORIZATION, format!("Bearer {gk}"))
+                .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
                 .header(CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"model":"gpt-4o","input":"test","stream":true}"#,
@@ -1209,10 +1556,8 @@ async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
                 let s = async_stream::stream! {
                     let _guard = DropGuard(flag);
                     yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {\"hello\":1}\n\n"));
-                    for _ in 0..50 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        yield Ok(Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
-                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    yield Ok(Bytes::from_static(b"data: {\"chunk\":1}\n\n"));
                 };
                 Response::builder()
                     .status(200)
@@ -1236,6 +1581,12 @@ async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
         )
         .await;
     h.attach_to_default_route(&[p_slow]).await;
+    let slow_gateway_key_id: i64 =
+        sqlx::query_scalar("SELECT id FROM gateway_keys WHERE key_hash = ?")
+            .bind(sha256_hex(&gk))
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
 
     let res_slow = h
         .app
@@ -1254,9 +1605,40 @@ async fn test_sse_peek_failover_fragmented_utf8_and_disconnect_cancellation() {
         .await
         .unwrap();
     assert_eq!(res_slow.status(), StatusCode::OK);
-    // Drop client response body immediately
-    drop(res_slow);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Drop the client after receiving the head while the upstream is stalled.
+    let mut body = res_slow.into_body().into_data_stream();
+    assert!(futures_util::StreamExt::next(&mut body)
+        .await
+        .unwrap()
+        .is_ok());
+    drop(body);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cancelled.load(Ordering::SeqCst) > 0 {
+                let state: (i64, Option<String>) = sqlx::query_as(
+                    "SELECT enabled, disabled_reason FROM gateway_keys WHERE id = ?",
+                )
+                .bind(slow_gateway_key_id)
+                .fetch_one(&h.state.db)
+                .await
+                .unwrap();
+                if state == (0, Some("unknown_cost".to_string())) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("client disconnect should cancel upstream and persist the unknown-cost lock");
+    let (gateway_key_enabled, disabled_reason): (i64, Option<String>) =
+        sqlx::query_as("SELECT enabled, disabled_reason FROM gateway_keys WHERE id = ?")
+            .bind(slow_gateway_key_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(gateway_key_enabled, 0);
+    assert_eq!(disabled_reason.as_deref(), Some("unknown_cost"));
     let slow_keys = h
         .state
         .runtime
@@ -1293,7 +1675,10 @@ async fn test_concurrent_requests_timeout_and_additional_endpoints() {
             "/v1/chat/completions",
             post(|| async {
                 tokio::time::sleep(Duration::from_millis(30)).await;
-                Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                Json(json!({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+                }))
             }),
         );
 
@@ -1354,6 +1739,21 @@ async fn test_concurrent_requests_timeout_and_additional_endpoints() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "fast");
 
+    let timed_out_key = h
+        .state
+        .runtime
+        .config
+        .load()
+        .gateway_keys
+        .get(&sha256_hex(&gk))
+        .unwrap();
+    assert_eq!(
+        timed_out_key.disabled_reason.as_deref(),
+        Some("unknown_cost")
+    );
+    assert_eq!(timed_out_key.spend_total_nano_usd, 2_000);
+
+    let gk = h.add_gateway_key("additional-endpoints", None).await;
     // /v1/models, /v1/messages/count_tokens, and /v1/responses
     h.attach_to_default_route(&[p_fast]).await;
     let models_res = h
@@ -1591,6 +1991,7 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
                 .body(Body::from(
                     json!({
                         "name": "mapped-key",
+                        "spend_limit_usd": "12.345678901",
                         "model_map": {
                             "gpt-6-luna": {"provider_id": provider_id, "model": "gpt-6.1-sol"}
                         }
@@ -1609,23 +2010,36 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
     )
     .unwrap();
     let gateway_key_id = gateway_key_body["id"].as_i64().unwrap();
+    let saved_spend_limit: Option<i64> =
+        sqlx::query_scalar("SELECT spend_limit_nano_usd FROM gateway_keys WHERE id = ?")
+            .bind(gateway_key_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(saved_spend_limit, Some(12_345_678_901));
 
-    let update_without_model_map = h
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/admin/gateway-keys/{gateway_key_id}"))
+    let update_key = |fields: Value| {
+        h.app.clone().oneshot(
+            Request::put(format!("/api/admin/gateway-keys/{gateway_key_id}"))
                 .header(COOKIE, &cookie_pair)
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"name": "mapped-key"}).to_string()))
+                .body(Body::from(fields.to_string()))
                 .unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(update_without_model_map.status(), StatusCode::OK);
+    };
+    let key_hash = sha256_hex(gateway_key_body["key"].as_str().unwrap());
+    let key = || {
+        h.state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .get(&key_hash)
+            .unwrap()
+    };
+    let changed = update_key(json!({"name": "mapped-key"})).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
     let saved_map: String = sqlx::query_scalar("SELECT model_map FROM gateway_keys WHERE id = ?")
         .bind(gateway_key_id)
         .fetch_one(&h.state.db)
@@ -1633,6 +2047,64 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
         .unwrap();
     let saved_map: Value = serde_json::from_str(&saved_map).unwrap();
     assert_eq!(saved_map["gpt-6-luna"]["provider_id"], provider_id);
+    assert_eq!(key().spend_limit_nano_usd, saved_spend_limit);
+    for invalid in ["-1", "0.0000000001", "9223372036.854775808", "1.2.3"] {
+        let result = update_key(json!({"name":"mapped-key", "spend_limit_usd":invalid}))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Lowering a cap counts existing spend. Enabling alone cannot bypass it.
+    sqlx::query("UPDATE gateway_keys SET spend_total_nano_usd = 100 WHERE id = ?")
+        .bind(gateway_key_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    for (fields, expected_reason) in [
+        (
+            json!({"spend_limit_usd":"0.000000050"}),
+            Some("spend_limit"),
+        ),
+        (json!({"enabled":true}), Some("spend_limit")),
+        (json!({"spend_limit_usd":"0.000000200"}), None),
+        (json!({"spend_limit_usd":"0"}), Some("spend_limit")),
+        (json!({"spend_limit_usd":null}), None),
+        (json!({"enabled":false}), Some("manual")),
+        (json!({"spend_limit_usd":"12"}), Some("manual")),
+        (json!({"enabled":true}), None),
+    ] {
+        let mut body = fields.clone();
+        body["name"] = json!("mapped-key");
+        let result = update_key(body).await.unwrap();
+        assert_eq!(result.status(), StatusCode::OK, "{fields}");
+        assert_eq!(key().enabled, expected_reason.is_none(), "{fields}");
+        assert_eq!(
+            key().disabled_reason.as_deref(),
+            expected_reason,
+            "{fields}"
+        );
+        assert_eq!(key().spend_total_nano_usd, 100);
+    }
+    sqlx::query(
+        "UPDATE gateway_keys SET enabled = 0, disabled_reason = 'unknown_cost' WHERE id = ?",
+    )
+    .bind(gateway_key_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    h.state.reload_config().await.unwrap();
+    let raise = update_key(json!({"name":"mapped-key", "spend_limit_usd":"20"}))
+        .await
+        .unwrap();
+    assert_eq!(raise.status(), StatusCode::OK);
+    assert_eq!(key().disabled_reason.as_deref(), Some("unknown_cost"));
+    let enable = update_key(json!({"name":"mapped-key", "enabled":true}))
+        .await
+        .unwrap();
+    assert_eq!(enable.status(), StatusCode::OK);
+    assert!(key().enabled);
+    assert_eq!(key().disabled_reason, None);
 
     let test_rule = h
         .app
@@ -1670,6 +2142,10 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
     restore_config_bundle(&h.state.db, &bundle, false)
         .await
         .unwrap();
+    h.state.reload_config().await.unwrap();
+    assert_eq!(key().id, gateway_key_id);
+    assert_eq!(key().spend_limit_nano_usd, Some(20_000_000_000));
+    assert_eq!(key().spend_total_nano_usd, 100);
 
     let rotated = rotate_encryption_key(
         &h.state.db,
@@ -2142,6 +2618,7 @@ async fn test_responses_only_provider_key_test_fallback_and_no_cooldown() {
             0,
         )
         .await;
+    h.add_model_price("gpt-6.3-astra").await;
     sqlx::query("UPDATE providers SET test_model = 'gpt-6.3-astra' WHERE id = ?")
         .bind(pid)
         .execute(&h.state.db)
@@ -2351,7 +2828,7 @@ async fn test_transient_upstream_errors_keep_retrying_without_circuit_lockout() 
                         .into_response(),
                     5 | 14 | 17 => (
                         [(CONTENT_TYPE, "text/event-stream")],
-                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                        "event: response.created\ndata: {\"type\":\"response.created\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
                     )
                         .into_response(),
                     6..=13 => (
@@ -2388,18 +2865,22 @@ async fn test_transient_upstream_errors_keep_retrying_without_circuit_lockout() 
         )
         .await;
     h.attach_to_default_route(&[pid]).await;
-    let gk = h.add_gateway_key("retry-test", None).await;
+    h.add_model_price("gpt-6.3-astra").await;
 
-    let send = || {
-        h.app.clone().oneshot(
-            Request::post("/v1/responses")
-                .header(AUTHORIZATION, format!("Bearer {gk}"))
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
-                ))
-                .unwrap(),
-        )
+    let send = || async {
+        let gateway_key = h.add_gateway_key("retry-test", None).await;
+        h.app
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header(AUTHORIZATION, format!("Bearer {gateway_key}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
     };
 
     // 1. Retries past 5 consecutive failures and succeeds on attempt 6 without opening/half-opening.
@@ -2462,7 +2943,12 @@ async fn test_transient_upstream_errors_keep_retrying_without_circuit_lockout() 
                 if hits.fetch_add(1, Ordering::SeqCst) == 0 {
                     (StatusCode::BAD_GATEWAY, "p1 blip").into_response()
                 } else {
-                    Json(json!({"id": "from-p1-round-2", "output": []})).into_response()
+                    Json(json!({
+                        "id": "from-p1-round-2",
+                        "output": [],
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }))
+                    .into_response()
                 }
             }
         }),
@@ -2936,6 +3422,9 @@ async fn test_provider_supports_streaming_option_proxy_admin_backup_and_failover
             .supports_streaming
     );
 
+    h.add_model_price("gemini-4-neon").await;
+    h.add_model_price("gpt-6.3-astra").await;
+    h.add_model_price("claude-sonnet-5-5").await;
     h.attach_to_default_route(&[restored_non_stream_pid]).await;
     let gk = h.add_gateway_key("non-stream-client", None).await;
 
@@ -3365,6 +3854,7 @@ async fn test_per_request_balance_shortfall_keeps_key_active_and_fails_over() {
     let route_multi = h
         .add_route("infini-multi-route", &[], 10, &[pid_multi])
         .await;
+    h.add_model_price("gpt-6.3-astra").await;
     let gk_multi = h.add_gateway_key("gk-multi", Some(route_multi)).await;
 
     let res_large = h

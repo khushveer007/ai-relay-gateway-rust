@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -15,7 +16,34 @@ use models::*;
 
 const DAY_MS: i64 = 86_400_000;
 
-/// Immutable in-memory routing and pricing configuration snapshot.
+/// Hashes identify incoming requests and row IDs identify completed requests.
+/// Reload both indexes together. A charge only mutates one key in the live map.
+#[derive(Debug, Clone, Default)]
+pub struct GatewayKeyIndex {
+    ids_by_hash: HashMap<String, i64>,
+    pub(crate) by_id: DashMap<i64, GatewayKey>,
+}
+
+impl FromIterator<GatewayKey> for GatewayKeyIndex {
+    fn from_iter<T: IntoIterator<Item = GatewayKey>>(keys: T) -> Self {
+        let mut index = Self::default();
+        for key in keys {
+            index.ids_by_hash.insert(key.key_hash.clone(), key.id);
+            index.by_id.insert(key.id, key);
+        }
+        index
+    }
+}
+
+impl GatewayKeyIndex {
+    /// Return an owned key so a request cannot hold a map guard across I/O.
+    pub fn get(&self, hash: &str) -> Option<GatewayKey> {
+        let id = self.ids_by_hash.get(hash)?;
+        self.by_id.get(id).map(|key| key.clone())
+    }
+}
+
+/// In-memory routing and pricing snapshot with per-key spend state.
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub version: i64,
@@ -23,7 +51,7 @@ pub struct ConfigSnapshot {
     pub keys_by_provider: HashMap<i64, Vec<ProviderKey>>,
     pub routes: Vec<Route>,
     pub rules: Vec<ErrorRule>,
-    pub gateway_keys_by_hash: HashMap<String, GatewayKey>,
+    pub gateway_keys: GatewayKeyIndex,
     pub settings: Settings,
     pub prices: PriceIndex,
 }
@@ -144,11 +172,7 @@ pub async fn load_config(pool: &SqlitePool) -> Result<ConfigSnapshot> {
 
     let rules: Vec<ErrorRule> = rule_rows.iter().map(parse_rule_row).collect();
 
-    let mut gateway_keys_by_hash = HashMap::with_capacity(gk_rows.len());
-    for r in gk_rows {
-        let gk = parse_gateway_key_row(&r);
-        gateway_keys_by_hash.insert(gk.key_hash.clone(), gk);
-    }
+    let gateway_keys = gk_rows.iter().map(parse_gateway_key_row).collect();
 
     let settings = parse_settings_rows(&settings_rows);
 
@@ -168,7 +192,7 @@ pub async fn load_config(pool: &SqlitePool) -> Result<ConfigSnapshot> {
         keys_by_provider,
         routes,
         rules,
-        gateway_keys_by_hash,
+        gateway_keys,
         settings,
         prices,
     })
@@ -283,7 +307,10 @@ pub fn parse_gateway_key_row(r: &sqlx::sqlite::SqliteRow) -> GatewayKey {
         model_map: serde_json::from_str(&model_map).unwrap_or_default(),
         rpm_limit: r.get("rpm_limit"),
         max_concurrency: r.get("max_concurrency"),
+        spend_limit_nano_usd: r.get("spend_limit_nano_usd"),
+        spend_total_nano_usd: r.get("spend_total_nano_usd"),
         enabled: r.get::<i64, _>("enabled") == 1,
+        disabled_reason: r.get("disabled_reason"),
         last_used_at: r.get("last_used_at"),
         created_at: r.get("created_at"),
     }
@@ -412,11 +439,12 @@ pub async fn persist_key_patch(
 pub async fn insert_request_logs_batch(
     pool: &SqlitePool,
     entries: &[RequestLogEntry],
-) -> Result<()> {
+) -> Result<Vec<GatewayKeySpendUpdate>> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
+    let mut spend_updates = Vec::with_capacity(entries.len());
     for e in entries {
         let attempts_json = serde_json::to_string(&e.attempts).unwrap_or_else(|_| "[]".to_string());
         let err_truncated = e
@@ -471,14 +499,72 @@ pub async fn insert_request_logs_batch(
         .await?;
 
         if let Some(gk_id) = e.gateway_key_id {
-            let _ = sqlx::query("UPDATE gateway_keys SET last_used_at = ? WHERE id = ?")
+            if !e.upstream_dispatched {
+                sqlx::query("UPDATE gateway_keys SET last_used_at = ? WHERE id = ?")
+                    .bind(e.ts)
+                    .bind(gk_id)
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
+            }
+
+            if let Some(row) = sqlx::query(
+                "SELECT enabled, spend_limit_nano_usd, spend_total_nano_usd, disabled_reason
+                 FROM gateway_keys WHERE id = ?",
+            )
+            .bind(gk_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                let current_reason: Option<String> = row.get("disabled_reason");
+                let total = row
+                    .get::<i64, _>("spend_total_nano_usd")
+                    .saturating_add(e.cost_nano_usd.unwrap_or_default().max(0));
+                let disabled_reason = gateway_key_disabled_reason(
+                    current_reason.as_deref() == Some("manual")
+                        || (current_reason.is_none() && row.get::<i64, _>("enabled") == 0),
+                    current_reason.as_deref() == Some("unknown_cost") || e.unknown_upstream_cost,
+                    row.get("spend_limit_nano_usd"),
+                    total,
+                );
+                sqlx::query(
+                    "UPDATE gateway_keys
+                     SET last_used_at = ?, spend_total_nano_usd = ?, enabled = ?, disabled_reason = ?
+                     WHERE id = ?",
+                )
                 .bind(e.ts)
+                .bind(total)
+                .bind(disabled_reason.is_none())
+                .bind(disabled_reason)
                 .bind(gk_id)
                 .execute(&mut *tx)
-                .await;
+                .await?;
+
+                spend_updates.push(GatewayKeySpendUpdate {
+                    gateway_key_id: gk_id,
+                    spend_total_nano_usd: total,
+                    disabled_reason,
+                });
+            }
         }
     }
     tx.commit().await?;
+    Ok(spend_updates)
+}
+
+/// Persist a fail-closed gateway-key state when request accounting could not be recorded.
+pub async fn lock_gateway_key_for_unknown_cost(
+    pool: &SqlitePool,
+    gateway_key_id: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE gateway_keys
+         SET enabled = 0, disabled_reason = 'unknown_cost'
+         WHERE id = ? AND COALESCE(disabled_reason, '') <> 'manual'",
+    )
+    .bind(gateway_key_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -896,8 +982,14 @@ pub struct GatewayKeyBackup {
     pub model_map: BTreeMap<String, GatewayModelTargetBackup>,
     pub rpm_limit: Option<i64>,
     pub max_concurrency: Option<i64>,
+    #[serde(default, with = "models::option_i64_as_string")]
+    pub spend_limit_nano_usd: Option<i64>,
+    #[serde(default, with = "models::i64_as_string")]
+    pub spend_total_nano_usd: i64,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub disabled_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1003,7 +1095,12 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
         })
         .collect();
 
-    let mut gks: Vec<GatewayKey> = cfg.gateway_keys_by_hash.values().cloned().collect();
+    let mut gks: Vec<GatewayKey> = cfg
+        .gateway_keys
+        .by_id
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
     gks.sort_by_key(|g| g.id);
     let gateway_keys = gks
         .into_iter()
@@ -1034,7 +1131,10 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
                 .collect(),
             rpm_limit: g.rpm_limit,
             max_concurrency: g.max_concurrency,
+            spend_limit_nano_usd: g.spend_limit_nano_usd,
+            spend_total_nano_usd: g.spend_total_nano_usd,
             enabled: g.enabled,
+            disabled_reason: g.disabled_reason,
         })
         .collect();
 
@@ -1076,7 +1176,7 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
     })
 }
 
-/// Restore configuration atomically from a `ConfigBackupBundle`.
+/// Restore configuration atomically from a `ConfigBackupBundle`, preserving IDs for matching keys.
 pub async fn restore_config_bundle(
     pool: &SqlitePool,
     bundle: &ConfigBackupBundle,
@@ -1088,7 +1188,16 @@ pub async fn restore_config_bundle(
             .with_context(|| format!("invalid base_url for provider '{}'", p.name))?;
     }
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // In-flight requests refer to the local row id. New hashes use SQLite's
+    // AUTOINCREMENT sequence and can never inherit a previously issued id.
+    let existing_keys: HashMap<String, _> =
+        sqlx::query("SELECT id, key_hash, spend_total_nano_usd, disabled_reason FROM gateway_keys")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|row| (row.get("key_hash"), row))
+            .collect();
     sqlx::query("DELETE FROM route_providers")
         .execute(&mut *tx)
         .await?;
@@ -1235,6 +1344,8 @@ pub async fn restore_config_bundle(
     }
 
     for gk in &bundle.gateway_keys {
+        let existing = existing_keys.get(&gk.key_hash);
+        let gateway_key_id = existing.map(|row| row.get::<i64, _>("id"));
         let rid = gk
             .route_name
             .as_ref()
@@ -1257,10 +1368,27 @@ pub async fn restore_config_bundle(
                     })
             })
             .collect();
+        // An older backup must not erase newer charges or acknowledge unknown spend.
+        let previous_total = existing.map_or(0, |row| row.get::<i64, _>("spend_total_nano_usd"));
+        let previous_reason =
+            existing.and_then(|row| row.get::<Option<String>, _>("disabled_reason"));
+        let spend_total_nano_usd = gk.spend_total_nano_usd.max(previous_total);
+        let reason = gk.disabled_reason.as_deref();
+        let disabled_reason = gateway_key_disabled_reason(
+            previous_reason.as_deref() == Some("manual")
+                || reason == Some("manual")
+                || (!gk.enabled && !matches!(reason, Some("unknown_cost" | "spend_limit"))),
+            previous_reason.as_deref() == Some("unknown_cost") || reason == Some("unknown_cost"),
+            gk.spend_limit_nano_usd,
+            spend_total_nano_usd,
+        );
         sqlx::query(
-            "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency, enabled)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO gateway_keys (
+                id, name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency,
+                spend_limit_nano_usd, spend_total_nano_usd, enabled, disabled_reason
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(gateway_key_id)
         .bind(&gk.name)
         .bind(&gk.key_hash)
         .bind(&gk.key_prefix)
@@ -1268,7 +1396,10 @@ pub async fn restore_config_bundle(
         .bind(serde_json::to_string(&model_map)?)
         .bind(gk.rpm_limit)
         .bind(gk.max_concurrency)
-        .bind(if gk.enabled { 1i64 } else { 0i64 })
+        .bind(gk.spend_limit_nano_usd)
+        .bind(spend_total_nano_usd)
+        .bind(disabled_reason.is_none())
+        .bind(disabled_reason)
         .execute(&mut *tx)
         .await?;
     }
@@ -1485,7 +1616,14 @@ pub async fn import_from_legacy_sqlite(
                 model_map: BTreeMap::new(),
                 rpm_limit: None,
                 max_concurrency: None,
+                spend_limit_nano_usd: None,
+                spend_total_nano_usd: 0,
                 enabled: r.get::<i64, _>("enabled") == 1,
+                disabled_reason: if r.get::<i64, _>("enabled") == 1 {
+                    None
+                } else {
+                    Some("manual".to_string())
+                },
             }
         })
         .collect();

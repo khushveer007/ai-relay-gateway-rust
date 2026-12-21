@@ -165,6 +165,17 @@ Open `http://127.0.0.1:8080` to sign into the admin dashboard.
 1. Open the dashboard → **Providers** to add one or more upstream providers and API keys.
 2. Open **Gateway Keys** and create a client key (`sk-gw-…`).
 
+### Lifetime spend caps
+
+In **Gateway Keys**, set **Lifetime Spend Cap (USD)** when creating or editing a key. Leave it blank for unlimited spend. A cap of `0` blocks use immediately. The dashboard shows estimated spend, the cap, the remaining amount, and why a key is disabled.
+
+The estimate uses reported usage and model prices. Previously recorded charges count, including charges from before the cap was set. A request that reaches the cap finishes normally. Requests already in progress can also finish, so the total can exceed the cap.
+
+- **Cap reached** returns HTTP 403 with `spending_limit_reached`. Raise the cap above the total or clear it to restore access. To change the cap while keeping the key off, select **Keep manually disabled** before saving.
+- **Unknown spend** returns HTTP 403 with `spend_unknown`, even on uncapped keys. Check usage reporting and model prices, then explicitly enable the key. A timeout or interrupted upstream response can trigger this even when a retry succeeds. The gateway still records the retry's known cost. It treats validation, authentication, quota, and rate-limit rejections before generation as zero-cost attempts.
+
+Upgrading counts historical charges with known prices and preserves existing key status. Restoring a JSON backup for the same key keeps the higher lifetime total and preserves any manual or unknown-spend lock.
+
 ### Claude Code
 
 ```bash

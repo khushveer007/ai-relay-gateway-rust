@@ -5,10 +5,11 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use sqlx::Row;
 
 use crate::admin::{extract_client_ip, AdminError, AdminResult};
 use crate::crypto::{generate_gateway_key, sha256_hex};
-use crate::db::models::{ErrorAction, GatewayModelTarget, RuleOrigin};
+use crate::db::models::{gateway_key_disabled_reason, ErrorAction, GatewayModelTarget, RuleOrigin};
 use crate::db::{bump_config_version, parse_gateway_key_row, parse_rule_row, record_audit};
 use crate::domain::error_rules::{classify, compile_rule_regex, validate_status_codes};
 use crate::state::AppState;
@@ -446,7 +447,15 @@ async fn list_gateway_keys(State(state): State<AppState>) -> AdminResult<impl In
     let rows = sqlx::query("SELECT * FROM gateway_keys ORDER BY id")
         .fetch_all(&state.db)
         .await?;
-    let keys: Vec<_> = rows.iter().map(parse_gateway_key_row).collect();
+    let mut keys: Vec<_> = rows.iter().map(parse_gateway_key_row).collect();
+    for key in &mut keys {
+        if state.runtime.pending_unknown_costs.contains_key(&key.id)
+            && key.disabled_reason.as_deref() != Some("manual")
+        {
+            key.enabled = false;
+            key.disabled_reason = Some("unknown_cost".into());
+        }
+    }
     Ok(Json(json!({ "keys": keys })))
 }
 
@@ -457,6 +466,7 @@ struct CreateGatewayKeyBody {
     model_map: Option<std::collections::BTreeMap<String, GatewayModelTarget>>,
     rpm_limit: Option<i64>,
     max_concurrency: Option<i64>,
+    spend_limit_usd: Option<String>,
 }
 
 async fn create_gateway_key(
@@ -477,11 +487,15 @@ async fn create_gateway_key(
     validate_gateway_model_providers(&state.db, &model_map).await?;
     let rpm_limit = body.rpm_limit.filter(|&v| v > 0);
     let max_concurrency = body.max_concurrency.filter(|&v| v > 0);
+    let spend_limit_nano_usd = parse_spend_limit_usd(body.spend_limit_usd.as_deref())?;
+    let disabled_reason = gateway_key_disabled_reason(false, false, spend_limit_nano_usd, 0);
 
     let mut tx = state.db.begin().await?;
     let res = sqlx::query(
-        "INSERT INTO gateway_keys (name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gateway_keys (
+            name, key_hash, key_prefix, route_id, model_map, rpm_limit, max_concurrency,
+            spend_limit_nano_usd, enabled, disabled_reason
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&key_hash)
@@ -490,6 +504,9 @@ async fn create_gateway_key(
     .bind(serde_json::to_string(&model_map).unwrap())
     .bind(rpm_limit)
     .bind(max_concurrency)
+    .bind(spend_limit_nano_usd)
+    .bind(disabled_reason.is_none())
+    .bind(disabled_reason)
     .execute(&mut *tx)
     .await?;
     let id = res.last_insert_rowid();
@@ -513,11 +530,23 @@ async fn create_gateway_key(
 #[derive(Debug, Deserialize)]
 struct UpdateGatewayKeyBody {
     name: String,
-    route_id: Option<i64>,
+    #[serde(default, deserialize_with = "nullable_update")]
+    route_id: Option<Option<i64>>,
     model_map: Option<std::collections::BTreeMap<String, GatewayModelTarget>>,
-    rpm_limit: Option<i64>,
-    max_concurrency: Option<i64>,
+    #[serde(default, deserialize_with = "nullable_update")]
+    rpm_limit: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "nullable_update")]
+    max_concurrency: Option<Option<i64>>,
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "nullable_update")]
+    spend_limit_usd: Option<Option<String>>,
+}
+
+// Missing fields preserve the stored value. An explicit JSON null clears it.
+fn nullable_update<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 async fn update_gateway_key(
@@ -531,43 +560,145 @@ async fn update_gateway_key(
     if name.is_empty() || name.len() > 60 {
         return Err(AdminError::bad("name is required (max 60 chars)"));
     }
-    let route_id = body.route_id.filter(|&r| r > 0);
     let model_map = body.model_map.map(validate_gateway_model_map).transpose()?;
     if let Some(model_map) = &model_map {
         validate_gateway_model_providers(&state.db, model_map).await?;
     }
-    let rpm_limit = body.rpm_limit.filter(|&v| v > 0);
-    let max_concurrency = body.max_concurrency.filter(|&v| v > 0);
-    let enabled = body.enabled.unwrap_or(true);
 
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "UPDATE gateway_keys SET name = ?, route_id = ?, model_map = COALESCE(?, model_map), rpm_limit = ?, max_concurrency = ?, enabled = ? WHERE id = ?",
-    )
-    .bind(&name)
-    .bind(route_id)
-    .bind(model_map.map(|map| serde_json::to_string(&map).unwrap()))
-    .bind(rpm_limit)
-    .bind(max_concurrency)
-    .bind(if enabled { 1i64 } else { 0i64 })
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    bump_config_version(&mut tx).await?;
-    tx.commit().await?;
-    state.reload_config().await?;
+    let spend_limit_update = body
+        .spend_limit_usd
+        .map(|amount| parse_spend_limit_usd(amount.as_deref()))
+        .transpose()?;
+    // Once a write starts, keep commit and publication together even if the
+    // admin closes the connection while SQLite is working.
+    let update_task = tokio::spawn(async move {
+        let state_guard = state.gateway_key_state_lock.lock().await;
+        let pending = state
+            .runtime
+            .pending_unknown_costs
+            .get(&id)
+            .map(|v| v.clone());
+        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query(
+            "SELECT enabled, spend_limit_nano_usd, spend_total_nano_usd, disabled_reason,
+                    route_id, rpm_limit, max_concurrency
+             FROM gateway_keys WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AdminError::not_found("gateway key not found"))?;
+        let positive = |field: Option<Option<i64>>, name: &str| {
+            field
+                .unwrap_or_else(|| existing.get(name))
+                .filter(|&v| v > 0)
+        };
+        let route_id = positive(body.route_id, "route_id");
+        let rpm_limit = positive(body.rpm_limit, "rpm_limit");
+        let max_concurrency = positive(body.max_concurrency, "max_concurrency");
+        let spend_limit_nano_usd =
+            spend_limit_update.unwrap_or_else(|| existing.get("spend_limit_nano_usd"));
+        let previous: Option<String> = existing.get("disabled_reason");
+        let manual = previous.as_deref() == Some("manual")
+            || (previous.is_none() && existing.get::<i64, _>("enabled") == 0);
+        let disabled_reason = gateway_key_disabled_reason(
+            body.enabled.map_or(manual, |enabled| !enabled),
+            body.enabled != Some(true)
+                && (previous.as_deref() == Some("unknown_cost") || pending.is_some()),
+            spend_limit_nano_usd,
+            existing.get("spend_total_nano_usd"),
+        );
 
-    record_audit(
-        &state.db,
-        Some(&ip),
-        "gateway_key.update",
-        Some("gateway_key"),
-        Some(&id.to_string()),
-        &format!("updated gateway key '{name}'"),
-        "ok",
-    )
-    .await;
+        sqlx::query(
+            "UPDATE gateway_keys
+             SET name = ?, route_id = ?, model_map = COALESCE(?, model_map),
+                 rpm_limit = ?, max_concurrency = ?, spend_limit_nano_usd = ?,
+                 enabled = ?, disabled_reason = ?
+             WHERE id = ?",
+        )
+        .bind(&name)
+        .bind(route_id)
+        .bind(model_map.map(|map| serde_json::to_string(&map).unwrap()))
+        .bind(rpm_limit)
+        .bind(max_concurrency)
+        .bind(spend_limit_nano_usd)
+        .bind(disabled_reason.is_none())
+        .bind(disabled_reason)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        bump_config_version(&mut tx).await?;
+        tx.commit().await?;
+        state.reload_config_with_lock_held().await?;
+        if let Some(request_id) = pending {
+            // The transaction either persisted this pending stop or explicitly
+            // acknowledged it. A later cancellation still needs its own write.
+            state.runtime.clear_pending_unknown_cost(id, &request_id);
+        }
+        drop(state_guard);
+
+        record_audit(
+            &state.db,
+            Some(&ip),
+            "gateway_key.update",
+            Some("gateway_key"),
+            Some(&id.to_string()),
+            &format!("updated gateway key '{name}'"),
+            "ok",
+        )
+        .await;
+        Ok::<(), AdminError>(())
+    });
+    match update_task.await {
+        Ok(result) => result?,
+        Err(err) => {
+            tracing::error!(error = %err, gateway_key_id = id, "gateway key update task failed");
+            return Err(AdminError::internal("gateway key update task failed"));
+        }
+    }
     Ok(Json(json!({ "ok": true })))
+}
+
+fn parse_spend_limit_usd(raw: Option<&str>) -> AdminResult<Option<i64>> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let mut parts = value.split('.');
+    let whole = parts.next().unwrap_or_default();
+    let fraction = parts.next().unwrap_or_default();
+    if parts.next().is_some()
+        || (whole.is_empty() && fraction.is_empty())
+        || (!whole.is_empty() && !whole.bytes().all(|byte| byte.is_ascii_digit()))
+        || (!fraction.is_empty() && !fraction.bytes().all(|byte| byte.is_ascii_digit()))
+        || fraction.len() > 9
+    {
+        return Err(AdminError::bad(
+            "spend limit must be a non-negative USD amount with at most 9 decimal places",
+        ));
+    }
+
+    let whole_nano = if whole.is_empty() {
+        0
+    } else {
+        whole
+            .parse::<i64>()
+            .map_err(|_| AdminError::bad("spend limit is too large"))?
+            .checked_mul(1_000_000_000)
+            .ok_or_else(|| AdminError::bad("spend limit is too large"))?
+    };
+    let fractional_nano = if fraction.is_empty() {
+        0
+    } else {
+        fraction
+            .parse::<i64>()
+            .map_err(|_| AdminError::bad("invalid spend limit"))?
+            .checked_mul(10i64.pow((9 - fraction.len()) as u32))
+            .ok_or_else(|| AdminError::bad("spend limit is too large"))?
+    };
+    let total = whole_nano
+        .checked_add(fractional_nano)
+        .ok_or_else(|| AdminError::bad("spend limit is too large"))?;
+    Ok(Some(total))
 }
 
 fn validate_gateway_model_map(
@@ -654,4 +785,82 @@ async fn delete_gateway_key(
     )
     .await;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::AppConfig, db::init_pool};
+
+    #[tokio::test]
+    async fn cap_edit_persists_pending_unknown_spend_until_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            AppConfig::for_test(dir.path().join("keys.db"), "test-encryption-key", "unused");
+        let db = init_pool(&config.database_path, 2).await.unwrap();
+        let id = sqlx::query(
+            "INSERT INTO gateway_keys (name, key_hash, key_prefix, spend_limit_nano_usd,
+                rpm_limit, max_concurrency, enabled, disabled_reason)
+             VALUES ('cap', 'hash', 'prefix', 0, 15, 3, 0, 'spend_limit')",
+        )
+        .execute(&db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let (state, _) = AppState::new(config, db).await.unwrap();
+        let update = |body| {
+            update_gateway_key(
+                State(state.clone()),
+                Path(id),
+                HeaderMap::new(),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        state
+            .runtime
+            .pending_unknown_costs
+            .insert(id, "first".into());
+        update(json!({"name":"cap", "spend_limit_usd":null}))
+            .await
+            .unwrap();
+        let key = state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .get("hash")
+            .unwrap();
+        assert_eq!(key.spend_limit_nano_usd, None);
+        assert_eq!(key.rpm_limit, Some(15));
+        assert_eq!(key.max_concurrency, Some(3));
+        assert!(!key.enabled);
+        assert_eq!(key.disabled_reason.as_deref(), Some("unknown_cost"));
+        assert!(!state.runtime.pending_unknown_costs.contains_key(&id));
+        let reason: String =
+            sqlx::query_scalar("SELECT disabled_reason FROM gateway_keys WHERE id = ?")
+                .bind(id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(reason, "unknown_cost");
+
+        state
+            .runtime
+            .pending_unknown_costs
+            .insert(id, "second".into());
+        state.runtime.clear_pending_unknown_cost(id, "first");
+        assert!(state.runtime.pending_unknown_costs.contains_key(&id));
+        update(json!({"name":"cap", "enabled":true})).await.unwrap();
+        assert!(!state.runtime.pending_unknown_costs.contains_key(&id));
+        assert!(
+            state
+                .runtime
+                .config
+                .load()
+                .gateway_keys
+                .get("hash")
+                .unwrap()
+                .enabled
+        );
+    }
 }

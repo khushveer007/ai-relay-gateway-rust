@@ -1,6 +1,65 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+// JSON consumers may round nanodollar amounts above the safe integer range.
+// Write strings and also accept numeric amounts in existing backups.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum I64Repr {
+    String(String),
+    Number(i64),
+}
+
+impl I64Repr {
+    fn into_amount<E: serde::de::Error>(self) -> Result<i64, E> {
+        match self {
+            Self::String(value) => value.parse().map_err(E::custom),
+            Self::Number(value) => Ok(value),
+        }
+    }
+}
+
+pub mod i64_as_string {
+    use super::*;
+
+    pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        I64Repr::deserialize(deserializer)?.into_amount()
+    }
+}
+
+pub mod option_i64_as_string {
+    use super::*;
+
+    pub fn serialize<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(value) => serializer.serialize_some(&value.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<I64Repr>::deserialize(deserializer)?
+            .map(I64Repr::into_amount)
+            .transpose()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WireFormat {
@@ -375,9 +434,40 @@ pub struct GatewayKey {
     pub model_map: BTreeMap<String, GatewayModelTarget>,
     pub rpm_limit: Option<i64>,
     pub max_concurrency: Option<i64>,
+    #[serde(with = "option_i64_as_string")]
+    pub spend_limit_nano_usd: Option<i64>,
+    #[serde(with = "i64_as_string")]
+    pub spend_total_nano_usd: i64,
     pub enabled: bool,
+    pub disabled_reason: Option<String>,
     pub last_used_at: Option<i64>,
     pub created_at: i64,
+}
+
+/// A manual stop or unverified spend survives a cap edit. Only a cap
+/// stop is recomputed from the (possibly raised or cleared) limit.
+pub fn gateway_key_disabled_reason(
+    manual: bool,
+    unknown_cost: bool,
+    limit: Option<i64>,
+    total: i64,
+) -> Option<&'static str> {
+    if manual {
+        Some("manual")
+    } else if unknown_cost {
+        Some("unknown_cost")
+    } else if limit.is_some_and(|cap| total >= cap) {
+        Some("spend_limit")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GatewayKeySpendUpdate {
+    pub gateway_key_id: i64,
+    pub spend_total_nano_usd: i64,
+    pub disabled_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +528,10 @@ pub struct RequestLogEntry {
     pub ts: i64,
     pub request_id: String,
     pub gateway_key_id: Option<i64>,
+    #[serde(skip)]
+    pub upstream_dispatched: bool,
+    #[serde(skip)]
+    pub unknown_upstream_cost: bool,
     pub route_id: Option<i64>,
     pub format: String,
     pub path: String,
@@ -533,4 +627,37 @@ pub struct LiveEvent {
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct NanoDollars {
+        #[serde(with = "super::i64_as_string")]
+        total: i64,
+        #[serde(with = "super::option_i64_as_string")]
+        cap: Option<i64>,
+    }
+
+    #[test]
+    fn nanodollar_values_serialize_exactly_and_accept_older_numbers() {
+        let max = i64::MAX;
+        let encoded = serde_json::to_value(NanoDollars {
+            total: max,
+            cap: Some(max - 1),
+        })
+        .unwrap();
+        assert_eq!(encoded["total"], max.to_string());
+        assert_eq!(encoded["cap"], (max - 1).to_string());
+
+        let decoded: NanoDollars = serde_json::from_value(serde_json::json!({
+            "total": max,
+            "cap": max - 1
+        }))
+        .unwrap();
+        assert_eq!(decoded.total, max);
+        assert_eq!(decoded.cap, Some(max - 1));
+    }
 }

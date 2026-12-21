@@ -20,7 +20,9 @@ interface GatewayKeyDraft {
   route: string;
   rpm: string;
   concurrency: string;
+  spendLimit: string;
   enabled: boolean;
+  keepDisabled: boolean;
 }
 
 interface ModelMappingDraft {
@@ -30,8 +32,41 @@ interface ModelMappingDraft {
 }
 
 const automaticRoute = { value: 'auto', label: 'Auto (match by model pattern → default)' };
-const emptyDraft: GatewayKeyDraft = { name: '', route: automaticRoute.value, rpm: '', concurrency: '', enabled: true };
+const emptyDraft: GatewayKeyDraft = { name: '', route: automaticRoute.value, rpm: '', concurrency: '', spendLimit: '', enabled: true, keepDisabled: false };
 const exampleKey = 'sk-gw-your-gateway-key';
+const usdWholeFormatter = new Intl.NumberFormat(undefined, {
+  style: 'currency',
+  currency: 'USD',
+  maximumFractionDigits: 0,
+});
+const decimalSeparator = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1 })
+  .formatToParts(1.1)
+  .find((part) => part.type === 'decimal')?.value ?? '.';
+
+function nanoUsd(value: string) {
+  const nanoDollars = BigInt(value);
+  const wholeDollars = nanoDollars / 1_000_000_000n;
+  let fraction = (nanoDollars % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+  fraction = fraction.padEnd(2, '0');
+  const parts = usdWholeFormatter.formatToParts(wholeDollars);
+  const lastNumberPart = parts.reduce((last, part, index) =>
+    part.type === 'integer' || part.type === 'group' ? index : last, -1);
+  parts.splice(lastNumberPart + 1, 0, { type: 'decimal', value: decimalSeparator }, { type: 'fraction', value: fraction });
+  return parts.map((part) => part.value).join('');
+}
+
+function nanoUsdInput(value: string | null) {
+  if (value === null) return '';
+  const nanoDollars = BigInt(value);
+  const wholeDollars = nanoDollars / 1_000_000_000n;
+  const fraction = (nanoDollars % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+  return fraction ? `${wholeDollars}.${fraction}` : wholeDollars.toString();
+}
+
+function nanoUsdRemaining(limit: string, spent: string) {
+  const remaining = BigInt(limit) - BigInt(spent);
+  return nanoUsd((remaining > 0n ? remaining : 0n).toString());
+}
 
 export function GatewayKeysPage() {
   const [keys, setKeys] = useState<GatewayKeyDTO[]>([]);
@@ -134,7 +169,9 @@ export function GatewayKeysPage() {
       route: key.route_id === null ? automaticRoute.value : String(key.route_id),
       rpm: key.rpm_limit === null ? '' : String(key.rpm_limit),
       concurrency: key.max_concurrency === null ? '' : String(key.max_concurrency),
+      spendLimit: nanoUsdInput(key.spend_limit_nano_usd),
       enabled: key.enabled,
+      keepDisabled: false,
     } : emptyDraft);
     setModelMappings(key ? Object.entries(key.model_map ?? {}).map(([pattern, target]) => ({
       pattern,
@@ -176,12 +213,21 @@ export function GatewayKeysPage() {
     writeRequest.current = request;
     setPending('save');
     setFormError('');
+    const spendLimitChanged = !editing
+      || draft.spendLimit.trim() !== nanoUsdInput(editing.spend_limit_nano_usd);
+    // Only an explicit choice should override the server's automatic cap decision.
+    const enabledUpdate = draft.keepDisabled ? false
+      : editing && draft.enabled !== editing.enabled ? draft.enabled
+      : undefined;
     const payload = {
       name: draft.name,
       route_id: draft.route === automaticRoute.value ? null : Number(draft.route),
       rpm_limit: draft.rpm.trim() === '' ? null : Number(draft.rpm),
       max_concurrency: draft.concurrency.trim() === '' ? null : Number(draft.concurrency),
-      enabled: draft.enabled,
+      ...(spendLimitChanged
+        ? { spend_limit_usd: draft.spendLimit.trim() === '' ? null : draft.spendLimit.trim() }
+        : {}),
+      ...(enabledUpdate === undefined ? {} : { enabled: enabledUpdate }),
       model_map: Object.fromEntries(completedMappings.map((mapping) => [mapping.pattern.trim(), {
         provider_id: Number(mapping.providerId),
         model: mapping.model.trim(),
@@ -295,9 +341,28 @@ export function GatewayKeysPage() {
       ),
     },
     {
+      key: 'spend', label: 'Lifetime Spend', render: (key) => (
+        <div className="whitespace-nowrap tabular-nums">
+          <p>{nanoUsd(key.spend_total_nano_usd)} estimated</p>
+          <p>Cap {key.spend_limit_nano_usd === null ? 'unlimited' : nanoUsd(key.spend_limit_nano_usd)}</p>
+          {key.spend_limit_nano_usd === null ? null : (
+            <p>{nanoUsdRemaining(key.spend_limit_nano_usd, key.spend_total_nano_usd)} remaining</p>
+          )}
+        </div>
+      ),
+    },
+    {
       key: 'status', label: 'Status / Last Used', render: (key) => (
         <div className="space-y-1 whitespace-nowrap">
-          <Chip className="[--chip-fg:var(--foreground)]" size="sm" variant="soft" color={key.enabled ? 'success' : 'default'}>{key.enabled ? 'Enabled' : 'Disabled'}</Chip>
+          <Chip
+            className="[--chip-fg:var(--foreground)]"
+            size="sm"
+            variant="soft"
+            color={key.enabled ? 'success' : key.disabled_reason === 'unknown_cost' ? 'danger' : key.disabled_reason === 'spend_limit' ? 'warning' : 'default'}
+          >
+            {key.enabled ? 'Enabled' : key.disabled_reason === 'unknown_cost' ? 'Unknown spend' : key.disabled_reason === 'spend_limit' ? 'Cap reached' : 'Disabled'}
+          </Chip>
+          {!key.enabled && key.disabled_reason === 'manual' ? <p>Manually disabled</p> : null}
           {key.last_used_at === null ? <p>Never used</p> : (
             <p>Last used <time dateTime={new Date(key.last_used_at).toISOString()} title={fmtDateTime(key.last_used_at)}>{fmtRelative(key.last_used_at)}</time></p>
           )}
@@ -328,7 +393,7 @@ export function GatewayKeysPage() {
     <div className="min-w-0 space-y-4">
       <ConsolePageHeader
         title="Gateway Keys"
-        description="Issue client access keys with route bindings, provider-specific model mappings, and usage limits."
+        description="Issue client access keys with route bindings, model mappings, request limits, and lifetime spend caps."
         actions={
           <Button ref={createButton} className="min-h-11 [--button-fg:var(--eclipse)]" isDisabled={pending !== null} onPress={(event) => openForm(null, event.target)}>
             <Plus aria-hidden="true" className="size-4" /> Create Gateway Key
@@ -373,6 +438,9 @@ export function GatewayKeysPage() {
           <div className="min-w-0 space-y-4">
             <p ref={revealMessage} tabIndex={-1} className="text-sm">Copy this key now. You cannot view it again after leaving this result.</p>
             <code className="block rounded-lg bg-surface-secondary p-3 text-sm wrap-anywhere">{newKeySecret}</code>
+            {draft.spendLimit.trim() !== '' && Number(draft.spendLimit) === 0 ? (
+              <ConsoleFeedback state="partial" title="This key has a $0 spend cap and is disabled." description="Raise its cap in the gateway key settings before using it." />
+            ) : null}
             <CopyValue label="Copy Key" value={newKeySecret} />
             <ClientSetupExamples secret={newKeySecret} />
           </div>
@@ -381,6 +449,31 @@ export function GatewayKeysPage() {
             <fieldset className="w-full min-w-0 space-y-4" disabled={saving}>
               {formError ? <ConsoleFeedback state="error" title="Couldn't save gateway key. Your edits are still available." description={formError} /> : null}
               <ConsoleTextField label="Key Name" isRequired value={draft.name} onChange={(value) => setField('name', value)} />
+              <ConsoleTextField
+                label="Lifetime Spend Cap (USD)"
+                description="Blank means unlimited. The estimate uses reported token usage and model prices. A request with unknown upstream spend locks the key."
+                min={0}
+                step="any"
+                type="number"
+                value={draft.spendLimit}
+                onChange={(value) => setField('spendLimit', value)}
+              />
+              {editing?.disabled_reason === 'unknown_cost' ? (
+                <ConsoleFeedback
+                  state="partial"
+                  title="A completed upstream request had unknown spend."
+                  description="Review usage and pricing before enabling this key again."
+                />
+              ) : null}
+              {editing?.disabled_reason === 'spend_limit' ? (
+                <div className="rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-soft-foreground">
+                  <p>Raising the cap above lifetime spend or clearing it re-enables this key unless you keep it disabled.</p>
+                  <Checkbox className="min-h-11" isDisabled={saving} isSelected={draft.keepDisabled} onChange={(value) => setField('keepDisabled', value)}>
+                    <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                    <Checkbox.Content><Label>Keep manually disabled</Label></Checkbox.Content>
+                  </Checkbox>
+                </div>
+              ) : null}
               {routeFeedback}
               <ConsoleSelect label="Route Binding" value={draft.route} options={routeOptions} onChange={(value) => setField('route', value)} isDisabled={saving} />
               <section className="space-y-3 rounded-xl bg-surface-secondary p-4" aria-labelledby="gateway-model-mappings-title">
@@ -464,10 +557,12 @@ export function GatewayKeysPage() {
                 <ConsoleTextField label="Rate Limit (RPM)" description="Blank means unlimited." min={1} type="number" value={draft.rpm} onChange={(value) => setField('rpm', value)} />
                 <ConsoleTextField label="Max Concurrency" description="Blank means unlimited." min={1} type="number" value={draft.concurrency} onChange={(value) => setField('concurrency', value)} />
               </div>
-              {editing ? (
+              {editing && editing.disabled_reason !== 'spend_limit' ? (
                 <Checkbox className="min-h-11" isDisabled={saving} isSelected={draft.enabled} onChange={(value) => setField('enabled', value)}>
                   <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
-                  <Checkbox.Content><Label>Enabled</Label></Checkbox.Content>
+                  <Checkbox.Content>
+                    <Label>{editing.disabled_reason === 'unknown_cost' ? 'Enable after reviewing unknown spend' : 'Enabled'}</Label>
+                  </Checkbox.Content>
                 </Checkbox>
               ) : null}
             </fieldset>

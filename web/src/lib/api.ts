@@ -107,7 +107,10 @@ export interface GatewayKeyDTO {
   model_map: Record<string, { provider_id: number; model: string }>;
   rpm_limit: number | null;
   max_concurrency: number | null;
+  spend_limit_nano_usd: string | null;
+  spend_total_nano_usd: string;
   enabled: boolean;
+  disabled_reason: 'manual' | 'spend_limit' | 'unknown_cost' | null;
   last_used_at: number | null;
   created_at: number;
 }
