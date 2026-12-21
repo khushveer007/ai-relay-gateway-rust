@@ -499,7 +499,7 @@ pub async fn insert_request_logs_batch(
         .await?;
 
         if let Some(gk_id) = e.gateway_key_id {
-            if !e.upstream_dispatched {
+            if !e.upstream_completed {
                 sqlx::query("UPDATE gateway_keys SET last_used_at = ? WHERE id = ?")
                     .bind(e.ts)
                     .bind(gk_id)
@@ -552,7 +552,7 @@ pub async fn insert_request_logs_batch(
     Ok(spend_updates)
 }
 
-/// Persist a fail-closed gateway-key state when request accounting could not be recorded.
+/// Persist a fail-closed gateway-key state when completed request accounting could not be recorded.
 pub async fn lock_gateway_key_for_unknown_cost(
     pool: &SqlitePool,
     gateway_key_id: i64,
@@ -560,7 +560,9 @@ pub async fn lock_gateway_key_for_unknown_cost(
     sqlx::query(
         "UPDATE gateway_keys
          SET enabled = 0, disabled_reason = 'unknown_cost'
-         WHERE id = ? AND COALESCE(disabled_reason, '') <> 'manual'",
+         WHERE id = ?
+           AND spend_limit_nano_usd IS NOT NULL
+           AND COALESCE(disabled_reason, '') <> 'manual'",
     )
     .bind(gateway_key_id)
     .execute(pool)

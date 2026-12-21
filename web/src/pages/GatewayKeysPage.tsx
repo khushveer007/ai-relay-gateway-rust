@@ -451,7 +451,7 @@ export function GatewayKeysPage() {
               <ConsoleTextField label="Key Name" isRequired value={draft.name} onChange={(value) => setField('name', value)} />
               <ConsoleTextField
                 label="Lifetime Spend Cap (USD)"
-                description="Blank means unlimited. The estimate uses reported token usage and model prices. A request with unknown upstream spend locks the key."
+                description="Blank means unlimited. The estimate uses reported token usage and model prices. When a spend cap is set, a completed upstream request with unknown spend locks the key."
                 min={0}
                 step="any"
                 type="number"
@@ -462,7 +462,7 @@ export function GatewayKeysPage() {
                 <ConsoleFeedback
                   state="partial"
                   title="A completed upstream request had unknown spend."
-                  description="Review usage and pricing before enabling this key again."
+                  description="Review usage and pricing before enabling this key again, or clear the spend cap."
                 />
               ) : null}
               {editing?.disabled_reason === 'spend_limit' ? (

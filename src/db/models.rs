@@ -444,8 +444,8 @@ pub struct GatewayKey {
     pub created_at: i64,
 }
 
-/// A manual stop or unverified spend survives a cap edit. Only a cap
-/// stop is recomputed from the (possibly raised or cleared) limit.
+/// A manual stop survives a cap edit. Unverified spend only applies while a
+/// spend cap is active, and a cap stop is recomputed from the active limit.
 pub fn gateway_key_disabled_reason(
     manual: bool,
     unknown_cost: bool,
@@ -454,7 +454,7 @@ pub fn gateway_key_disabled_reason(
 ) -> Option<&'static str> {
     if manual {
         Some("manual")
-    } else if unknown_cost {
+    } else if limit.is_some() && unknown_cost {
         Some("unknown_cost")
     } else if limit.is_some_and(|cap| total >= cap) {
         Some("spend_limit")
@@ -529,7 +529,7 @@ pub struct RequestLogEntry {
     pub request_id: String,
     pub gateway_key_id: Option<i64>,
     #[serde(skip)]
-    pub upstream_dispatched: bool,
+    pub upstream_completed: bool,
     #[serde(skip)]
     pub unknown_upstream_cost: bool,
     pub route_id: Option<i64>,
