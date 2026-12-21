@@ -7,7 +7,8 @@ use dashmap::DashMap;
 use serde::Serialize;
 
 use crate::db::models::{
-    now_ms, ErrorAction, KeyStatePatch, KeyStatus, KeyStrategy, Provider, ProviderKey,
+    now_ms, ErrorAction, GatewayKeySpendUpdate, KeyStatePatch, KeyStatus, KeyStrategy, Provider,
+    ProviderKey,
 };
 use crate::db::ConfigSnapshot;
 
@@ -435,6 +436,10 @@ pub struct RuntimeState {
     pub rr_cursors: DashMap<i64, AtomicUsize>,
     pub circuits: DashMap<i64, Arc<ProviderCircuit>>,
     pub gateway_in_flight: DashMap<i64, Arc<AtomicU32>>,
+    // Only cancelled requests awaiting a durable decision need an admission override.
+    // The request id lets an admin acknowledge the observed cancellation without
+    // clearing a newer one that arrived while the transaction was running.
+    pub(crate) pending_unknown_costs: DashMap<i64, String>,
     pub retry_budget: RetryBudget,
     pub total_requests: AtomicU64,
     pub started_at: Instant,
@@ -458,6 +463,7 @@ impl RuntimeState {
             rr_cursors: DashMap::new(),
             circuits,
             gateway_in_flight: DashMap::new(),
+            pending_unknown_costs: DashMap::new(),
             retry_budget: RetryBudget::new(40),
             total_requests: AtomicU64::new(0),
             started_at: Instant::now(),
@@ -494,6 +500,49 @@ impl RuntimeState {
             .retain(|pid, _| next.providers.contains_key(pid));
 
         self.config.store(Arc::new(next));
+    }
+
+    /// Apply completed gateway-key spend without replacing unrelated config changes.
+    pub fn apply_gateway_key_spend(&self, update: GatewayKeySpendUpdate) {
+        self.config.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            let Some(key) = next
+                .gateway_keys_by_hash
+                .values_mut()
+                .find(|key| key.id == update.gateway_key_id)
+            else {
+                return Arc::clone(current);
+            };
+
+            key.spend_total_nano_usd = update.spend_total_nano_usd;
+            key.enabled = update.disabled_reason.is_none();
+            key.disabled_reason = update.disabled_reason.map(str::to_owned);
+            Arc::new(next)
+        });
+    }
+
+    /// Lock a key if its completed request could not be written to durable spend accounting.
+    pub fn lock_gateway_key_for_unknown_cost(&self, gateway_key_id: i64) {
+        self.config.rcu(|current| {
+            let mut next = current.as_ref().clone();
+            let Some(key) = next
+                .gateway_keys_by_hash
+                .values_mut()
+                .find(|key| key.id == gateway_key_id)
+            else {
+                return Arc::clone(current);
+            };
+            if key.disabled_reason.as_deref() != Some("manual") {
+                key.enabled = false;
+                key.disabled_reason = Some("unknown_cost".to_string());
+            }
+            Arc::new(next)
+        });
+    }
+
+    pub(crate) fn clear_pending_unknown_cost(&self, id: i64, request_id: &str) {
+        self.pending_unknown_costs
+            .remove_if(&id, |_, pending| pending == request_id);
     }
 
     pub fn key_runtime(&self, key: &ProviderKey) -> Arc<KeyRuntime> {

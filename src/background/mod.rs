@@ -11,8 +11,7 @@ use crate::db::models::{
     RequestLogEntry,
 };
 use crate::db::{
-    bump_config_version, cleanup_rolled_logs, insert_request_logs_batch, purge_expired_sessions,
-    rollup_completed_days,
+    bump_config_version, cleanup_rolled_logs, purge_expired_sessions, rollup_completed_days,
 };
 use crate::domain::pricing::{parse_litellm_catalog, parse_openrouter_catalog};
 use crate::domain::runtime::patch_for_action;
@@ -127,9 +126,7 @@ async fn flush_logs(state: &AppState, batch: &mut Vec<RequestLogEntry>) {
     if batch.is_empty() {
         return;
     }
-    if let Err(err) = insert_request_logs_batch(&state.db, batch).await {
-        tracing::error!(error = %err, count = batch.len(), "failed to flush request log batch");
-    }
+    state.persist_request_logs(batch).await;
     batch.clear();
 }
 

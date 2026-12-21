@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::db::models::WireFormat;
@@ -9,6 +10,71 @@ use crate::domain::pricing::TokenUsage;
 
 pub const MAX_PEEK_BYTES: usize = 16_384;
 const MAX_USAGE_EVENT_BYTES: usize = 256 * 1024;
+const MAX_IMAGE_USAGE_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
+// Serde skips unlisted fields, including the image array and base64 strings.
+#[derive(Deserialize)]
+struct ImageUsageEnvelope {
+    usage: Option<Map<String, Value>>,
+    response: Option<ImageResponse>,
+}
+
+#[derive(Deserialize)]
+struct ImageResponse {
+    usage: Option<Map<String, Value>>,
+}
+
+pub fn extract_image_usage(body: &[u8]) -> TokenUsage {
+    if body.len() > MAX_IMAGE_USAGE_SCAN_BYTES {
+        return TokenUsage::default();
+    }
+    let Ok(envelope) = serde_json::from_slice::<ImageUsageEnvelope>(body) else {
+        return TokenUsage::default();
+    };
+    let Some(usage) = envelope.usage.or_else(|| envelope.response?.usage) else {
+        return TokenUsage::default();
+    };
+    let chat = usage.contains_key("prompt_tokens") || usage.contains_key("completion_tokens");
+    let counts = token_counts(&usage, chat);
+    if counts.input.is_none() && counts.output.is_none() {
+        return TokenUsage::default();
+    }
+    counts
+}
+
+/// Keep the SSE framing and JSON structure in the usage tap, replacing long
+/// strings with empty ones. The original chunks go to the client untouched.
+#[derive(Debug, Default)]
+struct ImageSseFilter {
+    in_string: bool,
+    escaped: bool,
+    string: Vec<u8>,
+}
+
+impl ImageSseFilter {
+    fn compact(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        const MAX_FIELD_BYTES: usize = 128;
+        for &byte in bytes {
+            if byte == b'\n' || !self.in_string {
+                self.in_string = byte == b'"';
+                self.escaped = false;
+                self.string.clear();
+                out.push(byte);
+            } else if byte == b'"' && !self.escaped {
+                if self.string.len() <= MAX_FIELD_BYTES {
+                    out.extend_from_slice(&self.string);
+                }
+                out.push(byte);
+                self.in_string = false;
+            } else {
+                self.escaped = !self.escaped && byte == b'\\';
+                if self.string.len() <= MAX_FIELD_BYTES {
+                    self.string.push(byte);
+                }
+            }
+        }
+    }
+}
 
 /// Incremental UTF-8 decoder that cleanly handles multi-byte UTF-8 code points split across TCP chunks.
 #[derive(Debug, Default)]
@@ -859,6 +925,7 @@ pub struct UsageTap {
     decoder: IncrementalUtf8,
     pending: String,
     discard: bool,
+    image_filter: ImageSseFilter,
 }
 
 impl UsageTap {
@@ -870,6 +937,7 @@ impl UsageTap {
             decoder: IncrementalUtf8::default(),
             pending: String::new(),
             discard: false,
+            image_filter: ImageSseFilter::default(),
         }
     }
 
@@ -878,6 +946,22 @@ impl UsageTap {
     }
 
     pub fn feed_sse_bytes(&mut self, chunk: &[u8]) {
+        if matches!(
+            self.format,
+            WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit
+        ) {
+            let mut compact = Vec::new();
+            for part in chunk.chunks(8192) {
+                compact.clear();
+                self.image_filter.compact(part, &mut compact);
+                self.feed_event_bytes(&compact);
+            }
+        } else {
+            self.feed_event_bytes(chunk);
+        }
+    }
+
+    fn feed_event_bytes(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
@@ -892,7 +976,6 @@ impl UsageTap {
         if self.pending.contains('\r') {
             self.pending = self.pending.replace("\r\n", "\n");
         }
-
         let mut start = 0usize;
         while let Some(rel) = self.pending[start..].find("\n\n") {
             let end = start + rel;
@@ -957,6 +1040,13 @@ impl UsageTap {
             self.format,
             WireFormat::OpenAiImageGeneration | WireFormat::OpenAiImageEdit
         ) {
+            if event_type.is_some() {
+                let usage = extract_image_usage(text.as_bytes());
+                if usage.input.is_some() || usage.output.is_some() {
+                    self.usage = usage;
+                    self.has_final_usage = true;
+                }
+            }
             return;
         }
         if !text.contains("_tokens\"") {
@@ -1005,39 +1095,12 @@ impl UsageTap {
             return;
         };
 
-        let chat = self.format == WireFormat::OpenAiChat;
-        let details = usage
-            .get(if chat {
-                "prompt_tokens_details"
-            } else {
-                "input_tokens_details"
-            })
-            .and_then(|v| v.as_object());
-
-        let input = non_neg_int(usage.get(if chat {
-            "prompt_tokens"
-        } else {
-            "input_tokens"
-        }));
-        let output = non_neg_int(usage.get(if chat {
-            "completion_tokens"
-        } else {
-            "output_tokens"
-        }));
-        let cache_read = non_neg_int(usage.get("cache_read_input_tokens"))
-            .or_else(|| details.and_then(|d| non_neg_int(d.get("cached_tokens"))))
-            .or_else(|| non_neg_int(usage.get("cached_tokens")));
-        let cache_write = [
-            non_neg_int(usage.get("cache_creation_input_tokens")),
-            non_neg_int(usage.get("cache_write_tokens")),
-            non_neg_int(usage.get("cached_creation_tokens")),
-            details.and_then(|d| non_neg_int(d.get("cache_write_tokens"))),
-            details.and_then(|d| non_neg_int(d.get("cached_creation_tokens"))),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-
+        let TokenUsage {
+            input,
+            output,
+            cache: cache_read,
+            cache_write,
+        } = token_counts(usage, self.format == WireFormat::OpenAiChat);
         if let Some(v) = input {
             self.usage.input = Some(v);
         }
@@ -1057,6 +1120,47 @@ impl UsageTap {
         {
             self.has_final_usage = true;
         }
+    }
+}
+
+fn token_counts(usage: &Map<String, Value>, chat: bool) -> TokenUsage {
+    let details = usage
+        .get(if chat {
+            "prompt_tokens_details"
+        } else {
+            "input_tokens_details"
+        })
+        .and_then(|v| v.as_object());
+
+    let input = non_neg_int(usage.get(if chat {
+        "prompt_tokens"
+    } else {
+        "input_tokens"
+    }));
+    let output = non_neg_int(usage.get(if chat {
+        "completion_tokens"
+    } else {
+        "output_tokens"
+    }));
+    let cache_read = non_neg_int(usage.get("cache_read_input_tokens"))
+        .or_else(|| details.and_then(|d| non_neg_int(d.get("cached_tokens"))))
+        .or_else(|| non_neg_int(usage.get("cached_tokens")));
+    let cache_write = [
+        non_neg_int(usage.get("cache_creation_input_tokens")),
+        non_neg_int(usage.get("cache_write_tokens")),
+        non_neg_int(usage.get("cached_creation_tokens")),
+        details.and_then(|d| non_neg_int(d.get("cache_write_tokens"))),
+        details.and_then(|d| non_neg_int(d.get("cached_creation_tokens"))),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    TokenUsage {
+        input,
+        output,
+        cache: cache_read,
+        cache_write,
     }
 }
 
@@ -1393,6 +1497,51 @@ mod tests {
         assert_eq!(tap.usage.output, Some(35));
         assert_eq!(tap.usage.cache, Some(40));
         assert_eq!(tap.usage.cache_write, Some(15));
+        assert!(tap.has_final_usage);
+    }
+
+    #[test]
+    fn image_usage_extraction_skips_large_data_without_building_a_json_dom() {
+        let image_data = "a".repeat(128 * 1024);
+        let body = format!(
+            "{{\"data\":[{{\"b64_json\":\"{image_data}\"}}],\"usage\":{{\"prompt_tokens\":7,\"completion_tokens\":3}}}}"
+        );
+        let usage = extract_image_usage(body.as_bytes());
+        assert_eq!(usage.input, Some(7));
+        assert_eq!(usage.output, Some(3));
+
+        let responses_usage =
+            extract_image_usage(br#"{"data":[],"usage":{"input_tokens":11,"output_tokens":4}}"#);
+        assert_eq!(responses_usage.input, Some(11));
+        assert_eq!(responses_usage.output, Some(4));
+
+        let cache_only_alias_order = extract_image_usage(
+            br#"{"data":[],"usage":{"input_tokens":11,"output_tokens":4,"cached_tokens":0}}"#,
+        );
+        assert_eq!(cache_only_alias_order.input, Some(11));
+        assert_eq!(cache_only_alias_order.output, Some(4));
+        assert_eq!(cache_only_alias_order.cache, Some(0));
+    }
+
+    #[test]
+    fn image_sse_usage_is_read_after_a_large_inline_image() {
+        let image_data = "a".repeat(300 * 1024);
+        let payload = format!(
+            "{{\"data\":[{{\"b64_json\":\"{image_data}\"}}],\"usage\":{{\"input_tokens\":11,\"output_tokens\":4}}}}"
+        );
+        let sse = format!("event: image_generation.completed\ndata: {payload}\n\n");
+        let mut tap = UsageTap::new(WireFormat::OpenAiImageGeneration);
+        for chunk in sse.as_bytes().chunks(37) {
+            tap.feed_sse_bytes(chunk);
+            assert!(
+                tap.pending.len() < 1024,
+                "image data should not be buffered"
+            );
+        }
+        tap.finish_sse();
+
+        assert_eq!(tap.usage.input, Some(11));
+        assert_eq!(tap.usage.output, Some(4));
         assert!(tap.has_final_usage);
     }
 }

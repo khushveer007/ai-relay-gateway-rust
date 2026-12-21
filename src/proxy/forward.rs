@@ -27,13 +27,15 @@ use crate::domain::pricing::{price_usage, resolve_price, PriceIndex, PriceResolu
 use crate::domain::routing::{
     candidate_providers, mapped_provider, resolve_gateway_model, resolve_route,
 };
-use crate::domain::runtime::{patch_for_action, KeyPermit};
+use crate::domain::runtime::{patch_for_action, KeyPermit, RuntimeState};
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format,
     disable_request_streaming, error_response, extract_client_tokens, extract_request_model,
     looks_like_json_error, replace_request_model_bytes, translate_request_if_needed,
 };
-use crate::proxy::sse::{peek_sse_stream, synthesize_sse_from_json, PeekOutcome, UsageTap};
+use crate::proxy::sse::{
+    extract_image_usage, peek_sse_stream, synthesize_sse_from_json, PeekOutcome, UsageTap,
+};
 use crate::security::validate_upstream_url;
 use crate::state::AppState;
 
@@ -60,6 +62,85 @@ struct PreparedProvider {
 
 struct GatewayConcurrencyGuard {
     counter: Arc<AtomicU32>,
+}
+
+struct UnknownSpendGuard {
+    state: AppState,
+    gateway_key_id: i64,
+    request_id: String,
+    armed: bool,
+}
+
+impl UnknownSpendGuard {
+    fn new(state: &AppState, gateway_key_id: i64, request_id: &str) -> Self {
+        Self {
+            state: state.clone(),
+            gateway_key_id,
+            request_id: request_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UnknownSpendGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let state = self.state.clone();
+        let gateway_key_id = self.gateway_key_id;
+        // Drop cannot await SQLite. Block admission first, even while another
+        // request or configuration reload owns the state lock.
+        let request_id = std::mem::take(&mut self.request_id);
+        state
+            .runtime
+            .pending_unknown_costs
+            .insert(gateway_key_id, request_id.clone());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _guard = state.gateway_key_state_lock.lock().await;
+                if state
+                    .runtime
+                    .pending_unknown_costs
+                    .get(&gateway_key_id)
+                    .is_some_and(|pending| *pending == request_id)
+                {
+                    state
+                        .persist_unknown_cost(gateway_key_id, &request_id)
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+async fn complete_request_with_guard(
+    state: &AppState,
+    entry: RequestLogEntry,
+    spend_guard: &mut Option<UnknownSpendGuard>,
+) {
+    let request_id = entry.request_id.clone();
+    let completion = spawn_request_completion(state.clone(), entry, spend_guard.take());
+    if let Err(err) = completion.await {
+        tracing::error!(error = %err, request_id = %request_id, "request accounting task failed");
+    }
+}
+
+fn spawn_request_completion(
+    state: AppState,
+    entry: RequestLogEntry,
+    spend_guard: Option<UnknownSpendGuard>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        state.complete_request(entry).await;
+        if let Some(mut guard) = spend_guard {
+            guard.disarm();
+        }
+    })
 }
 
 impl Drop for GatewayConcurrencyGuard {
@@ -98,6 +179,7 @@ fn acquire_gateway_concurrency(
 fn authenticate_gateway_key(
     headers: &HeaderMap,
     config: &ConfigSnapshot,
+    runtime: &RuntimeState,
     format: WireFormat,
 ) -> Result<GatewayKey, Response> {
     let tokens = extract_client_tokens(headers);
@@ -110,28 +192,50 @@ fn authenticate_gateway_key(
             &[],
         ));
     }
+    let mut spending_error = None;
     for token in tokens {
         let hash = sha256_hex(&token);
         if let Some(gk) = config.gateway_keys_by_hash.get(&hash) {
-            if gk.enabled {
+            let pending_unknown_cost = runtime.pending_unknown_costs.contains_key(&gk.id)
+                && gk.disabled_reason.as_deref() != Some("manual");
+            if gk.enabled && !pending_unknown_cost {
                 return Ok(gk.clone());
             }
+            let reason = if pending_unknown_cost {
+                Some("unknown_cost")
+            } else {
+                gk.disabled_reason.as_deref()
+            };
+            let (code, message) = match reason {
+                Some("spend_limit") => (
+                    "spending_limit_reached",
+                    "Gateway key lifetime spend cap reached.",
+                ),
+                Some("unknown_cost") => (
+                    "spend_unknown",
+                    "Gateway key disabled because a completed upstream request had unknown spend.",
+                ),
+                _ => continue,
+            };
+            spending_error = Some(error_response(format, 403, message, code, &[]));
         }
     }
-    Err(error_response(
-        format,
-        401,
-        "Invalid or disabled gateway key.",
-        "authentication_error",
-        &[],
-    ))
+    Err(spending_error.unwrap_or_else(|| {
+        error_response(
+            format,
+            401,
+            "Invalid or disabled gateway key.",
+            "authentication_error",
+            &[],
+        )
+    }))
 }
 
 /// `GET /v1/models`: merged OpenAI + Anthropic compatible model list reachable by the caller's gateway key.
 pub async fn handle_models(State(state): State<AppState>, req: Request<Body>) -> Response {
     let format = detect_format(req.uri().path());
     let config = state.runtime.config.load_full();
-    let gk = match authenticate_gateway_key(req.headers(), &config, format) {
+    let gk = match authenticate_gateway_key(req.headers(), &config, &state.runtime, format) {
         Ok(gk) => gk,
         Err(res) => return res,
     };
@@ -226,7 +330,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let format = detect_format(&path);
 
     let config = state.runtime.config.load_full();
-    let gk = match authenticate_gateway_key(&incoming_headers, &config, format) {
+    let gk = match authenticate_gateway_key(&incoming_headers, &config, &state.runtime, format) {
         Ok(gk) => gk,
         Err(res) => return res,
     };
@@ -278,6 +382,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         ts: started_ms,
         request_id: request_id.clone(),
         gateway_key_id: Some(gk.id),
+        upstream_dispatched: false,
+        unknown_upstream_cost: false,
         route_id: None,
         format: format.as_str().to_string(),
         path: path.clone(),
@@ -305,6 +411,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         attempts: Vec::new(),
         error: None,
     };
+    let mut spend_guard = None;
 
     let has_body = method != Method::GET && method != Method::HEAD;
     let max_body = state.config.max_proxy_body_bytes;
@@ -664,6 +771,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     req_builder = req_builder.body(b.clone());
                 }
 
+                if spend_guard.is_none() {
+                    spend_guard = Some(UnknownSpendGuard::new(&state, gk.id, &request_id));
+                }
+                log.upstream_dispatched = true;
                 let send_res = tokio::time::timeout(req_timeout, req_builder.send()).await;
                 round_made_attempt = true;
 
@@ -833,6 +944,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         target_format,
                                         idle_timeout,
                                         permit,
+                                        spend_guard.take(),
                                     );
                                 }
                             }
@@ -904,12 +1016,14 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
 
                                         let mut usage = TokenUsage::default();
                                         if provider.parse_usage
-                                            && !matches!(
+                                            && matches!(
                                                 target_format,
                                                 WireFormat::OpenAiImageGeneration
                                                     | WireFormat::OpenAiImageEdit
                                             )
                                         {
+                                            usage = extract_image_usage(&body_bytes);
+                                        } else if provider.parse_usage {
                                             if let Some(ref bt) = body_text {
                                                 let mut tap = UsageTap::new(target_format);
                                                 tap.read_body(bt);
@@ -921,12 +1035,16 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                             &config.prices,
                                             upstream_model.as_deref(),
                                         );
-                                        let priced = price_usage(
+                                        let mut priced = price_usage(
                                             &config.prices,
                                             &resolution,
                                             target_format.as_str(),
                                             &usage,
                                         );
+                                        if path == "/v1/messages/count_tokens" {
+                                            priced.cost_nano_usd = Some(0);
+                                            priced.cost_reason = None;
+                                        }
 
                                         let synthesized_sse = if prep.forced_non_stream {
                                             synthesize_sse_from_json(target_format, &body_bytes)
@@ -991,7 +1109,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         } else {
                                             body_bytes
                                         };
-                                        state.enqueue_log(log);
+                                        complete_request_with_guard(&state, log, &mut spend_guard)
+                                            .await;
 
                                         let mut res = (
                                             StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
@@ -1018,10 +1137,24 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 let reason = failure.cls.reason.clone();
                 let cooldown_s = failure.cls.cooldown_s;
                 let fail_status = failure.status;
+                // A retry only reports its own usage. Keep uncertainty from any earlier
+                // timeout, interrupted response, or server error through a later success.
+                if failure_may_have_unknown_spend(&failure) {
+                    log.unknown_upstream_cost = true;
+                } else if !log.unknown_upstream_cost {
+                    // A rejected attempt has ended. Cancellation during retry backoff
+                    // cannot lose an in-flight charge for this attempt.
+                    if let Some(mut guard) = spend_guard.take() {
+                        guard.disarm();
+                    }
+                }
 
                 match action {
                     ErrorAction::ClientError => {
                         // Never retry client validation errors; return upstream 4xx directly.
+                        if !log.unknown_upstream_cost {
+                            log.cost_nano_usd = Some(0);
+                        }
                         log.provider_id = Some(provider.id);
                         log.key_id = Some(key.id);
                         log.upstream_model = upstream_model.clone();
@@ -1051,7 +1184,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             });
                         let status_code =
                             StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
-                        state.enqueue_log(log);
+                        complete_request_with_guard(&state, log, &mut spend_guard).await;
                         let mut res = (status_code, failure.text).into_response();
                         *res.headers_mut() = client_headers;
                         return res;
@@ -1272,6 +1405,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         last_msg
     );
 
+    if log.upstream_dispatched && !log.unknown_upstream_cost {
+        // Every attempt was rejected before generation.
+        log.cost_nano_usd = Some(0);
+    }
     log.status = status;
     log.latency_ms = started_instant.elapsed().as_millis() as i64;
     log.gateway_overhead_ms = gateway_overhead_ms;
@@ -1279,7 +1416,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     log.attempts = attempts;
     log.error = Some(msg.clone());
     let attempt_count = log.attempts.len().to_string();
-    state.enqueue_log(log);
+    complete_request_with_guard(&state, log, &mut spend_guard).await;
 
     let mut headers = vec![
         ("x-gateway-attempts", attempt_count),
@@ -1304,6 +1441,13 @@ fn is_pending_queue_rejection(status: u16, reason: &str) -> bool {
         && reason
             .get(..PENDING_QUEUE_MESSAGE.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PENDING_QUEUE_MESSAGE))
+}
+
+fn failure_may_have_unknown_spend(failure: &FailureInfo) -> bool {
+    // Validation, authentication, quota and rate-limit rejections happen before
+    // generation. Never treat a transport failure or HTTP timeout as a rejection.
+    matches!(failure.status, 0 | 408 | 500..=599)
+        || failure.cls.action == ErrorAction::UpstreamError
 }
 
 fn pending_queue_retry_delay(
@@ -1373,6 +1517,7 @@ fn stream_response_to_client<S>(
     target_format: WireFormat,
     idle_timeout: Duration,
     permit: KeyPermit,
+    mut spend_guard: Option<UnknownSpendGuard>,
 ) -> Response
 where
     S: futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
@@ -1393,12 +1538,11 @@ where
     );
 
     // Bounded channel provides natural backpressure without buffering full responses in RAM.
-    // When the client disconnects and Axum drops the Body stream, `tx.send(...)` fails immediately,
-    // which drops `rest` (cancelling the upstream HTTP stream) and drops `permit`.
+    // If Axum drops the Body stream, the producer observes the closed receiver, drops the upstream
+    // stream, and completes request accounting promptly.
     let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
 
     tokio::spawn(async move {
-        let _permit = permit;
         let mut tap = if parse_usage {
             Some(UsageTap::new(target_format))
         } else {
@@ -1419,7 +1563,14 @@ where
         if stream_err.is_none() {
             if let Some(mut upstream_stream) = rest {
                 loop {
-                    match tokio::time::timeout(idle_timeout, upstream_stream.next()).await {
+                    let next = tokio::select! {
+                        _ = tx.closed() => {
+                            stream_err = Some("client disconnected".to_string());
+                            break;
+                        }
+                        next = tokio::time::timeout(idle_timeout, upstream_stream.next()) => next,
+                    };
+                    match next {
                         Err(_) => {
                             let msg = format!(
                                 "stream idle timeout after {} ms",
@@ -1443,7 +1594,6 @@ where
                                 t.feed_sse_bytes(&chunk);
                             }
                             if tx.send(Ok(chunk)).await.is_err() {
-                                // Client disconnected -> break immediately to drop upstream_stream & cancel request
                                 stream_err = Some("client disconnected".to_string());
                                 break;
                             }
@@ -1481,7 +1631,13 @@ where
         if let Some(err) = stream_err {
             log.error = Some(err);
         }
-        state.enqueue_log(log);
+        // The producer already outlives the HTTP handler. Keep the sender
+        // open until the decision is published, but release the upstream slot.
+        drop(permit);
+        state.complete_request(log).await;
+        if let Some(guard) = &mut spend_guard {
+            guard.disarm();
+        }
     });
 
     let body_stream = async_stream::stream! {
@@ -1509,6 +1665,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
+    use crate::crypto::sha256_hex;
+    use crate::db::models::{GatewayKey, Settings};
+    use crate::db::{init_pool, ConfigSnapshot};
+    use crate::domain::pricing::PriceIndex;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
 
     #[test]
     fn pending_queue_rejection_matches_only_429_prefix() {
@@ -1559,5 +1722,131 @@ mod tests {
             pending_queue_retry_delay(5, 200, 50, Some(10), true),
             Some(Duration::from_secs(10))
         );
+    }
+
+    #[test]
+    fn pending_unknown_cost_blocks_an_enabled_gateway_key() {
+        let token = "sk-gw-test-pending";
+        let key_hash = sha256_hex(token);
+        let key = GatewayKey {
+            id: 7,
+            name: "pending".to_string(),
+            key_hash: key_hash.clone(),
+            key_prefix: "sk-gw-".to_string(),
+            route_id: None,
+            model_map: BTreeMap::new(),
+            rpm_limit: None,
+            max_concurrency: None,
+            spend_limit_nano_usd: None,
+            spend_total_nano_usd: 0,
+            enabled: true,
+            disabled_reason: None,
+            last_used_at: None,
+            created_at: 0,
+        };
+        let config = ConfigSnapshot {
+            version: 1,
+            providers: HashMap::new(),
+            keys_by_provider: HashMap::new(),
+            routes: vec![],
+            rules: vec![],
+            gateway_keys_by_hash: HashMap::from([(key_hash, key)]),
+            settings: Settings::default(),
+            prices: PriceIndex::default(),
+        };
+        let runtime = RuntimeState::new(config.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static(token));
+        assert!(
+            authenticate_gateway_key(&headers, &config, &runtime, WireFormat::OpenAiChat).is_ok()
+        );
+
+        runtime.pending_unknown_costs.insert(7, "cancelled".into());
+        let Err(response) =
+            authenticate_gateway_key(&headers, &config, &runtime, WireFormat::OpenAiChat)
+        else {
+            panic!("pending unknown cost should reject the gateway key");
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn detached_request_accounting_survives_waiting_on_state_lock() {
+        let dir = TempDir::new().unwrap();
+        let cfg = AppConfig::for_test(
+            dir.path().join("accounting-test.db"),
+            "test-encryption-key-material-32bytes!",
+            "unused-test-password-hash",
+        );
+        let pool = init_pool(&cfg.database_path, 4).await.unwrap();
+        let key_hash = sha256_hex("sk-gw-accounting-test");
+        let key_id = sqlx::query(
+            "INSERT INTO gateway_keys (name, key_hash, key_prefix, spend_limit_nano_usd)
+             VALUES ('accounting', ?, 'sk-gw-', 50)",
+        )
+        .bind(key_hash)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let (state, _) = AppState::new(cfg, pool).await.unwrap();
+        let state_lock = state.gateway_key_state_lock.lock().await;
+
+        let entry = RequestLogEntry {
+            ts: now_ms(),
+            request_id: "cancelled-client-accounting".to_string(),
+            gateway_key_id: Some(key_id),
+            upstream_dispatched: true,
+            unknown_upstream_cost: false,
+            route_id: None,
+            format: "openai-chat".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            model: Some("gpt-4o".to_string()),
+            upstream_model: Some("gpt-4o".to_string()),
+            provider_id: None,
+            key_id: None,
+            status: 200,
+            stream: false,
+            latency_ms: 10,
+            gateway_overhead_ms: 0,
+            upstream_ttfb_ms: Some(5),
+            ttfb_ms: Some(5),
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            cache_tokens: None,
+            cache_write_tokens: None,
+            cost_nano_usd: Some(100),
+            cost_reason: None,
+            priced_model: Some("gpt-4o".to_string()),
+            price_match_type: Some("exact".to_string()),
+            price_tier_threshold_tokens: None,
+            cache_read_savings_nano_usd: None,
+            failovers: 0,
+            attempts: vec![],
+            error: None,
+        };
+        let spend_guard = Some(UnknownSpendGuard::new(&state, key_id, &entry.request_id));
+        drop(spawn_request_completion(state.clone(), entry, spend_guard));
+        tokio::task::yield_now().await;
+        drop(state_lock);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let key_state: (i64, i64, Option<String>) = sqlx::query_as(
+                    "SELECT enabled, spend_total_nano_usd, disabled_reason
+                     FROM gateway_keys WHERE id = ?",
+                )
+                .bind(key_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+                if key_state == (0, 100, Some("spend_limit".to_string())) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached accounting should persist spend after the client task is dropped");
     }
 }

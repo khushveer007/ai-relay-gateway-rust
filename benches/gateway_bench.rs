@@ -178,7 +178,10 @@ fn bench_routing_and_selection(c: &mut Criterion) {
         model_map: Default::default(),
         rpm_limit: None,
         max_concurrency: None,
+        spend_limit_nano_usd: None,
+        spend_total_nano_usd: 0,
         enabled: true,
+        disabled_reason: None,
         last_used_at: None,
         created_at: 0,
     };
