@@ -171,7 +171,7 @@ In **Gateway Keys**, set **Lifetime Spend Cap (USD)** when creating or editing a
 
 The estimate uses reported usage and model prices. Previously recorded charges count, including charges from before the cap was set. A request that reaches the cap finishes normally. Requests already in progress can also finish, so the total can exceed the cap.
 
-- **Cap reached** returns HTTP 403 with `spending_limit_reached`. Raise the cap above the total or clear it to restore access. Manually disabled keys stay disabled.
+- **Cap reached** returns HTTP 403 with `spending_limit_reached`. Raise the cap above the total or clear it to restore access. To change the cap while keeping the key off, select **Keep manually disabled** before saving.
 - **Unknown spend** returns HTTP 403 with `spend_unknown`, even on uncapped keys. Check usage reporting and model prices, then explicitly enable the key. A timeout or interrupted upstream response can trigger this even when a retry succeeds. The gateway still records the retry's known cost. It treats validation, authentication, quota, and rate-limit rejections before generation as zero-cost attempts.
 
 Upgrading counts historical charges with known prices and preserves existing key status. Restoring a JSON backup for the same key keeps the higher lifetime total and preserves any manual or unknown-spend lock.

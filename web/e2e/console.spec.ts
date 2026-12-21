@@ -728,6 +728,35 @@ test.describe.serial('completion', () => {
     await expect(page.getByRole('button', { name: 'Edit qa-route-ui', exact: true })).toHaveCount(0);
   });
 
+  test('a cap-blocked key can stay manually disabled when the cap changes', async ({ page }) => {
+    await signIn(page);
+    const { id } = await adminWrite(page, '/gateway-keys', { name: 'qa-capped', spend_limit_usd: '0' });
+    await page.goto('/#/gateway-keys');
+    const edit = page.getByRole('button', { name: 'Edit qa-capped', exact: true });
+    const dialog = page.getByRole('dialog', { name: 'Edit Gateway Key' });
+    const cap = dialog.getByLabel('Lifetime Spend Cap (USD)');
+    const save = dialog.getByRole('button', { name: 'Save Gateway Key' });
+    const row = page.getByRole('row').filter({ hasText: 'qa-capped' });
+    await expect(row).toContainText('Cap reached');
+    await edit.click();
+    const keepDisabled = dialog.getByRole('checkbox', { name: 'Keep manually disabled' });
+    await expect(keepDisabled).not.toBeChecked();
+    await keepDisabled.press('Space');
+    await cap.fill('25');
+    await save.click();
+    await expect(dialog).toBeHidden();
+    await expect(row).toContainText('Manually disabled');
+    await edit.click();
+    await cap.clear();
+    await save.click();
+    await expect(dialog).toBeHidden();
+    const { keys } = await adminRead<{ keys: GatewayKeyDTO[] }>(page, '/gateway-keys');
+    expect(keys.find((key) => key.id === id)).toMatchObject({
+      enabled: false, disabled_reason: 'manual', spend_limit_nano_usd: null,
+    });
+    await adminWrite(page, '/gateway-keys/' + id, {}, 'DELETE');
+  });
+
   test('gateway keys reveal once, copy, persist limits, disable, and revoke', async ({ page, context }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']);
     await signIn(page);

@@ -22,6 +22,7 @@ interface GatewayKeyDraft {
   concurrency: string;
   spendLimit: string;
   enabled: boolean;
+  keepDisabled: boolean;
 }
 
 interface ModelMappingDraft {
@@ -31,7 +32,7 @@ interface ModelMappingDraft {
 }
 
 const automaticRoute = { value: 'auto', label: 'Auto (match by model pattern → default)' };
-const emptyDraft: GatewayKeyDraft = { name: '', route: automaticRoute.value, rpm: '', concurrency: '', spendLimit: '', enabled: true };
+const emptyDraft: GatewayKeyDraft = { name: '', route: automaticRoute.value, rpm: '', concurrency: '', spendLimit: '', enabled: true, keepDisabled: false };
 const exampleKey = 'sk-gw-your-gateway-key';
 const usdWholeFormatter = new Intl.NumberFormat(undefined, {
   style: 'currency',
@@ -170,6 +171,7 @@ export function GatewayKeysPage() {
       concurrency: key.max_concurrency === null ? '' : String(key.max_concurrency),
       spendLimit: nanoUsdInput(key.spend_limit_nano_usd),
       enabled: key.enabled,
+      keepDisabled: false,
     } : emptyDraft);
     setModelMappings(key ? Object.entries(key.model_map ?? {}).map(([pattern, target]) => ({
       pattern,
@@ -213,6 +215,10 @@ export function GatewayKeysPage() {
     setFormError('');
     const spendLimitChanged = !editing
       || draft.spendLimit.trim() !== nanoUsdInput(editing.spend_limit_nano_usd);
+    // Only an explicit choice should override the server's automatic cap decision.
+    const enabledUpdate = draft.keepDisabled ? false
+      : editing && draft.enabled !== editing.enabled ? draft.enabled
+      : undefined;
     const payload = {
       name: draft.name,
       route_id: draft.route === automaticRoute.value ? null : Number(draft.route),
@@ -221,9 +227,7 @@ export function GatewayKeysPage() {
       ...(spendLimitChanged
         ? { spend_limit_usd: draft.spendLimit.trim() === '' ? null : draft.spendLimit.trim() }
         : {}),
-      ...(editing && editing.disabled_reason !== 'spend_limit' && draft.enabled !== editing.enabled
-        ? { enabled: draft.enabled }
-        : {}),
+      ...(enabledUpdate === undefined ? {} : { enabled: enabledUpdate }),
       model_map: Object.fromEntries(completedMappings.map((mapping) => [mapping.pattern.trim(), {
         provider_id: Number(mapping.providerId),
         model: mapping.model.trim(),
@@ -462,9 +466,13 @@ export function GatewayKeysPage() {
                 />
               ) : null}
               {editing?.disabled_reason === 'spend_limit' ? (
-                <p className="rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-soft-foreground">
-                  Raising the cap above lifetime spend or clearing it automatically re-enables this key.
-                </p>
+                <div className="rounded-lg bg-warning-soft px-3 py-2 text-sm text-warning-soft-foreground">
+                  <p>Raising the cap above lifetime spend or clearing it re-enables this key unless you keep it disabled.</p>
+                  <Checkbox className="min-h-11" isDisabled={saving} isSelected={draft.keepDisabled} onChange={(value) => setField('keepDisabled', value)}>
+                    <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                    <Checkbox.Content><Label>Keep manually disabled</Label></Checkbox.Content>
+                  </Checkbox>
+                </div>
               ) : null}
               {routeFeedback}
               <ConsoleSelect label="Route Binding" value={draft.route} options={routeOptions} onChange={(value) => setField('route', value)} isDisabled={saving} />
