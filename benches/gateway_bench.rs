@@ -161,7 +161,7 @@ fn sample_snapshot() -> ConfigSnapshot {
         keys_by_provider,
         routes,
         rules,
-        gateway_keys_by_hash: HashMap::new(),
+        gateway_keys: Default::default(),
         settings: Settings::default(),
         prices: PriceIndex::default(),
     }

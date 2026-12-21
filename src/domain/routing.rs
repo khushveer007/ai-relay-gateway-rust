@@ -128,7 +128,7 @@ mod tests {
                 },
             ],
             rules: vec![],
-            gateway_keys_by_hash: HashMap::new(),
+            gateway_keys: Default::default(),
             settings: Settings::default(),
             prices: PriceIndex::default(),
         }

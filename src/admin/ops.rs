@@ -687,7 +687,7 @@ async fn upload_config_restore(
         let mut bundle = bundle;
         let current = state.runtime.config.load_full();
         for key in &mut bundle.gateway_keys {
-            if let Some(local) = current.gateway_keys_by_hash.get(&key.key_hash) {
+            if let Some(local) = current.gateway_keys.get(&key.key_hash) {
                 if state.runtime.pending_unknown_costs.contains_key(&local.id) {
                     key.enabled = false;
                     key.disabled_reason = Some("unknown_cost".into());

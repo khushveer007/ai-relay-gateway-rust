@@ -524,7 +524,7 @@ async fn test_gateway_key_model_mappings_select_provider_and_rewrite_model() {
         .runtime
         .config
         .load()
-        .gateway_keys_by_hash
+        .gateway_keys
         .get(&sha256_hex(&gateway_key))
         .unwrap()
         .model_map["gpt-6.3-astra"]
@@ -727,8 +727,16 @@ async fn test_gateway_key_spend_cap_and_unknown_cost_locks() {
                 .unwrap(),
         )
     };
+    let snapshot = h.state.runtime.config.load_full();
     let priced = send(capped_key.clone(), "gpt-4o").await.unwrap();
     assert_eq!(priced.status(), StatusCode::OK);
+    assert!(
+        Arc::ptr_eq(&snapshot, &h.state.runtime.config.load_full()),
+        "a charge must not replace the routing and pricing snapshot"
+    );
+    let stopped = snapshot.gateway_keys.get(&sha256_hex(&capped_key)).unwrap();
+    assert_eq!(stopped.spend_total_nano_usd, 1_000_000);
+    assert_eq!(stopped.disabled_reason.as_deref(), Some("spend_limit"));
     let blocked = send(capped_key, "gpt-4o").await.unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     let blocked_body: Value = serde_json::from_slice(
@@ -1092,7 +1100,14 @@ async fn test_key_rotation_failover_and_client_error_no_retry() {
         .unwrap();
     assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(res_bad.headers().get("x-gateway-attempts").unwrap(), "1");
-    let after_rejection = &h.state.runtime.config.load().gateway_keys_by_hash[&sha256_hex(&gk)];
+    let after_rejection = h
+        .state
+        .runtime
+        .config
+        .load()
+        .gateway_keys
+        .get(&sha256_hex(&gk))
+        .unwrap();
     assert!(after_rejection.enabled);
     assert_eq!(after_rejection.spend_total_nano_usd, 8_000);
 }
@@ -1724,7 +1739,14 @@ async fn test_concurrent_requests_timeout_and_additional_endpoints() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get("x-gateway-provider").unwrap(), "fast");
 
-    let timed_out_key = &h.state.runtime.config.load().gateway_keys_by_hash[&sha256_hex(&gk)];
+    let timed_out_key = h
+        .state
+        .runtime
+        .config
+        .load()
+        .gateway_keys
+        .get(&sha256_hex(&gk))
+        .unwrap();
     assert_eq!(
         timed_out_key.disabled_reason.as_deref(),
         Some("unknown_cost")
@@ -2007,7 +2029,15 @@ async fn test_admin_auth_csrf_ssrf_and_persistence() {
         )
     };
     let key_hash = sha256_hex(gateway_key_body["key"].as_str().unwrap());
-    let key = || h.state.runtime.config.load().gateway_keys_by_hash[&key_hash].clone();
+    let key = || {
+        h.state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .get(&key_hash)
+            .unwrap()
+    };
     let changed = update_key(json!({"name": "mapped-key"})).await.unwrap();
     assert_eq!(changed.status(), StatusCode::OK);
     let saved_map: String = sqlx::query_scalar("SELECT model_map FROM gateway_keys WHERE id = ?")

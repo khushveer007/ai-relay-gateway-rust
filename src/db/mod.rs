@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -15,7 +16,34 @@ use models::*;
 
 const DAY_MS: i64 = 86_400_000;
 
-/// Immutable in-memory routing and pricing configuration snapshot.
+/// Hashes identify incoming requests and row IDs identify completed requests.
+/// Reload both indexes together. A charge only mutates one key in the live map.
+#[derive(Debug, Clone, Default)]
+pub struct GatewayKeyIndex {
+    ids_by_hash: HashMap<String, i64>,
+    pub(crate) by_id: DashMap<i64, GatewayKey>,
+}
+
+impl FromIterator<GatewayKey> for GatewayKeyIndex {
+    fn from_iter<T: IntoIterator<Item = GatewayKey>>(keys: T) -> Self {
+        let mut index = Self::default();
+        for key in keys {
+            index.ids_by_hash.insert(key.key_hash.clone(), key.id);
+            index.by_id.insert(key.id, key);
+        }
+        index
+    }
+}
+
+impl GatewayKeyIndex {
+    /// Return an owned key so a request cannot hold a map guard across I/O.
+    pub fn get(&self, hash: &str) -> Option<GatewayKey> {
+        let id = self.ids_by_hash.get(hash)?;
+        self.by_id.get(id).map(|key| key.clone())
+    }
+}
+
+/// In-memory routing and pricing snapshot with per-key spend state.
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     pub version: i64,
@@ -23,7 +51,7 @@ pub struct ConfigSnapshot {
     pub keys_by_provider: HashMap<i64, Vec<ProviderKey>>,
     pub routes: Vec<Route>,
     pub rules: Vec<ErrorRule>,
-    pub gateway_keys_by_hash: HashMap<String, GatewayKey>,
+    pub gateway_keys: GatewayKeyIndex,
     pub settings: Settings,
     pub prices: PriceIndex,
 }
@@ -144,11 +172,7 @@ pub async fn load_config(pool: &SqlitePool) -> Result<ConfigSnapshot> {
 
     let rules: Vec<ErrorRule> = rule_rows.iter().map(parse_rule_row).collect();
 
-    let mut gateway_keys_by_hash = HashMap::with_capacity(gk_rows.len());
-    for r in gk_rows {
-        let gk = parse_gateway_key_row(&r);
-        gateway_keys_by_hash.insert(gk.key_hash.clone(), gk);
-    }
+    let gateway_keys = gk_rows.iter().map(parse_gateway_key_row).collect();
 
     let settings = parse_settings_rows(&settings_rows);
 
@@ -168,7 +192,7 @@ pub async fn load_config(pool: &SqlitePool) -> Result<ConfigSnapshot> {
         keys_by_provider,
         routes,
         rules,
-        gateway_keys_by_hash,
+        gateway_keys,
         settings,
         prices,
     })
@@ -1071,7 +1095,12 @@ pub async fn export_config_bundle(pool: &SqlitePool) -> Result<ConfigBackupBundl
         })
         .collect();
 
-    let mut gks: Vec<GatewayKey> = cfg.gateway_keys_by_hash.values().cloned().collect();
+    let mut gks: Vec<GatewayKey> = cfg
+        .gateway_keys
+        .by_id
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect();
     gks.sort_by_key(|g| g.id);
     let gateway_keys = gks
         .into_iter()

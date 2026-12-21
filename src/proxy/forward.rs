@@ -23,7 +23,7 @@ use crate::domain::error_rules::{
     classify, is_per_request_balance_shortfall, parse_retry_after, Classification,
 };
 use crate::domain::model_map::map_model;
-use crate::domain::pricing::{price_usage, resolve_price, PriceIndex, PriceResolution, TokenUsage};
+use crate::domain::pricing::{price_usage, resolve_price, PriceResolution, TokenUsage};
 use crate::domain::routing::{
     candidate_providers, mapped_provider, resolve_gateway_model, resolve_route,
 };
@@ -195,11 +195,11 @@ fn authenticate_gateway_key(
     let mut spending_error = None;
     for token in tokens {
         let hash = sha256_hex(&token);
-        if let Some(gk) = config.gateway_keys_by_hash.get(&hash) {
+        if let Some(gk) = config.gateway_keys.get(&hash) {
             let pending_unknown_cost = runtime.pending_unknown_costs.contains_key(&gk.id)
                 && gk.disabled_reason.as_deref() != Some("manual");
             if gk.enabled && !pending_unknown_cost {
-                return Ok(gk.clone());
+                return Ok(gk);
             }
             let reason = if pending_unknown_cost {
                 Some("unknown_cost")
@@ -939,7 +939,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                                         rest,
                                         log,
                                         started_instant,
-                                        config.prices.clone(),
+                                        Arc::clone(&config),
                                         resolution,
                                         target_format,
                                         idle_timeout,
@@ -1512,7 +1512,7 @@ fn stream_response_to_client<S>(
     rest: Option<S>,
     mut log: RequestLogEntry,
     started: Instant,
-    prices: PriceIndex,
+    config: Arc<ConfigSnapshot>,
     resolution: PriceResolution,
     target_format: WireFormat,
     idle_timeout: Duration,
@@ -1615,7 +1615,7 @@ where
                 TokenUsage::default()
             };
             let priced = price_usage(
-                &prices,
+                &config.prices,
                 &resolution,
                 target_format.as_str(),
                 &effective_usage,
@@ -1731,7 +1731,7 @@ mod tests {
         let key = GatewayKey {
             id: 7,
             name: "pending".to_string(),
-            key_hash: key_hash.clone(),
+            key_hash,
             key_prefix: "sk-gw-".to_string(),
             route_id: None,
             model_map: BTreeMap::new(),
@@ -1750,7 +1750,7 @@ mod tests {
             keys_by_provider: HashMap::new(),
             routes: vec![],
             rules: vec![],
-            gateway_keys_by_hash: HashMap::from([(key_hash, key)]),
+            gateway_keys: [key].into_iter().collect(),
             settings: Settings::default(),
             prices: PriceIndex::default(),
         };

@@ -823,7 +823,13 @@ mod tests {
         update(json!({"name":"cap", "spend_limit_usd":null}))
             .await
             .unwrap();
-        let key = state.runtime.config.load().gateway_keys_by_hash["hash"].clone();
+        let key = state
+            .runtime
+            .config
+            .load()
+            .gateway_keys
+            .get("hash")
+            .unwrap();
         assert_eq!(key.spend_limit_nano_usd, None);
         assert_eq!(key.rpm_limit, Some(15));
         assert_eq!(key.max_concurrency, Some(3));
@@ -846,6 +852,15 @@ mod tests {
         assert!(state.runtime.pending_unknown_costs.contains_key(&id));
         update(json!({"name":"cap", "enabled":true})).await.unwrap();
         assert!(!state.runtime.pending_unknown_costs.contains_key(&id));
-        assert!(state.runtime.config.load().gateway_keys_by_hash["hash"].enabled);
+        assert!(
+            state
+                .runtime
+                .config
+                .load()
+                .gateway_keys
+                .get("hash")
+                .unwrap()
+                .enabled
+        );
     }
 }

@@ -436,7 +436,7 @@ pub struct RuntimeState {
     pub rr_cursors: DashMap<i64, AtomicUsize>,
     pub circuits: DashMap<i64, Arc<ProviderCircuit>>,
     pub gateway_in_flight: DashMap<i64, Arc<AtomicU32>>,
-    // Only cancelled requests awaiting a durable decision need an admission override.
+    // Requests with unresolved spend block admission while awaiting a durable decision.
     // The request id lets an admin acknowledge the observed cancellation without
     // clearing a newer one that arrived while the transaction was running.
     pub(crate) pending_unknown_costs: DashMap<i64, String>,
@@ -502,42 +502,27 @@ impl RuntimeState {
         self.config.store(Arc::new(next));
     }
 
-    /// Apply completed gateway-key spend without replacing unrelated config changes.
+    /// Publication is serialized with config reloads by gateway_key_state_lock.
     pub fn apply_gateway_key_spend(&self, update: GatewayKeySpendUpdate) {
-        self.config.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            let Some(key) = next
-                .gateway_keys_by_hash
-                .values_mut()
-                .find(|key| key.id == update.gateway_key_id)
-            else {
-                return Arc::clone(current);
-            };
-
-            key.spend_total_nano_usd = update.spend_total_nano_usd;
-            key.enabled = update.disabled_reason.is_none();
-            key.disabled_reason = update.disabled_reason.map(str::to_owned);
-            Arc::new(next)
-        });
+        let config = self.config.load();
+        let Some(mut key) = config.gateway_keys.by_id.get_mut(&update.gateway_key_id) else {
+            return;
+        };
+        key.spend_total_nano_usd = update.spend_total_nano_usd;
+        key.enabled = update.disabled_reason.is_none();
+        key.disabled_reason = update.disabled_reason.map(str::to_owned);
     }
 
     /// Lock a key if its completed request could not be written to durable spend accounting.
     pub fn lock_gateway_key_for_unknown_cost(&self, gateway_key_id: i64) {
-        self.config.rcu(|current| {
-            let mut next = current.as_ref().clone();
-            let Some(key) = next
-                .gateway_keys_by_hash
-                .values_mut()
-                .find(|key| key.id == gateway_key_id)
-            else {
-                return Arc::clone(current);
-            };
-            if key.disabled_reason.as_deref() != Some("manual") {
-                key.enabled = false;
-                key.disabled_reason = Some("unknown_cost".to_string());
-            }
-            Arc::new(next)
-        });
+        let config = self.config.load();
+        let Some(mut key) = config.gateway_keys.by_id.get_mut(&gateway_key_id) else {
+            return;
+        };
+        if key.disabled_reason.as_deref() != Some("manual") {
+            key.enabled = false;
+            key.disabled_reason = Some("unknown_cost".to_string());
+        }
     }
 
     pub(crate) fn clear_pending_unknown_cost(&self, id: i64, request_id: &str) {
@@ -723,7 +708,7 @@ mod tests {
             keys_by_provider: HashMap::from([(1, keys.clone())]),
             routes: vec![],
             rules: vec![],
-            gateway_keys_by_hash: HashMap::new(),
+            gateway_keys: Default::default(),
             settings: Settings::default(),
             prices: PriceIndex::default(),
         };
