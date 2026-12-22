@@ -1516,7 +1516,7 @@ gateway_test!(responses_failures_retry_only_before_stream_commit, h => {
     const START: &str = "data: {\"type\":\"response.created\",\"response\":{\"error\":null}}\n\n";
     let (url, hits) = responses_server(|hit| match hit {
         0 => sse(": keepalive\n\n"),
-        1 => sse(format!("data:  \r\n\r\nevent: ping\ndata: {{\"type\":\"ping\"}}\n\n{FAILED}")),
+        1 => sse(format!("data: {{\"type\":\"ping\"}}\n\n{FAILED}")),
         2 => sse(FAILED.split_once('\n').unwrap().1),
         3 => completed_stream(), _ => sse(format!("{START}{FAILED}")),
     }).await;

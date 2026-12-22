@@ -111,14 +111,19 @@ pub fn first_meaningful_event(text: &str) -> Option<String> {
         .split_inclusive("\n\n")
         .filter_map(|event| event.strip_suffix("\n\n"))
         .find(|event| {
-            event.lines().any(is_error_header)
-                || (!event.lines().any(|line| line.strip_prefix("event:").map(str::trim) == Some("ping"))
-                    && event.lines().any(|line| line.strip_prefix("data:").is_some_and(|data| !data.trim().is_empty())))
+            event.lines().any(is_error_header) || (!is_ping_event(event) && event.lines().any(|line| line.strip_prefix("data:").is_some_and(|data| !data.trim().is_empty())))
         })
         .map(str::to_owned)
 }
 fn is_error_header(line: &str) -> bool {
     matches!(line.strip_prefix("event:").map(str::trim), Some("error" | "response.failed"))
+}
+fn is_ping_event(event: &str) -> bool {
+    if event.lines().any(|line| line.strip_prefix("event:").map(str::trim) == Some("ping")) {
+        return true;
+    }
+    let data: String = event.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim)).collect::<Vec<_>>().join("\n");
+    serde_json::from_str::<Value>(&data).ok().and_then(|value| value.get("type").and_then(Value::as_str).map(|kind| kind == "ping")) == Some(true)
 }
 /// Determine whether a parsed SSE event represents an upstream error embedded in HTTP 200.
 pub fn is_error_event(ev: &str) -> bool {
@@ -648,6 +653,11 @@ mod tests {
             PeekOutcome::Error { head_text } => assert!(head_text.contains("余额不足")),
             PeekOutcome::Content { .. } => panic!("expected error outcome"),
         }
+    }
+    #[test]
+    fn first_meaningful_event_skips_data_only_ping() {
+        let text = "data: {\"type\":\"ping\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\"}\n\n";
+        assert_eq!(first_meaningful_event(text).unwrap(), "event: response.failed\ndata: {\"type\":\"response.failed\"}");
     }
     #[test]
     fn usage_tap_extracts_anthropic_streaming_tokens() {
