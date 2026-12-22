@@ -1,31 +1,20 @@
-use std::path::PathBuf;
-use std::time::Duration;
-
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-
 use ai_relay_gateway::background::spawn_background_services;
 use ai_relay_gateway::config::{AppConfig, LogFormat};
 use ai_relay_gateway::crypto::hash_password;
-use ai_relay_gateway::db::{
-    backup_sqlite_to, export_config_bundle, import_from_legacy_sqlite, init_pool,
-    restore_config_bundle, rotate_encryption_key, ConfigBackupBundle,
-};
+use ai_relay_gateway::db::{backup_sqlite_to, export_config_bundle, import_from_legacy_sqlite, init_pool, restore_config_bundle, rotate_encryption_key, ConfigBackupBundle};
 use ai_relay_gateway::state::AppState;
 use ai_relay_gateway::{build_router, db};
-
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::time::Duration;
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 #[derive(Parser)]
-#[command(
-    name = "ai-relay-gateway",
-    version,
-    about = "Self-hosted high-performance AI Relay Gateway in Rust"
-)]
+#[command(name = "ai-relay-gateway", version, about = "Self-hosted high-performance AI Relay Gateway in Rust")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
-
 #[derive(Subcommand)]
 enum Command {
     /// Start the HTTP gateway server, admin dashboard, and background workers (default).
@@ -87,38 +76,27 @@ enum Command {
 }
 
 fn init_tracing(format: LogFormat) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,ai_relay_gateway=info,tower_http=info,sqlx=warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ai_relay_gateway=info,tower_http=info,sqlx=warn"));
     match format {
         LogFormat::Json => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt::layer().json())
-                .init();
+            tracing_subscriber::registry().with(filter).with(fmt::layer().json()).init();
         }
         LogFormat::Pretty => {
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(fmt::layer().compact())
-                .init();
+            tracing_subscriber::registry().with(filter).with(fmt::layer().compact()).init();
         }
     }
 }
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
-
     match cli.command.unwrap_or(Command::Serve) {
         Command::HashPassword { password } => {
             let pw = match password {
                 Some(p) => p,
                 None => {
                     let mut buf = String::new();
-                    std::io::stdin()
-                        .read_line(&mut buf)
-                        .context("failed to read password from stdin")?;
+                    std::io::stdin().read_line(&mut buf).context("failed to read password from stdin")?;
                     buf.trim_end_matches(&['\r', '\n'][..]).to_string()
                 }
             };
@@ -136,22 +114,14 @@ async fn main() -> Result<()> {
             println!("Migrations applied cleanly to {}", database.display());
             Ok(())
         }
-        Command::RotateEncryptionKey {
-            database,
-            old_key,
-            new_key,
-        } => {
+        Command::RotateEncryptionKey { database, old_key, new_key } => {
             init_tracing(LogFormat::Pretty);
             let pool = init_pool(&database, 2).await?;
             let count = rotate_encryption_key(&pool, &old_key, &new_key).await?;
             println!("Successfully re-encrypted {count} provider keys.");
             Ok(())
         }
-        Command::Backup {
-            database,
-            output,
-            json,
-        } => {
+        Command::Backup { database, output, json } => {
             init_tracing(LogFormat::Pretty);
             let pool = init_pool(&database, 2).await?;
             if json {
@@ -164,44 +134,20 @@ async fn main() -> Result<()> {
             println!("Backup written to {}", output.display());
             Ok(())
         }
-        Command::Restore {
-            database,
-            input,
-            allow_private_upstreams,
-        } => {
+        Command::Restore { database, input, allow_private_upstreams } => {
             init_tracing(LogFormat::Pretty);
             let pool = init_pool(&database, 2).await?;
             let raw = tokio::fs::read_to_string(&input).await?;
             let bundle: ConfigBackupBundle = serde_json::from_str(&raw)?;
             restore_config_bundle(&pool, &bundle, allow_private_upstreams).await?;
-            println!(
-                "Restored {} providers and {} routes from {}",
-                bundle.providers.len(),
-                bundle.routes.len(),
-                input.display()
-            );
+            println!("Restored {} providers and {} routes from {}", bundle.providers.len(), bundle.routes.len(), input.display());
             Ok(())
         }
-        Command::ImportLegacy {
-            database,
-            legacy_db,
-            legacy_encryption_key,
-            encryption_key,
-            allow_private_upstreams,
-        } => {
+        Command::ImportLegacy { database, legacy_db, legacy_encryption_key, encryption_key, allow_private_upstreams } => {
             init_tracing(LogFormat::Pretty);
             let pool = init_pool(&database, 2).await?;
-            let (providers, keys, routes) = import_from_legacy_sqlite(
-                &pool,
-                &legacy_db,
-                legacy_encryption_key.as_deref(),
-                &encryption_key,
-                allow_private_upstreams,
-            )
-            .await?;
-            println!(
-                "Imported {providers} providers, {keys} API keys, and {routes} routes from legacy database."
-            );
+            let (providers, keys, routes) = import_from_legacy_sqlite(&pool, &legacy_db, legacy_encryption_key.as_deref(), &encryption_key, allow_private_upstreams).await?;
+            println!("Imported {providers} providers, {keys} API keys, and {routes} routes from legacy database.");
             Ok(())
         }
         Command::Serve => {
@@ -209,30 +155,20 @@ async fn main() -> Result<()> {
             init_tracing(cfg.log_format);
             let bind_addr = cfg.bind_addr;
             let shutdown_grace = Duration::from_secs(cfg.shutdown_grace_secs);
-
             let pool = init_pool(&cfg.database_path, cfg.db_max_connections).await?;
             let (state, log_rx) = AppState::new(cfg, pool).await?;
             let workers = spawn_background_services(state.clone(), log_rx);
-
             let app = build_router(state.clone());
-            let listener = tokio::net::TcpListener::bind(bind_addr)
-                .await
-                .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
-
+            let listener = tokio::net::TcpListener::bind(bind_addr).await.with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
                 addr = %bind_addr,
                 "AI Relay Gateway listening"
             );
-
             let shutdown_token = state.shutdown.clone();
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal(shutdown_token.clone()))
-                .await?;
-
+            axum::serve(listener, app).with_graceful_shutdown(shutdown_signal(shutdown_token.clone())).await?;
             tracing::info!("HTTP server stopped; draining background workers");
             shutdown_token.cancel();
-
             let drain = async {
                 for handle in workers {
                     let _ = handle.await;
@@ -245,24 +181,18 @@ async fn main() -> Result<()> {
         }
     }
 }
-
 async fn shutdown_signal(token: tokio_util::sync::CancellationToken) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             sig.recv().await;
         }
     };
-
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
-
     tokio::select! {
         _ = ctrl_c => tracing::info!("received SIGINT"),
         _ = terminate => tracing::info!("received SIGTERM"),

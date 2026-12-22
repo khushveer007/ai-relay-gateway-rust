@@ -27,10 +27,8 @@ export function fmtBytes(bytes: number): string {
 }
 
 export function fmtUptime(secs: number): string {
-  const d = Math.floor(secs / 86400);
-  const h = Math.floor((secs % 86400) / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
+  const d = Math.floor(secs / 86400); const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60); const s = secs % 60;
   if (d > 0) return `${d}d ${h}h ${m}m`;
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${s}s`;
@@ -39,8 +37,7 @@ export function fmtUptime(secs: number): string {
 
 export function fmtRelative(ts: number | null | undefined): string {
   if (!ts) return 'never';
-  const diff = Date.now() - ts;
-  const abs = Math.abs(diff);
+  const diff = Date.now() - ts; const abs = Math.abs(diff);
   const suffix = diff >= 0 ? 'ago' : 'from now';
   if (abs < 60_000) return `${Math.round(abs / 1000)}s ${suffix}`;
   if (abs < 3_600_000) return `${Math.round(abs / 60_000)}m ${suffix}`;
@@ -48,18 +45,10 @@ export function fmtRelative(ts: number | null | undefined): string {
   return `${Math.round(abs / 86_400_000)}d ${suffix}`;
 }
 
-export function fmtTime(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
-
-export function fmtDateTime(ts: number): string {
-  return new Date(ts).toLocaleString();
-}
-
+export function fmtTime(ts: number): string { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
+export function fmtDateTime(ts: number): string { return new Date(ts).toLocaleString(); }
 export function fmtBucketLabel(ts: number, hours: number): string {
   const d = new Date(ts);
-  if (hours <= 24) {
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  }
+  if (hours <= 24) { return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
   return d.toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit' });
 }

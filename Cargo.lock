@@ -77,7 +77,6 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "hex",
- "hmac",
  "http",
  "httpdate",
  "mime_guess",
