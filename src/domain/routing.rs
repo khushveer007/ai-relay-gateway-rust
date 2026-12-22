@@ -1,225 +1,85 @@
 use crate::db::models::{GatewayKey, GatewayModelTarget, Provider, Route, WireFormat};
 use crate::db::ConfigSnapshot;
 use crate::domain::model_map::{glob_match, supports_model};
-
 /// Route resolution precedence:
 /// 1. Explicit gateway key route binding (`gateway_key.route_id`)
 /// 2. First non-default route (ordered by `position, id`) whose `model_patterns` match `model`
 /// 3. Default route (`is_default == true`)
-pub fn resolve_route<'a>(
-    config: &'a ConfigSnapshot,
-    gateway_key: &GatewayKey,
-    model: Option<&str>,
-) -> Option<&'a Route> {
-    if let Some(route_id) = gateway_key.route_id {
-        if let Some(bound) = config.routes.iter().find(|r| r.id == route_id) {
-            return Some(bound);
-        }
-    }
-    if let Some(m) = model {
-        for route in &config.routes {
-            if route.is_default {
-                continue;
-            }
-            if route.model_patterns.iter().any(|pat| glob_match(pat, m)) {
-                return Some(route);
-            }
-        }
-    }
-    config.routes.iter().find(|r| r.is_default)
+pub fn resolve_route<'a>(config: &'a ConfigSnapshot, gateway_key: &GatewayKey, model: Option<&str>) -> Option<&'a Route> {
+    let routes = &config.routes;
+    gateway_key
+        .route_id
+        .and_then(|id| routes.iter().find(|r| r.id == id))
+        .or_else(|| {
+            let m = model?;
+            routes.iter().find(|r| !r.is_default && r.model_patterns.iter().any(|p| glob_match(p, m)))
+        })
+        .or_else(|| routes.iter().find(|r| r.is_default))
 }
 
-/// Filter a route's ordered provider chain to enabled providers that support the requested format
-/// (or explicit translation) and model allowlist.
-pub fn candidate_providers<'a>(
-    config: &'a ConfigSnapshot,
-    route: &Route,
-    format: WireFormat,
-    model: Option<&str>,
-) -> Vec<&'a Provider> {
-    route
-        .provider_ids
-        .iter()
-        .filter_map(|pid| config.providers.get(pid))
-        .filter(|p| p.enabled && supports_format(p, format) && supports_model(p, model))
-        .collect()
+/// Filter a route's ordered provider chain to enabled providers that support the requested format (or explicit translation) and model allowlist.
+pub fn candidate_providers<'a>(config: &'a ConfigSnapshot, route: &Route, format: WireFormat, model: Option<&str>) -> Vec<&'a Provider> {
+    route.provider_ids.iter().filter_map(|pid| config.providers.get(pid)).filter(|p| p.enabled && target_format(p, format).is_some() && supports_model(p, model)).collect()
 }
-
-pub fn resolve_gateway_model<'a>(
-    gateway_key: &'a GatewayKey,
-    model: &str,
-) -> Option<&'a GatewayModelTarget> {
-    gateway_key.model_map.get(model).or_else(|| {
-        gateway_key
-            .model_map
-            .iter()
-            .find(|(pattern, _)| {
-                (pattern.contains('*') || pattern.contains('?')) && glob_match(pattern, model)
-            })
-            .map(|(_, target)| target)
-    })
+pub fn resolve_gateway_model<'a>(gateway_key: &'a GatewayKey, model: &str) -> Option<&'a GatewayModelTarget> {
+    super::model_map::mapped(&gateway_key.model_map, model, |_| true)
 }
-
-pub fn mapped_provider<'a>(
-    config: &'a ConfigSnapshot,
-    target: &GatewayModelTarget,
-    format: WireFormat,
-) -> Option<&'a Provider> {
-    config
-        .providers
-        .get(&target.provider_id)
-        .filter(|provider| provider.enabled && supports_format(provider, format))
+pub fn mapped_provider<'a>(config: &'a ConfigSnapshot, target: &GatewayModelTarget, format: WireFormat) -> Option<&'a Provider> {
+    config.providers.get(&target.provider_id).filter(|provider| provider.enabled && target_format(provider, format).is_some())
 }
-
-fn supports_format(provider: &Provider, format: WireFormat) -> bool {
+/// Prefer passthrough. Translation is opt-in and only available between the two chat formats.
+pub(crate) fn target_format(provider: &Provider, format: WireFormat) -> Option<WireFormat> {
     if provider.formats.contains(&format) {
-        return true;
+        return Some(format);
     }
-    if provider.protocol_mode == crate::db::models::ProtocolMode::Translate {
-        // Explicit translation supported between openai-chat and anthropic
-        match format {
-            WireFormat::OpenAiChat => provider.formats.contains(&WireFormat::Anthropic),
-            WireFormat::Anthropic => provider.formats.contains(&WireFormat::OpenAiChat),
-            WireFormat::OpenAiResponses
-            | WireFormat::OpenAiImageGeneration
-            | WireFormat::OpenAiImageEdit => false,
-        }
-    } else {
-        false
+    if provider.protocol_mode != crate::db::models::ProtocolMode::Translate {
+        return None;
     }
+    let target = match format {
+        WireFormat::OpenAiChat => WireFormat::Anthropic,
+        WireFormat::Anthropic => WireFormat::OpenAiChat,
+        _ => return None,
+    };
+    provider.formats.contains(&target).then_some(target)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::Settings;
-    use crate::domain::pricing::PriceIndex;
-    use std::collections::HashMap;
-
-    fn mock_config() -> ConfigSnapshot {
-        ConfigSnapshot {
-            version: 1,
-            providers: HashMap::new(),
-            keys_by_provider: HashMap::new(),
-            routes: vec![
-                Route {
-                    id: 2,
-                    name: "claude".to_string(),
-                    model_patterns: vec!["claude-*".to_string()],
-                    is_default: false,
-                    position: 10,
-                    provider_ids: vec![1],
-                },
-                Route {
-                    id: 3,
-                    name: "pinned-vip".to_string(),
-                    model_patterns: vec![],
-                    is_default: false,
-                    position: 20,
-                    provider_ids: vec![2],
-                },
-                Route {
-                    id: 1,
-                    name: "default".to_string(),
-                    model_patterns: vec![],
-                    is_default: true,
-                    position: 1000,
-                    provider_ids: vec![3],
-                },
-            ],
-            rules: vec![],
-            gateway_keys: Default::default(),
-            settings: Settings::default(),
-            prices: PriceIndex::default(),
-        }
-    }
-
     #[test]
     fn route_precedence_key_binding_then_pattern_then_default() {
-        let cfg = mock_config();
-        let bound_key = GatewayKey {
-            id: 1,
-            name: "vip".into(),
-            key_hash: "h".into(),
-            key_prefix: "sk-gw-1".into(),
-            route_id: Some(3),
-            model_map: std::collections::BTreeMap::new(),
-            rpm_limit: None,
-            max_concurrency: None,
-            spend_limit_nano_usd: None,
-            spend_total_nano_usd: 0,
-            enabled: true,
-            disabled_reason: None,
-            last_used_at: None,
-            created_at: 0,
+        let route = |id, name: &str, patterns: &[&str], is_default, position, provider| Route {
+            id,
+            name: name.into(),
+            is_default,
+            position,
+            model_patterns: patterns.iter().map(|s| s.to_string()).collect(),
+            provider_ids: vec![provider],
         };
-        assert_eq!(
-            resolve_route(&cfg, &bound_key, Some("claude-3-5-sonnet"))
-                .unwrap()
-                .id,
-            3
-        );
-
-        let auto_key = GatewayKey {
-            route_id: None,
-            ..bound_key
+        let cfg = ConfigSnapshot {
+            version: 1,
+            routes: vec![route(2, "claude", &["claude-*"], false, 10, 1), route(3, "pinned-vip", &[], false, 20, 2), route(1, "default", &[], true, 1000, 3)],
+            ..Default::default()
         };
-        assert_eq!(
-            resolve_route(&cfg, &auto_key, Some("claude-3-5-sonnet"))
-                .unwrap()
-                .id,
-            2
-        );
-        assert_eq!(
-            resolve_route(&cfg, &auto_key, Some("gpt-4o")).unwrap().id,
-            1
-        );
+        for (route_id, model, expected) in [(Some(3), "claude-3-5-sonnet", 3), (None, "claude-3-5-sonnet", 2), (None, "gpt-4o", 1)] {
+            let key = GatewayKey { id: 1, name: "vip".into(), key_hash: "h".into(), key_prefix: "sk-gw-1".into(), route_id, enabled: true, ..Default::default() };
+            assert_eq!(resolve_route(&cfg, &key, Some(model)).unwrap().id, expected);
+        }
     }
-
     #[test]
     fn gateway_model_mapping_prefers_exact_name_then_matches_globs() {
+        let target = |provider_id, model: &str| GatewayModelTarget { provider_id, model: model.into() };
         let key = GatewayKey {
             id: 1,
             name: "mapped".into(),
             key_hash: "h".into(),
             key_prefix: "sk-gw-1".into(),
-            route_id: None,
-            model_map: std::collections::BTreeMap::from([
-                (
-                    "gpt-6-*".into(),
-                    GatewayModelTarget {
-                        provider_id: 1,
-                        model: "gpt-6.1-sol".into(),
-                    },
-                ),
-                (
-                    "gpt-6.3-astra".into(),
-                    GatewayModelTarget {
-                        provider_id: 2,
-                        model: "gpt-6.3-astra".into(),
-                    },
-                ),
-            ]),
-            rpm_limit: None,
-            max_concurrency: None,
-            spend_limit_nano_usd: None,
-            spend_total_nano_usd: 0,
+            model_map: std::collections::BTreeMap::from([("gpt-6-*".into(), target(1, "gpt-6.1-sol")), ("gpt-6.3-astra".into(), target(2, "gpt-6.3-astra"))]),
             enabled: true,
-            disabled_reason: None,
-            last_used_at: None,
-            created_at: 0,
+            ..Default::default()
         };
-
-        assert_eq!(
-            resolve_gateway_model(&key, "gpt-6-luna").unwrap().model,
-            "gpt-6.1-sol"
-        );
-        assert_eq!(
-            resolve_gateway_model(&key, "gpt-6.3-astra")
-                .unwrap()
-                .provider_id,
-            2
-        );
+        assert_eq!(resolve_gateway_model(&key, "gpt-6-luna").unwrap().model, "gpt-6.1-sol");
+        assert_eq!(resolve_gateway_model(&key, "gpt-6.3-astra").unwrap().provider_id, 2);
         assert!(resolve_gateway_model(&key, "gpt-5").is_none());
     }
 }
