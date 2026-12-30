@@ -3,9 +3,15 @@ use crate::db::ConfigSnapshot;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
+
+// shortcut: affinity is local to this process, persist it if conversations must survive restarts.
+const RESPONSE_KEY_AFFINITY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+const RESPONSE_KEY_AFFINITY_CAPACITY: usize = 10_000;
+
 /// Live concurrency-safe runtime state for a single upstream API key. Never held across network I/O; health updates use short synchronous RwLock scopes
 /// and concurrency limits use lock-free atomics.
 #[derive(Debug)]
@@ -278,12 +284,27 @@ pub struct RuntimeState {
     pub rr_cursors: DashMap<i64, AtomicUsize>,
     pub circuits: DashMap<i64, Arc<ProviderCircuit>>,
     pub gateway_in_flight: DashMap<i64, Arc<AtomicU32>>,
+    // Response/item IDs are hashed before storage so encrypted-context routing never retains conversation content.
+    response_key_affinity: DashMap<String, ResponseKeyAffinityEntry>,
+    response_key_affinity_order: Mutex<VecDeque<String>>,
     // Requests with unresolved spend block admission while awaiting a durable decision.
     // The request id lets an admin acknowledge the observed cancellation without clearing a newer one that arrived while the transaction was running.
     pub(crate) pending_unknown_costs: DashMap<i64, String>,
     pub retry_budget: RetryBudget,
     pub total_requests: AtomicU64,
     pub started_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseKeyAffinity {
+    pub provider_id: i64,
+    pub key_id: i64,
+}
+#[derive(Debug, Clone, Copy)]
+struct ResponseKeyAffinityEntry {
+    gateway_key_id: i64,
+    affinity: ResponseKeyAffinity,
+    expires_at_ms: i64,
 }
 
 impl RuntimeState {
@@ -296,6 +317,8 @@ impl RuntimeState {
             rr_cursors: DashMap::new(),
             circuits,
             gateway_in_flight: DashMap::new(),
+            response_key_affinity: DashMap::new(),
+            response_key_affinity_order: Mutex::new(VecDeque::new()),
             pending_unknown_costs: DashMap::new(),
             retry_budget: RetryBudget::new(40),
             total_requests: AtomicU64::new(0),
@@ -344,6 +367,59 @@ impl RuntimeState {
     }
     pub fn provider_circuit(&self, provider_id: i64) -> Arc<ProviderCircuit> {
         self.circuits.entry(provider_id).or_default().clone()
+    }
+    pub fn response_key_affinity(&self, gateway_key_id: i64, context_ids: &[String], now: i64) -> Option<ResponseKeyAffinity> {
+        let mut affinity = None;
+        let mut encrypted_affinity = None;
+        for context_id in context_ids {
+            let id_hash = crate::crypto::sha256_hex(&format!("gateway:{gateway_key_id}:responses:{context_id}"));
+            let Some(entry) = self.response_key_affinity.get(&id_hash) else { continue };
+            if entry.gateway_key_id == gateway_key_id && entry.expires_at_ms > now {
+                if context_id.starts_with("encrypted_sha256:") {
+                    encrypted_affinity = Some(entry.affinity);
+                } else {
+                    affinity = Some(entry.affinity);
+                }
+            } else {
+                let expires_at_ms = entry.expires_at_ms;
+                let expired_affinity = entry.affinity;
+                drop(entry);
+                let mut order = self.response_key_affinity_order.lock().expect("response affinity order lock");
+                if self.response_key_affinity.remove_if(&id_hash, |_, current| current.expires_at_ms == expires_at_ms && current.affinity == expired_affinity).is_some() {
+                    order.retain(|stored| stored != &id_hash);
+                }
+            }
+        }
+        encrypted_affinity.or(affinity)
+    }
+    pub fn remember_response_key(&self, gateway_key_id: i64, context_id: &str, provider_id: i64, key_id: i64, now: i64) {
+        if context_id.is_empty() {
+            return;
+        }
+        let id_hash = crate::crypto::sha256_hex(&format!("gateway:{gateway_key_id}:responses:{context_id}"));
+        let entry = ResponseKeyAffinityEntry {
+            gateway_key_id,
+            affinity: ResponseKeyAffinity { provider_id, key_id },
+            expires_at_ms: now.saturating_add(RESPONSE_KEY_AFFINITY_TTL_MS),
+        };
+        let mut order = self.response_key_affinity_order.lock().expect("response affinity order lock");
+        if let Some(mut current) = self.response_key_affinity.get_mut(&id_hash) {
+            if current.affinity == entry.affinity && current.expires_at_ms > now {
+                return;
+            }
+            *current = entry;
+            drop(current);
+            order.retain(|stored| stored != &id_hash);
+            order.push_back(id_hash);
+            return;
+        }
+        while order.len() >= RESPONSE_KEY_AFFINITY_CAPACITY {
+            if let Some(old_id) = order.pop_front() {
+                self.response_key_affinity.remove(&old_id);
+            }
+        }
+        self.response_key_affinity.insert(id_hash.clone(), entry);
+        order.push_back(id_hash);
     }
     /// Order usable keys for a provider according to its strategy (`sequential`, `round_robin`, `weighted`).
     pub fn select_keys(&self, provider: &Provider, keys: &[ProviderKey], now: i64) -> Vec<ProviderKey> {
@@ -439,6 +515,33 @@ mod tests {
         }
         assert_eq!(counts[&1], 30);
         assert_eq!(counts[&2], 10);
+    }
+    #[test]
+    fn response_key_affinity_is_gateway_scoped_and_expires() {
+        let runtime = RuntimeState::new(ConfigSnapshot::default());
+        let context_ids = vec!["response_id:resp_1".to_string()];
+        runtime.remember_response_key(7, "response_id:resp_1", 3, 11, 100);
+        assert_eq!(runtime.response_key_affinity(7, &context_ids, 100), Some(ResponseKeyAffinity { provider_id: 3, key_id: 11 }));
+        assert_eq!(runtime.response_key_affinity(8, &context_ids, 100), None);
+        assert_eq!(runtime.response_key_affinity(7, &context_ids, 100 + RESPONSE_KEY_AFFINITY_TTL_MS), None);
+    }
+    #[test]
+    fn response_key_affinity_evicts_oldest_and_preserves_a_recent_id() {
+        let runtime = RuntimeState::new(ConfigSnapshot::default());
+        for i in 0..=RESPONSE_KEY_AFFINITY_CAPACITY {
+            runtime.remember_response_key(7, &format!("response_id:{i}"), 3, 11, 100);
+        }
+        assert_eq!(runtime.response_key_affinity.len(), RESPONSE_KEY_AFFINITY_CAPACITY);
+        assert_eq!(runtime.response_key_affinity(7, &["response_id:0".into()], 100), None);
+        assert!(runtime.response_key_affinity(7, &["response_id:1".into()], 100).is_some());
+    }
+    #[test]
+    fn encrypted_response_context_takes_precedence_over_item_ids() {
+        let runtime = RuntimeState::new(ConfigSnapshot::default());
+        runtime.remember_response_key(7, "item_id:item_0", 3, 11, 100);
+        runtime.remember_response_key(7, "encrypted_sha256:ciphertext-hash", 3, 12, 100);
+        let context_ids = vec!["encrypted_sha256:ciphertext-hash".to_string(), "item_id:item_0".to_string()];
+        assert_eq!(runtime.response_key_affinity(7, &context_ids, 100), Some(ResponseKeyAffinity { provider_id: 3, key_id: 12 }));
     }
     #[test]
     fn key_permit_enforces_concurrency_and_releases_on_drop() {

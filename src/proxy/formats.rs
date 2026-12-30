@@ -479,6 +479,10 @@ mod tests {
         assert!(looks_like_json_error(r#"{"error":{"message":"bad"},"data":[]}"#));
     }
     #[test]
+    fn non_string_response_id_does_not_hide_embedded_errors() {
+        assert!(looks_like_json_error(r#"{"id":123,"error":{"message":"overloaded"}}"#));
+    }
+    #[test]
     fn build_upstream_url_deduplicates_v1() {
         assert_eq!(build_upstream_url("https://relay.example.com/v1/", "/v1/messages", ""), "https://relay.example.com/v1/messages");
         assert_eq!(build_upstream_url("https://relay.example.com", "/v1/chat/completions", "?x=1"), "https://relay.example.com/v1/chat/completions?x=1");

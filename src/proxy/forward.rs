@@ -6,11 +6,12 @@ use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, TokenUsage};
 use crate::domain::routing::{candidate_providers, mapped_provider, resolve_gateway_model, resolve_route, target_format};
 use crate::domain::runtime::{acquire_slot, patch_for_action, KeyPermit, RuntimeState};
+use crate::proxy::affinity;
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format, disable_request_streaming, error_response, extract_client_tokens, extract_request_model,
     replace_request_model_bytes, translate_request_if_needed, ResponseMetadata,
 };
-use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, UsageTap};
+use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, ResponseContextTap, UsageTap};
 use crate::security::validate_upstream_url;
 use crate::state::AppState;
 use axum::body::Body;
@@ -33,6 +34,7 @@ const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
 const PENDING_QUEUE_RETRIES: u32 = 2;
 const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
 const PENDING_QUEUE_MAX_DELAY_SECS: u64 = 5;
+
 struct FailureInfo {
     status: u16,
     text: String,
@@ -223,6 +225,12 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     } else {
         (None, None)
     };
+    let response_affinity = if format == WireFormat::OpenAiResponses {
+        let context_ids = raw_body.as_deref().map(affinity::request_ids).unwrap_or_default();
+        state.runtime.response_key_affinity(gk.id, &context_ids, now_ms())
+    } else {
+        None
+    };
     log.model = model.clone();
     let mapped_target = model.as_deref().and_then(|model| resolve_gateway_model(&gk, model));
     let route = resolve_route(&config, &gk, model.as_deref());
@@ -234,7 +242,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         return error_response(format, 503, "No route configured. Create a default route in the dashboard.", "api_error", &[]);
     }
     log.route_id = route.map(|route| route.id);
-    let candidates = if let Some(target) = mapped_target {
+    let mut candidates = if let Some(target) = mapped_target {
         mapped_provider(&config, target, format).into_iter().collect()
     } else {
         route.map(|route| candidate_providers(&config, route, format, model.as_deref())).unwrap_or_default()
@@ -256,6 +264,17 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         state.enqueue_log(log);
         return error_response(format, 503, &msg, "api_error", &[]);
     }
+    if let Some(affinity) = response_affinity {
+        candidates.retain(|provider| provider.id == affinity.provider_id);
+    }
+    // Restrict the pool before rotation so a continuation never advances the round-robin cursor.
+    let candidate_keys = |provider_id| {
+        let keys = config.keys_by_provider.get(&provider_id).map(Vec::as_slice).unwrap_or_default();
+        match response_affinity {
+            Some(origin) => keys.iter().find(|key| key.id == origin.key_id).map(std::slice::from_ref).unwrap_or_default(),
+            None => keys,
+        }
+    };
     let max_attempts = (config.settings.max_attempts.clamp(1, HARD_ATTEMPT_CAP as i64)) as usize;
     let overall_deadline = started_instant + Duration::from_millis(config.settings.request_timeout_ms.max(5_000) as u64);
     let base_backoff_ms = config.settings.retry_base_backoff_ms.clamp(20, 5_000) as u64;
@@ -281,6 +300,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         let mut next_round_retryable = vec![false; candidate_count];
         let mut round_min_delay = Duration::ZERO;
         circuit_skipped = 0;
+        slots_busy = false;
         'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
             if !provider_retryable[provider_idx] {
                 continue 'providers;
@@ -298,8 +318,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     continue 'providers;
                 }
             };
-            let provider_keys = config.keys_by_provider.get(&provider.id).map(Vec::as_slice).unwrap_or(&[]);
-            let mut ordered_keys = state.runtime.select_keys(provider, provider_keys, now);
+            let mut ordered_keys = state.runtime.select_keys(provider, candidate_keys(provider.id), now);
             if ordered_keys.is_empty() {
                 continue 'providers;
             }
@@ -401,7 +420,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                     Ok((up_headers, upstream_ttfb_ms, reply)) => {
                         let ttfb_ms = started_instant.elapsed().as_millis() as i64;
                         let status = attempt_record.status;
-                        log.key_id = Some(key.id);
+                        let key_id = key.id;
+                        log.key_id = Some(key_id);
                         attempts.push(attempt_record);
                         if let Some(cp) = circuit_permit.take() {
                             cp.record_success(upstream_ttfb_ms as f64);
@@ -435,10 +455,15 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             Reply::Stream { head, rest } => {
                                 log.stream = true;
                                 let slots = (permit, gateway_slot);
-                                let body = stream_response_to_client(provider, head, rest, log, started_instant, config.clone(), target_format, slots, guard);
+                                let body = stream_response_to_client(provider, head, rest, log, started_instant, config.clone(), target_format, key_id, slots, guard);
                                 (body, true)
                             }
                             Reply::Buffered { bytes, metadata, object } => {
+                                if target_format == WireFormat::OpenAiResponses {
+                                    for context_id in affinity::response_ids(&bytes) {
+                                        state.runtime.remember_response_key(gk.id, &context_id, provider.id, key_id, now_ms());
+                                    }
+                                }
                                 let usage = metadata.filter(|_| provider.parse_usage).map(|m| m.usage(target_format, bytes.len())).unwrap_or_default();
                                 record_usage(&mut log, &config, target_format, usage, true);
                                 if path == "/v1/messages/count_tokens" {
@@ -605,7 +630,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             next_round_retryable[idx]
                 && !matches!(prepared[idx], Some(None))
                 && state.runtime.provider_circuit(p.id).can_attempt_now(now)
-                && config.keys_by_provider.get(&p.id).is_some_and(|keys| keys.iter().any(|k| state.runtime.key_runtime(k).is_usable(now)))
+                && candidate_keys(p.id).iter().any(|k| state.runtime.key_runtime(k).is_usable(now))
         });
         if !any_candidate_available {
             break 'rounds;
@@ -618,6 +643,14 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         round += 1;
     }
     // All candidate providers/keys failed or were unavailable.
+    if attempts.is_empty() && response_affinity.is_some() && !slots_busy && circuit_skipped == 0 {
+        let msg = "This Responses continuation requires its original provider key. Start a new response if the key is unavailable.";
+        log.status = StatusCode::CONFLICT.as_u16();
+        log.error = Some(msg.to_string());
+        log.latency_ms = started_instant.elapsed().as_millis() as i64;
+        state.enqueue_log(log);
+        return error_response(format, 409, msg, "invalid_request_error", &[("x-gateway-attempts", "0".into()), ("x-request-id", request_id)]);
+    }
     let summary = if attempts.is_empty() {
         if slots_busy {
             "all usable upstream keys are at their concurrency limit".to_string()
@@ -770,7 +803,7 @@ fn record_usage(log: &mut RequestLogEntry, config: &ConfigSnapshot, format: Wire
 
 #[allow(clippy::too_many_arguments)]
 fn stream_response_to_client<S>(
-    provider: &Provider, head: Bytes, mut rest: Option<S>, mut log: RequestLogEntry, started: Instant, config: Arc<ConfigSnapshot>, target_format: WireFormat,
+    provider: &Provider, head: Bytes, mut rest: Option<S>, mut log: RequestLogEntry, started: Instant, config: Arc<ConfigSnapshot>, target_format: WireFormat, key_id: i64,
     slots: (KeyPermit, Option<GatewayConcurrencyGuard>), spend_guard: UnknownSpendGuard,
 ) -> Body
 where
@@ -778,6 +811,8 @@ where
 {
     let idle_timeout = Duration::from_millis(provider.stream_idle_timeout_ms.max(config.settings.stream_idle_timeout_ms).clamp(5_000, 600_000) as u64);
     let mut tap = provider.parse_usage.then(|| UsageTap::new(target_format));
+    let provider_id = provider.id;
+    let mut response_context_tap = (target_format == WireFormat::OpenAiResponses).then(ResponseContextTap::default);
     // A bounded channel applies backpressure. Closing the response body cancels the upstream read without waiting for another chunk or an idle timeout.
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -807,6 +842,11 @@ where
             } else {
                 break None;
             };
+            if let Some(response_context_tap) = &mut response_context_tap {
+                for context_id in response_context_tap.feed_sse_bytes(&chunk) {
+                    spend_guard.state.runtime.remember_response_key(spend_guard.gateway_key_id, &context_id, provider_id, key_id, now_ms());
+                }
+            }
             if let Some(tap) = &mut tap {
                 tap.feed_sse_bytes(&chunk);
             }
@@ -815,6 +855,11 @@ where
             }
         };
         drop(rest);
+        if let Some(response_context_tap) = &mut response_context_tap {
+            for context_id in response_context_tap.finish() {
+                spend_guard.state.runtime.remember_response_key(spend_guard.gateway_key_id, &context_id, provider_id, key_id, now_ms());
+            }
+        }
         if let Some(mut tap) = tap {
             tap.finish_sse();
             record_usage(&mut log, &config, target_format, tap.usage, tap.has_final_usage);
@@ -834,6 +879,29 @@ mod tests {
     use crate::crypto::sha256_hex;
     use crate::db::{init_pool, ConfigSnapshot};
     use tempfile::TempDir;
+    #[test]
+    fn responses_affinity_hashes_encrypted_content_data_in_any_field_order() {
+        let expected = format!("encrypted_sha256:{}", sha256_hex("opaque-context"));
+        for body in [r#"{"input":[{"type":"encrypted_content","data":"opaque-context"}]}"#, r#"{"input":[{"data":"opaque-context","type":"encrypted_content"}]}"#] {
+            let ids = affinity::request_ids(body.as_bytes());
+            assert_eq!(ids.len(), 1);
+            assert_eq!(ids[0], expected);
+        }
+    }
+    #[test]
+    fn responses_affinity_ignores_empty_and_null_encrypted_context() {
+        let body = br#"{"previous_response_id":"","input":[{"type":"reasoning","id":"plain-id","encrypted_content":null},{"type":"encrypted_content","data":""}]}"#;
+        assert!(affinity::request_ids(body).is_empty());
+    }
+    #[test]
+    fn buffered_response_affinity_ignores_its_previous_response_id() {
+        let ids = affinity::response_ids(
+            br#"{"id":"resp-new","previous_response_id":"resp-old","output":[{"id":"item-1","type":"agent_message","encrypted_content":"opaque-context"}]}"#,
+        );
+        assert!(ids.contains(&"response_id:resp-new".to_string()));
+        assert!(ids.contains(&"item_id:item-1".to_string()));
+        assert!(!ids.contains(&"response_id:resp-old".to_string()));
+    }
     #[test]
     fn pending_queue_rejection_matches_only_429_prefix() {
         assert!(is_pending_queue_rejection(429, "Too many pending requests, please retry later"));
