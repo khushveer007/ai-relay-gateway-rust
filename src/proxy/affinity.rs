@@ -8,28 +8,57 @@ use std::collections::VecDeque;
 pub(super) const MAX_CONTEXT_IDS: usize = 256;
 const MAX_ID_LENGTH: usize = 512;
 
+#[derive(Debug, Default)]
+pub(super) struct RequestAffinityIds {
+    /// Server-side stored state references (`previous_response_id`, `item_reference`) that require the originating key.
+    pub stateful: Vec<String>,
+    /// Stateless encrypted context (`reasoning.encrypted_content`, `agent_message`) used for soft provider/key preference.
+    pub stateless: Vec<String>,
+}
+
 #[derive(Default)]
 struct Items<'a> {
     text: Option<Cow<'a, str>>,
-    ids: VecDeque<String>,
+    stateful: VecDeque<String>,
+    stateless: VecDeque<String>,
+}
+
+fn push_bounded(queue: &mut VecDeque<String>, token: String) {
+    if queue.len() == MAX_CONTEXT_IDS {
+        queue.pop_front();
+    }
+    queue.push_back(token);
 }
 
 impl Items<'_> {
-    fn push(&mut self, token: String) {
-        if self.ids.len() == MAX_CONTEXT_IDS {
-            self.ids.pop_front();
-        }
-        self.ids.push_back(token);
+    fn push_stateless(&mut self, token: String) {
+        push_bounded(&mut self.stateless, token);
     }
-    fn id(&mut self, kind: &str, value: Option<&str>) {
+    fn push_stateful(&mut self, token: String) {
+        push_bounded(&mut self.stateful, token);
+    }
+    fn stateless_id(&mut self, kind: &str, value: Option<&str>) {
         if let Some(id) = value.filter(|s| !s.is_empty() && s.len() <= MAX_ID_LENGTH) {
-            self.push(format!("{kind}:{id}"));
+            self.push_stateless(format!("{kind}:{id}"));
+        }
+    }
+    fn stateful_id(&mut self, kind: &str, value: Option<&str>) {
+        if let Some(id) = value.filter(|s| !s.is_empty() && s.len() <= MAX_ID_LENGTH) {
+            self.push_stateful(format!("{kind}:{id}"));
         }
     }
     fn extend(&mut self, other: Self) {
-        for id in other.ids {
-            self.push(id);
+        for id in other.stateful {
+            self.push_stateful(id);
         }
+        for id in other.stateless {
+            self.push_stateless(id);
+        }
+    }
+    fn into_all(mut self) -> Vec<String> {
+        let mut all: Vec<String> = self.stateless.into();
+        all.extend(self.stateful.drain(..));
+        all
     }
 }
 
@@ -55,7 +84,7 @@ impl<'de> Visitor<'de> for ItemVisitor {
                 "type" => kind = map.next_value::<Items>()?.text,
                 "encrypted_content" => {
                     if let Some(value) = map.next_value::<Items>()?.text {
-                        items.push(format!("encrypted_sha256:{}", sha256_hex(&value)));
+                        items.push_stateless(format!("encrypted_sha256:{}", sha256_hex(&value)));
                     }
                 }
                 "data" => {
@@ -71,12 +100,14 @@ impl<'de> Visitor<'de> for ItemVisitor {
         }
         if kind.as_deref() == Some("encrypted_content") {
             if let Some(value) = data {
-                items.push(format!("encrypted_sha256:{}", sha256_hex(&value)));
+                items.push_stateless(format!("encrypted_sha256:{}", sha256_hex(&value)));
             }
         }
-        if !items.ids.is_empty() || matches!(kind.as_deref(), Some("agent_message" | "item_reference")) {
-            items.id("item_id", id.as_deref());
-            items.id("call_id", call_id.as_deref());
+        if kind.as_deref() == Some("item_reference") {
+            items.stateful_id("item_id", id.as_deref());
+        } else if !items.stateless.is_empty() || kind.as_deref() == Some("agent_message") {
+            items.stateless_id("item_id", id.as_deref());
+            items.stateless_id("call_id", call_id.as_deref());
         }
         Ok(items)
     }
@@ -139,16 +170,16 @@ struct Event<'a> {
     part: Items<'a>,
 }
 
-pub(super) fn request_ids(body: &[u8]) -> Vec<String> {
-    let Ok(Request { previous_response_id, mut input }) = serde_json::from_slice(body) else { return Vec::new() };
-    input.id("response_id", previous_response_id.text.as_deref());
-    input.ids.into()
+pub(super) fn request_ids(body: &[u8]) -> RequestAffinityIds {
+    let Ok(Request { previous_response_id, mut input }) = serde_json::from_slice(body) else { return RequestAffinityIds::default() };
+    input.stateful_id("response_id", previous_response_id.text.as_deref());
+    RequestAffinityIds { stateful: input.stateful.into(), stateless: input.stateless.into() }
 }
 
 pub(super) fn response_ids(body: &[u8]) -> Vec<String> {
     let Ok(Response { id, mut output }) = serde_json::from_slice(body) else { return Vec::new() };
-    output.id("response_id", id.text.as_deref());
-    output.ids.into()
+    output.stateful_id("response_id", id.text.as_deref());
+    output.into_all()
 }
 
 pub(super) fn event_ids(data: &str) -> Vec<String> {
@@ -156,7 +187,7 @@ pub(super) fn event_ids(data: &str) -> Vec<String> {
     item.extend(part);
     if let Some(response) = response {
         item.extend(response.output);
-        item.id("response_id", response.id.text.as_deref());
+        item.stateful_id("response_id", response.id.text.as_deref());
     }
-    item.ids.into()
+    item.into_all()
 }

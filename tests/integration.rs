@@ -750,73 +750,51 @@ gateway_test!(concurrency_quota_429_rotates_keys_without_exhausting_them, h => {
     wait_until(10, async || h.statuses(pid).await == ["exhausted", "active"]).await.unwrap();
 });
 
-gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_limit, h => {
+gateway_test!(responses_stateful_continuations_stay_on_origin_while_stateless_fail_over_across_keys, h => {
     const BUSY: &str = "The normal concurrency reserve quota for the current line type has been exhausted. Please try again later.";
-    let first_followup_hits = Arc::new(AtomicUsize::new(0));
     let stateful_followup_hits = Arc::new(AtomicUsize::new(0));
-    let data_followup_hits = Arc::new(AtomicUsize::new(0));
-    let second_key_hits = Arc::new(AtomicUsize::new(0));
-    let first_hits = first_followup_hits.clone();
+    let stateless_first_hits = Arc::new(AtomicUsize::new(0));
+    let stateless_second_hits = Arc::new(AtomicUsize::new(0));
+    let stateful_second_hits = Arc::new(AtomicUsize::new(0));
     let stateful_hits = stateful_followup_hits.clone();
-    let data_hits = data_followup_hits.clone();
-    let second_hits = second_key_hits.clone();
+    let s_first = stateless_first_hits.clone();
+    let s_second = stateless_second_hits.clone();
+    let st_second = stateful_second_hits.clone();
+    let valid_fernet = format!("gAAAAABr{}", "A".repeat(120));
+    let fernet_in_srv = valid_fernet.clone();
     let url = spawn_mock_server(Router::new().route(RESPONSES, post(move |headers: HeaderMap, Json(body): Json<Value>| {
         let first = authorization(&headers) == "Bearer first";
-        let first_hits = first_hits.clone();
         let stateful_hits = stateful_hits.clone();
-        let data_hits = data_hits.clone();
-        let second_hits = second_hits.clone();
+        let s_first = s_first.clone();
+        let s_second = s_second.clone();
+        let st_second = st_second.clone();
+        let fernet = fernet_in_srv.clone();
         async move {
-            let carries_first_context = body["input"].as_array().is_some_and(|items| items.iter().any(|item| item["encrypted_content"] == "opaque-token-1"));
-            let carries_data_context = body["input"].as_array().is_some_and(|items| {
-                items.iter().any(|item| item["type"] == "encrypted_content" && item["data"] == "opaque-data-1")
+            let carries_stateless_context = body["input"].as_array().is_some_and(|items| {
+                items.iter().any(|item| item["encrypted_content"] == fernet)
             });
-            if body["previous_response_id"] == "resp-followup" {
+            if body["previous_response_id"] == "resp-from-first" {
                 if first {
                     if stateful_hits.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
-                    else { completed("resp-next", 1) }
+                    else { completed("resp-stateful-next", 1) }
                 } else {
-                    second_hits.fetch_add(1, Ordering::SeqCst);
-                    failed(StatusCode::BAD_REQUEST, "encrypted function output content could not be decrypted or decoded")
+                    st_second.fetch_add(1, Ordering::SeqCst);
+                    failed(StatusCode::NOT_FOUND, "previous response not found")
                 }
-            } else if body["input"] == "seed-data" {
+            } else if carries_stateless_context {
                 if first {
-                    // Fill the stream's 256-ID window before the only item the client will replay.
-                    let mut stream = String::new();
-                    for i in 0..128 {
-                        let event = json!({"type":"response.output_item.done","item":{"type":"reasoning","id":format!("rs_{i}"),"encrypted_content":format!("opaque-{i}")}});
-                        stream.push_str(&format!("data: {event}\n\n"));
-                    }
-                    stream.push_str(concat!(
-                        "event: response.output_item.done\ndata: {\"item\":{\"type\":\"encrypted_content\",\"data\":\"opaque-data-1\"}}\n\n",
-                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-data-seed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
-                    ));
-                    sse(stream)
+                    if s_first.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
+                    else { completed("resp-stateless-first", 1) }
                 } else {
-                    completed("resp-data-wrong-key", 1)
-                }
-            } else if carries_data_context {
-                if first {
-                    if data_hits.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
-                    else { completed("resp-data-followup", 1) }
-                } else {
-                    second_hits.fetch_add(1, Ordering::SeqCst);
-                    failed(StatusCode::BAD_REQUEST, "encrypted function output content could not be decrypted or decoded")
-                }
-            } else if carries_first_context {
-                if first {
-                    if first_hits.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
-                    else { completed("resp-followup", 1) }
-                } else {
-                    second_hits.fetch_add(1, Ordering::SeqCst);
-                    failed(StatusCode::BAD_REQUEST, "encrypted function output content could not be decrypted or decoded")
+                    s_second.fetch_add(1, Ordering::SeqCst);
+                    completed("resp-stateless-second", 1)
                 }
             } else if first {
-                sse(Body::from(concat!(
-                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-from-first\"}}\n\n",
-                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"agent-msg-from-first\",\"type\":\"agent_message\",\"encrypted_content\":\"opaque-token-1\"}}\n\n",
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-from-first\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
-                )))
+                sse(Body::from(format!(concat!(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-from-first\"}}}}\n\n",
+                    "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"item\":{{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"{}\"}}}}\n\n",
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-from-first\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n"
+                ), fernet)))
             } else {
                 completed("resp-from-second", 1)
             }
@@ -828,39 +806,49 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
     h.attach_to_default_route(&[pid]).await;
     let key = h.add_gateway_key("pool", None).await;
     let first_response = h.relay(&key, RESPONSES, json!({"model":"gpt-6.3-astra","input":"start","stream":true})).await;
-    assert!(read_sse(first_response, 1024).await.contains("resp-from-first"));
+    assert!(read_sse(first_response, 4096).await.contains("resp-from-first"));
 
-    let followup = h.relay(&key, RESPONSES, json!({
-        "model": "gpt-6.3-astra",
-        "tools": [{"type": "function", "name": "close_agent", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}],
-        "input": [{"type": "agent_message", "encrypted_content": "opaque-token-1"}]
-    })).await;
-    assert_attempts(&followup, StatusCode::OK, "2");
-    assert_eq!(read_json(followup, 1024).await["id"], "resp-followup");
-    assert_eq!(first_followup_hits.load(Ordering::SeqCst), 2);
-    assert_eq!(second_key_hits.load(Ordering::SeqCst), 0, "encrypted Responses context must remain on its originating API key");
-
+    // Stateful previous_response_id stays hard-pinned to its originating key during transient 429.
     let stateful = h.relay(&key, RESPONSES, json!({
         "model": "gpt-6.3-astra",
-        "previous_response_id": "resp-followup",
+        "previous_response_id": "resp-from-first",
         "input": "continue",
         "tools": [{"type": "function", "name": "close_agent", "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}]
     })).await;
     assert_attempts(&stateful, StatusCode::OK, "2");
-    assert_eq!(read_json(stateful, 1024).await["id"], "resp-next");
+    assert_eq!(read_json(stateful, 1024).await["id"], "resp-stateful-next");
     assert_eq!(stateful_followup_hits.load(Ordering::SeqCst), 2);
-    assert_eq!(second_key_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(stateful_second_hits.load(Ordering::SeqCst), 0);
 
-    let data_seed = h.relay(&key, RESPONSES, json!({"model":"gpt-6.3-astra","input":"seed-data","stream":true})).await;
-    assert!(read_sse(data_seed, 64 * 1024).await.contains("resp-data-seed"));
-    let data_followup = h.relay(&key, RESPONSES, json!({
-        "model":"gpt-6.3-astra",
-        "input":[{"type":"encrypted_content","data":"opaque-data-1"}]
+    // Stateless encrypted reasoning prefers its originating key first, then fails over to the second key on 429.
+    let stateless = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [{"type": "reasoning", "id": "rs_1", "encrypted_content": valid_fernet}]
     })).await;
-    assert_attempts(&data_followup, StatusCode::OK, "2");
-    assert_eq!(read_json(data_followup, 1024).await["id"], "resp-data-followup");
-    assert_eq!(data_followup_hits.load(Ordering::SeqCst), 2);
-    assert_eq!(second_key_hits.load(Ordering::SeqCst), 0, "encrypted data context must remain on its originating API key");
+    assert_attempts(&stateless, StatusCode::OK, "2");
+    assert_eq!(read_json(stateless, 1024).await["id"], "resp-stateless-second");
+    assert_eq!(stateless_first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stateless_second_hits.load(Ordering::SeqCst), 1);
+
+    // When the originating key's concurrency slot is busy, a stateless continuation still uses the free second key.
+    let first_rt = h.state.runtime.key_runtime(&h.state.runtime.config.load().keys_by_provider[&pid][0]);
+    let _occupied = first_rt.try_acquire(1).unwrap();
+    let concurrent = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [{"type": "reasoning", "id": "rs_1", "encrypted_content": valid_fernet}]
+    })).await;
+    assert_attempts(&concurrent, StatusCode::OK, "1");
+    assert_eq!(read_json(concurrent, 1024).await["id"], "resp-stateless-second");
+    drop(_occupied);
+    // Stateful item_reference is also hard-pinned to its originating key.
+    let item_ref = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "input": [{"type": "item_reference", "id": "rs_1"}]
+    })).await;
+    assert_attempts(&item_ref, StatusCode::OK, "1");
+    assert_eq!(stateful_second_hits.load(Ordering::SeqCst), 0);
 });
 
 gateway_test!(responses_busy_origin_leaves_second_slot_for_independent_requests, h => {
@@ -886,17 +874,20 @@ gateway_test!(responses_busy_origin_leaves_second_slot_for_independent_requests,
     assert_eq!(disabled.status(), StatusCode::CONFLICT);
 });
 
-gateway_test!(responses_exhausted_origin_stops_only_its_own_continuations, h => {
+gateway_test!(responses_exhausted_origin_stops_stateful_continuations_and_fails_over_stateless, h => {
     let hits = Arc::new(AtomicUsize::new(0));
     let calls = hits.clone();
+    let valid_fernet = format!("gAAAAABr{}", "Z".repeat(120));
+    let fernet_in_srv = valid_fernet.clone();
     let url = spawn_mock_server(Router::new().route(RESPONSES, post(move |headers: HeaderMap, Json(body): Json<Value>| {
         calls.fetch_add(1, Ordering::SeqCst);
+        let fernet = fernet_in_srv.clone();
         async move {
             if authorization(&headers) == "Bearer second" {
-                return completed("independent", 1);
+                return completed("second-key-ok", 1);
             }
             if body["input"] == "start" {
-                return Json(json!({"id":"origin","output":[{"data":{"parts":[{"type":"encrypted_content","data":"opaque"}]}}],
+                return Json(json!({"id":"origin","output":[{"id":"rs_origin","type":"reasoning","encrypted_content":fernet}],
                     "usage":{"input_tokens":1,"output_tokens":1}})).into_response();
             }
             failed(StatusCode::PAYMENT_REQUIRED, "insufficient_quota")
@@ -906,13 +897,134 @@ gateway_test!(responses_exhausted_origin_stops_only_its_own_continuations, h => 
     h.attach_to_default_route(&[pid]).await;
     let key = h.add_gateway_key("pool", None).await;
     assert_eq!(read_json(h.responses(&key, "start").await, 1024).await["id"], "origin");
-    let continuation = json!({"model":"gpt-6.3-astra","input":[{"type":"function_call_output","output":[{"data":[{"type":"encrypted_content","data":"opaque"}]}]}]});
-    let exhausted = h.relay(&key, RESPONSES, &continuation).await;
+    let stateful_cont = json!({"model":"gpt-6.3-astra","previous_response_id":"origin","input":"next"});
+    let exhausted = h.relay(&key, RESPONSES, &stateful_cont).await;
     assert_attempts(&exhausted, StatusCode::PAYMENT_REQUIRED, "1");
-    let unavailable = h.relay(&key, RESPONSES, &continuation).await;
+    let unavailable = h.relay(&key, RESPONSES, &stateful_cont).await;
     assert_eq!(unavailable.status(), StatusCode::CONFLICT);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert_eq!(read_json(h.responses(&key, "fresh").await, 1024).await["id"], "independent");
+    // Stateful continuations whose stored IDs left the affinity cache while an accompanying
+    // stateless token remains cached must still stay Required instead of failing over to another key.
+    let evicted_prev = json!({
+        "model": "gpt-6.3-astra",
+        "previous_response_id": "origin-evicted",
+        "input": [{"type": "reasoning", "id": "rs_origin", "encrypted_content": valid_fernet}]
+    });
+    assert_eq!(h.relay(&key, RESPONSES, &evicted_prev).await.status(), StatusCode::CONFLICT);
+    let evicted_ref = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"type": "item_reference", "id": "item-evicted"},
+            {"type": "reasoning", "id": "rs_origin", "encrypted_content": valid_fernet}
+        ]
+    });
+    assert_eq!(h.relay(&key, RESPONSES, &evicted_ref).await.status(), StatusCode::CONFLICT);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // Stateless continuation with encrypted reasoning fails over cleanly to the healthy second key.
+    let stateless_cont = json!({"model":"gpt-6.3-astra","store":false,"input":[{"type":"reasoning","id":"rs_origin","encrypted_content":valid_fernet}]});
+    let recovered = h.relay(&key, RESPONSES, &stateless_cont).await;
+    assert_attempts(&recovered, StatusCode::OK, "1");
+    assert_eq!(read_json(recovered, 1024).await["id"], "second-key-ok");
+});
+
+gateway_test!(responses_normalizes_plaintext_encrypted_content_and_preserves_valid_ciphertext, h => {
+    let valid_fernet = format!("gAAAAABr{}", "Q".repeat(120));
+    let expected_fernet = valid_fernet.clone();
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_srv = seen.clone();
+    let url = spawn_mock_server(Router::new().route(RESPONSES, post(move |Json(body): Json<Value>| {
+        let seen_srv = seen_srv.clone();
+        let expected_fernet = expected_fernet.clone();
+        async move {
+            // Strict upstream: reject any encrypted_content part that does not look like ciphertext.
+            for item in body["input"].as_array().into_iter().flatten() {
+                let parts = item.get("content").or_else(|| item.get("output")).and_then(Value::as_array);
+                for part in parts.into_iter().flatten() {
+                    if part["type"] == "encrypted_content" {
+                        let val = part["encrypted_content"].as_str().or_else(|| part["data"].as_str()).unwrap_or("");
+                        if val != expected_fernet {
+                            return failed(StatusCode::BAD_REQUEST, "Encrypted function output content could not be decrypted or decoded.");
+                        }
+                    }
+                }
+            }
+            seen_srv.lock().await.push(body);
+            completed("resp-sanitized-ok", 1)
+        }
+    }))).await;
+    let pid = h.provider("strict-responses", &url, &["first"], RESPONSES_PROVIDER).await;
+    h.attach_to_default_route(&[pid]).await;
+    let key = h.add_gateway_key("strict", None).await;
+    let res = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_1", "encrypted_content": valid_fernet},
+            {
+                "type": "agent_message",
+                "id": "amsg_plain",
+                "author": "/root/phase15_review",
+                "recipient": "/root",
+                "content": [
+                    {"type": "input_text", "text": "Payload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "Review finding (block before Phase 15 report/run): plain text"}
+                ]
+            },
+            {
+                "type": "agent_message",
+                "id": "amsg_valid",
+                "content": [
+                    {"type": "encrypted_content", "encrypted_content": valid_fernet}
+                ]
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_1",
+                "output": [
+                    {"type": "encrypted_content", "encrypted_content": "plain tool output"}
+                ]
+            }
+        ]
+    })).await;
+    assert_attempts(&res, StatusCode::OK, "1");
+    assert_eq!(read_json(res, 1024).await["id"], "resp-sanitized-ok");
+    let captured = seen.lock().await.pop().unwrap();
+    assert_eq!(captured["input"][0]["encrypted_content"], valid_fernet);
+    assert_eq!(captured["input"][1]["content"][1]["type"], "input_text");
+    assert_eq!(captured["input"][1]["content"][1]["text"], "Review finding (block before Phase 15 report/run): plain text");
+    assert_eq!(captured["input"][2]["content"][0]["type"], "encrypted_content");
+    assert_eq!(captured["input"][2]["content"][0]["encrypted_content"], valid_fernet);
+    assert_eq!(captured["input"][3]["output"][0]["type"], "input_text");
+    assert_eq!(captured["input"][3]["output"][0]["text"], "plain tool output");
+});
+
+gateway_test!(responses_sse_response_failed_is_recorded_in_request_logs, h => {
+    const FAILED: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"Encrypted function output content could not be decrypted or decoded.\"}}}\n\n";
+    let (url, hits) = responses_server(|hit| match hit {
+        0 => sse(format!(":\n\ndata: {{\"type\":\"keepalive\"}}\n\n{FAILED}")),
+        1 => completed_stream(),
+        _ => sse(format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_q\",\"status\":\"queued\",\"output\":[]}}}}\n\nevent: response.queued\ndata: {{\"type\":\"response.queued\",\"response\":{{\"id\":\"resp_q\",\"status\":\"queued\"}}}}\n\n{FAILED}"
+        )),
+    }).await;
+    h.setting("retry_base_backoff_ms", "20").await;
+    let (key, _) = h.queue("sse-err-log", &url).await;
+    // keepalive before response.failed is retried before commit.
+    let first = h.relay(&key, RESPONSES, RETRY_REQUEST).await;
+    assert_attempts(&first, StatusCode::OK, "2");
+    assert!(read_sse(first, 4096).await.contains("response.completed"));
+    // Committed stream ending in response.failed forwards as 200 and logs the embedded error.
+    let second = h.relay(&key, RESPONSES, RETRY_REQUEST).await;
+    assert_attempts(&second, StatusCode::OK, "1");
+    assert!(read_sse(second, 4096).await.contains("Encrypted function output content could not be decrypted or decoded."));
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    wait_until(20, async || {
+        let err: Option<Option<String>> = sqlx::query_scalar("SELECT error FROM request_logs ORDER BY id DESC LIMIT 1")
+            .fetch_optional(&h.state.db)
+            .await
+            .unwrap();
+        err.flatten().as_deref() == Some("response.failed: Encrypted function output content could not be decrypted or decoded.")
+    }).await.unwrap();
 });
 
 gateway_test!(concurrency_quota_migration_recovers_only_false_exhaustion, h => {
