@@ -601,7 +601,11 @@ impl UsageTap {
     }
 }
 
+// shortcut: ignore encrypted context events above 256 KiB to bound parsing; raise this if upstreams emit larger items.
 const MAX_RESPONSE_CONTEXT_EVENT_BYTES: usize = 256 * 1024;
+fn has_response_context_marker(bytes: &[u8]) -> bool {
+    [b"\"id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+}
 #[derive(Debug, Default)]
 pub struct ResponseContextTap {
     decoder: IncrementalUtf8,
@@ -615,6 +619,10 @@ impl ResponseContextTap {
     }
     pub fn feed_sse_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
         if chunk.is_empty() {
+            return Vec::new();
+        }
+        let ends_event = chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n");
+        if self.pending.is_empty() && self.decoder.pending.is_empty() && !self.discard && ends_event && !has_response_context_marker(chunk) {
             return Vec::new();
         }
         self.pending.push_str(&self.decoder.decode_chunk(chunk));
@@ -636,11 +644,17 @@ impl ResponseContextTap {
         }
         if self.pending.len() > MAX_RESPONSE_CONTEXT_EVENT_BYTES {
             self.discard = true;
-            let keep = self.pending.ends_with('\n');
+            let keep = if self.pending.ends_with("\n\r") {
+                "\n\r"
+            } else if self.pending.ends_with('\r') {
+                "\r"
+            } else if self.pending.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
             self.pending.clear();
-            if keep {
-                self.pending.push('\n');
-            }
+            self.pending.push_str(keep);
         }
         ids
     }
@@ -654,10 +668,10 @@ impl ResponseContextTap {
     }
 }
 fn response_context_from_event(event: &str) -> Vec<String> {
-    let data = event.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
-    if ![b"\"id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\""].iter().any(|marker| data.as_bytes().windows(marker.len()).any(|window| window == *marker)) {
+    if !has_response_context_marker(event.as_bytes()) {
         return Vec::new();
     }
+    let data = event.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
     serde_json::from_str::<Value>(&data).ok().map(|value| response_context_tokens(&value)).unwrap_or_default()
 }
 pub(super) fn response_context_tokens(value: &Value) -> Vec<String> {
@@ -666,10 +680,14 @@ pub(super) fn response_context_tokens(value: &Value) -> Vec<String> {
             if tokens.len() == MAX_RESPONSE_CONTEXT_IDS {
                 tokens.remove(0);
             }
-            tokens.push(format!("{field}:{id}"));
+            let namespace = if field == "id" { "item_id" } else { field };
+            tokens.push(format!("{namespace}:{id}"));
         }
     }
     fn push_encrypted_hash(tokens: &mut Vec<String>, value: &str) {
+        if value.is_empty() {
+            return;
+        }
         if tokens.len() == MAX_RESPONSE_CONTEXT_IDS {
             tokens.remove(0);
         }
@@ -689,15 +707,18 @@ pub(super) fn response_context_tokens(value: &Value) -> Vec<String> {
                 for value in fields.values() {
                     child_sensitive |= collect(value, tokens);
                 }
+                let encrypted_content = fields.get("encrypted_content").and_then(Value::as_str).filter(|value| !value.is_empty());
+                let encrypted_data = (fields.get("type").and_then(Value::as_str) == Some("encrypted_content"))
+                    .then(|| fields.get("data").and_then(Value::as_str).filter(|value| !value.is_empty()))
+                    .flatten();
                 let sensitive = child_sensitive
-                    || fields.get("type").and_then(Value::as_str).is_some_and(|kind| matches!(kind, "agent_message" | "encrypted_content"))
-                    || fields.contains_key("encrypted_content");
-                if fields.get("type").and_then(Value::as_str) == Some("encrypted_content") {
-                    if let Some(data) = fields.get("data").and_then(Value::as_str) {
-                        push_encrypted_hash(tokens, data);
-                    }
+                    || fields.get("type").and_then(Value::as_str).is_some_and(|kind| matches!(kind, "agent_message" | "item_reference"))
+                    || encrypted_content.is_some()
+                    || encrypted_data.is_some();
+                if let Some(data) = encrypted_data {
+                    push_encrypted_hash(tokens, data);
                 }
-                if let Some(encrypted) = fields.get("encrypted_content").and_then(Value::as_str) {
+                if let Some(encrypted) = encrypted_content {
                     push_encrypted_hash(tokens, encrypted);
                 }
                 if sensitive {
@@ -714,7 +735,7 @@ pub(super) fn response_context_tokens(value: &Value) -> Vec<String> {
     }
     let mut tokens = Vec::new();
     if let Some(id) = value.pointer("/response/id") {
-        push(&mut tokens, "id", id);
+        push(&mut tokens, "response_id", id);
     }
     collect(value, &mut tokens);
     tokens
@@ -755,7 +776,7 @@ mod tests {
     fn response_context_tap_handles_split_response_created_event() {
         let mut tap = ResponseContextTap::default();
         assert!(tap.feed_sse_bytes(b"event: response.created\ndata: {\"response\":{\"id\":\"resp-1\"}").is_empty());
-        assert_eq!(tap.feed_sse_bytes(b"}\n\n"), ["id:resp-1"]);
+        assert_eq!(tap.feed_sse_bytes(b"}\n\n"), ["response_id:resp-1"]);
     }
     #[test]
     fn response_context_tap_keeps_delimiter_after_oversized_event() {
@@ -765,7 +786,34 @@ mod tests {
         oversized.push(b'\n');
         assert!(tap.feed_sse_bytes(&oversized).is_empty());
         let next = b"\nevent: response.output_item.done\ndata: {\"item\":{\"id\":\"agent-1\",\"type\":\"agent_message\"}}\n\n";
-        assert_eq!(tap.feed_sse_bytes(next), ["id:agent-1"]);
+        assert_eq!(tap.feed_sse_bytes(next), ["item_id:agent-1"]);
+    }
+    #[test]
+    fn response_context_tap_preserves_split_crlf_delimiter_after_oversized_event() {
+        let mut tap = ResponseContextTap::default();
+        let mut oversized = b"data: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', MAX_RESPONSE_CONTEXT_EVENT_BYTES));
+        oversized.extend_from_slice(b"\r\n\r");
+        assert!(tap.feed_sse_bytes(&oversized).is_empty());
+        let next = b"\nevent: response.output_item.done\r\ndata: {\"item\":{\"id\":\"agent-1\",\"type\":\"agent_message\",\"encrypted_content\":\"enc-1\"}}\r\n\r\n";
+        let ids = tap.feed_sse_bytes(next);
+        assert!(ids.contains(&format!("encrypted_sha256:{}", crate::crypto::sha256_hex("enc-1"))));
+        assert!(ids.contains(&"item_id:agent-1".to_string()));
+    }
+    #[test]
+    fn response_and_item_ids_use_distinct_affinity_tokens() {
+        let payload: Value = serde_json::from_str(r#"{"response":{"id":"item_0","output":[{"id":"item_0","type":"agent_message","encrypted_content":"enc-1"}]}}"#).unwrap();
+        let ids = response_context_tokens(&payload);
+        assert!(ids.contains(&"response_id:item_0".to_string()));
+        assert!(ids.contains(&"item_id:item_0".to_string()));
+    }
+    #[test]
+    fn null_and_empty_encrypted_context_do_not_pin_plain_items() {
+        let payload: Value =
+            serde_json::from_str(r#"{"output":[{"id":"plain-id","type":"reasoning","encrypted_content":null},{"id":"empty-id","type":"encrypted_content","data":""}]}"#)
+                .unwrap();
+        let ids = response_context_tokens(&payload);
+        assert!(ids.is_empty());
     }
     #[test]
     fn incremental_utf8_handles_split_multibyte_chars() {

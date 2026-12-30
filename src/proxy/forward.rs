@@ -34,8 +34,13 @@ const PENDING_QUEUE_RETRIES: u32 = 2;
 const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
 const PENDING_QUEUE_MAX_DELAY_SECS: u64 = 5;
 
-fn has_response_context_marker(bytes: &[u8]) -> bool {
-    [b"\"previous_response_id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+fn has_response_affinity_request_marker(bytes: &[u8]) -> bool {
+    [b"\"previous_response_id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\"", b"\"item_reference\""]
+        .iter()
+        .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+}
+fn has_response_output_context_marker(bytes: &[u8]) -> bool {
+    [b"\"agent_message\"".as_slice(), b"\"encrypted_content\"", b"\"item_reference\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 #[derive(Default)]
 struct ResponsesAffinityRequest {
@@ -53,7 +58,7 @@ impl ResponsesAffinityRequest {
         if self.previous_response_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
             self.previous_response_ids.remove(0);
         }
-        self.previous_response_ids.push(format!("id:{value}"));
+        self.previous_response_ids.push(format!("response_id:{value}"));
     }
     fn context_ids(mut self) -> Vec<String> {
         self.context_ids.append(&mut self.previous_response_ids);
@@ -75,10 +80,10 @@ impl<'de> serde::de::Visitor<'de> for ContextTextVisitor {
         formatter.write_str("a string or another JSON value")
     }
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(ContextText((value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH).then(|| value.to_string())))
+        Ok(ContextText((!value.is_empty() && value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH).then(|| value.to_string())))
     }
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-        Ok(ContextText(if value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH { Some(value) } else { None }))
+        Ok(ContextText(if !value.is_empty() && value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH { Some(value) } else { None }))
     }
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(ContextText::default())
@@ -121,10 +126,10 @@ impl<'de> serde::de::Visitor<'de> for ContextHashVisitor {
         formatter.write_str("encrypted content")
     }
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(ContextHash(Some(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(value)))))
+        Ok(ContextHash((!value.is_empty()).then(|| format!("encrypted_sha256:{}", crate::crypto::sha256_hex(value)))))
     }
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-        Ok(ContextHash(Some(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(&value)))))
+        Ok(ContextHash((!value.is_empty()).then(|| format!("encrypted_sha256:{}", crate::crypto::sha256_hex(&value)))))
     }
     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
         Ok(ContextHash::default())
@@ -153,6 +158,14 @@ impl<'de> serde::de::Visitor<'de> for ContextHashVisitor {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ContextData<'a> {
+    #[serde(borrow)]
+    Text(std::borrow::Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+
 #[derive(Default)]
 struct ResponseContextItems {
     context_ids: Vec<String>,
@@ -166,10 +179,11 @@ impl ResponseContextItems {
         self.context_ids.push(token);
     }
     fn push(&mut self, field: &str, value: String) {
-        if value.len() > MAX_RESPONSE_CONTEXT_ID_LENGTH {
+        if value.is_empty() || value.len() > MAX_RESPONSE_CONTEXT_ID_LENGTH {
             return;
         }
-        self.push_token(format!("{field}:{value}"));
+        let namespace = if field == "id" { "item_id" } else { field };
+        self.push_token(format!("{namespace}:{value}"));
     }
 }
 impl<'de> serde::Deserialize<'de> for ResponseContextItems {
@@ -187,6 +201,7 @@ impl<'de> serde::de::Visitor<'de> for ResponseContextItemsVisitor {
         let mut ids = Vec::new();
         let mut nested = ResponseContextItems::default();
         let mut kind = None;
+        let mut encrypted_data = None;
         while let Some(field) = map.next_key::<String>()? {
             match field.as_str() {
                 "id" | "call_id" => {
@@ -196,14 +211,18 @@ impl<'de> serde::de::Visitor<'de> for ResponseContextItemsVisitor {
                 }
                 "type" => kind = map.next_value::<ContextText>()?.0,
                 "encrypted_content" => {
-                    nested.sensitive = true;
                     if let Some(hash) = map.next_value::<ContextHash>()?.0 {
+                        nested.sensitive = true;
                         nested.push_token(hash);
                     }
                 }
+                "data" => match map.next_value::<ContextData<'de>>()? {
+                    ContextData::Text(value) => encrypted_data = Some(value),
+                    ContextData::Other(_) => {}
+                },
                 _ => {
                     let child = map.next_value::<ResponseContextItems>()?;
-                    nested.sensitive |= child.sensitive || field == "encrypted_content";
+                    nested.sensitive |= child.sensitive;
                     for id in child.context_ids {
                         if nested.context_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
                             nested.context_ids.remove(0);
@@ -213,7 +232,13 @@ impl<'de> serde::de::Visitor<'de> for ResponseContextItemsVisitor {
                 }
             }
         }
-        let sensitive = nested.sensitive || matches!(kind.as_deref(), Some("agent_message" | "encrypted_content"));
+        if kind.as_deref() == Some("encrypted_content") {
+            if let Some(data) = encrypted_data.filter(|value| !value.is_empty()) {
+                nested.push_token(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(data.as_ref())));
+                nested.sensitive = true;
+            }
+        }
+        let sensitive = nested.sensitive || matches!(kind.as_deref(), Some("agent_message" | "item_reference"));
         if sensitive {
             for (field, value) in ids {
                 nested.push(&field, value);
@@ -290,6 +315,16 @@ impl<'de> serde::de::Visitor<'de> for ResponsesAffinityVisitor {
             }
         }
         Ok(request)
+    }
+}
+#[derive(Default, serde::Deserialize)]
+struct ResponsesAffinityResponse {
+    #[serde(default)]
+    output: ResponseContextItems,
+}
+impl ResponsesAffinityResponse {
+    fn context_ids(self) -> Vec<String> {
+        self.output.context_ids
     }
 }
 struct FailureInfo {
@@ -485,7 +520,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let response_affinity = if format == WireFormat::OpenAiResponses {
         let context_ids = raw_body
             .as_ref()
-            .filter(|body| has_response_context_marker(body))
+            .filter(|body| has_response_affinity_request_marker(body))
             .and_then(|body| serde_json::from_slice::<ResponsesAffinityRequest>(body).ok())
             .map(ResponsesAffinityRequest::context_ids)
             .unwrap_or_default();
@@ -569,6 +604,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         let mut next_round_retryable = vec![false; candidate_count];
         let mut round_min_delay = Duration::ZERO;
         circuit_skipped = 0;
+        slots_busy = false;
         'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
             if !provider_retryable[provider_idx] {
                 continue 'providers;
@@ -587,11 +623,11 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 }
             };
             let provider_keys = config.keys_by_provider.get(&provider.id).map(Vec::as_slice).unwrap_or(&[]);
-            let mut ordered_keys = state.runtime.select_keys(provider, provider_keys, now);
-            if let Some(affinity) = response_affinity {
-                // Responses continuations may carry encrypted tool items tied to this exact key.
-                ordered_keys.retain(|key| key.id == affinity.key_id);
-            }
+            // Pinned Responses requests must not advance the provider's key rotation cursor.
+            let mut ordered_keys = response_affinity.map_or_else(
+                || state.runtime.select_keys(provider, provider_keys, now),
+                |affinity| provider_keys.iter().filter(|key| key.id == affinity.key_id && state.runtime.key_runtime(key).is_usable(now)).cloned().collect(),
+            );
             if ordered_keys.is_empty() {
                 continue 'providers;
             }
@@ -748,10 +784,12 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             Reply::Buffered { bytes, metadata, object } => {
                                 if target_format == WireFormat::OpenAiResponses {
                                     if let Some(response_id) = metadata.as_ref().and_then(|metadata| metadata.id.as_deref()) {
-                                        state.runtime.remember_response_key(gk.id, &format!("id:{response_id}"), provider.id, key.id, now_ms());
+                                        if !response_id.is_empty() && response_id.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH {
+                                            state.runtime.remember_response_key(gk.id, &format!("response_id:{response_id}"), provider.id, key.id, now_ms());
+                                        }
                                     }
-                                    if has_response_context_marker(&bytes) {
-                                        if let Ok(response) = serde_json::from_slice::<ResponsesAffinityRequest>(&bytes) {
+                                    if has_response_output_context_marker(&bytes) {
+                                        if let Ok(response) = serde_json::from_slice::<ResponsesAffinityResponse>(&bytes) {
                                             for context_id in response.context_ids() {
                                                 state.runtime.remember_response_key(gk.id, &context_id, provider.id, key.id, now_ms());
                                             }
@@ -910,7 +948,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             }
         }
         // A follow-up can race the previous stream's disconnect. Recheck once before any upstream attempt.
-        if slots_busy && attempts.is_empty() && (!waited_for_slot || response_affinity.is_some()) && Instant::now() + BUSY_SLOT_GRACE < overall_deadline {
+        if slots_busy && attempts.is_empty() && !waited_for_slot && Instant::now() + BUSY_SLOT_GRACE < overall_deadline {
             waited_for_slot = true;
             tokio::time::sleep(BUSY_SLOT_GRACE).await;
             processing_mark = Instant::now();
@@ -924,7 +962,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             next_round_retryable[idx]
                 && !matches!(prepared[idx], Some(None))
                 && state.runtime.provider_circuit(p.id).can_attempt_now(now)
-                && config.keys_by_provider.get(&p.id).is_some_and(|keys| keys.iter().any(|k| state.runtime.key_runtime(k).is_usable(now)))
+                && config
+                    .keys_by_provider
+                    .get(&p.id)
+                    .is_some_and(|keys| keys.iter().any(|k| response_affinity.is_none_or(|affinity| affinity.key_id == k.id) && state.runtime.key_runtime(k).is_usable(now)))
         });
         if !any_candidate_available {
             break 'rounds;
@@ -1164,6 +1205,32 @@ mod tests {
     use crate::crypto::sha256_hex;
     use crate::db::{init_pool, ConfigSnapshot};
     use tempfile::TempDir;
+    #[test]
+    fn responses_affinity_hashes_encrypted_content_data_in_any_field_order() {
+        let expected = format!("encrypted_sha256:{}", sha256_hex("opaque-context"));
+        for body in [r#"{"input":[{"type":"encrypted_content","data":"opaque-context"}]}"#, r#"{"input":[{"data":"opaque-context","type":"encrypted_content"}]}"#] {
+            let request: ResponsesAffinityRequest = serde_json::from_str(body).unwrap();
+            let ids = request.context_ids();
+            assert_eq!(ids.len(), 1);
+            assert_eq!(ids[0], expected);
+        }
+    }
+    #[test]
+    fn responses_affinity_ignores_empty_and_null_encrypted_context() {
+        let request: ResponsesAffinityRequest =
+            serde_json::from_str(r#"{"input":[{"type":"reasoning","id":"plain-id","encrypted_content":null},{"type":"encrypted_content","data":""}]}"#).unwrap();
+        assert!(request.context_ids().is_empty());
+    }
+    #[test]
+    fn buffered_response_affinity_ignores_its_previous_response_id() {
+        let response: ResponsesAffinityResponse = serde_json::from_str(
+            r#"{"id":"resp-new","previous_response_id":"resp-old","output":[{"id":"item-1","type":"agent_message","encrypted_content":"opaque-context"}]}"#,
+        )
+        .unwrap();
+        let ids = response.context_ids();
+        assert!(ids.contains(&"item_id:item-1".to_string()));
+        assert!(!ids.contains(&"response_id:resp-old".to_string()));
+    }
     #[test]
     fn pending_queue_rejection_matches_only_429_prefix() {
         assert!(is_pending_queue_rejection(429, "Too many pending requests, please retry later"));

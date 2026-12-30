@@ -302,6 +302,7 @@ fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
 /// Inspect only the envelope. Serde skips message content and image data, including base64 strings.
 #[derive(serde::Deserialize)]
 pub(super) struct ResponseMetadata {
+    #[serde(default, deserialize_with = "optional_string")]
     pub id: Option<String>,
     error: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "type")]
@@ -311,6 +312,20 @@ pub(super) struct ResponseMetadata {
     pub usage: Option<Value>,
     #[serde(default, rename = "response", deserialize_with = "nested_usage")]
     pub nested_usage: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OptionalStringValue {
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+fn optional_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    Ok(match OptionalStringValue::deserialize(deserializer)? {
+        OptionalStringValue::Text(value) => Some(value),
+        OptionalStringValue::Other(_) => None,
+    })
 }
 
 // Some providers put arbitrary extensions in "response". Only a map can supply nested usage.
@@ -478,6 +493,10 @@ mod tests {
         assert!(looks_like_json_error(r#"{"id":"resp_123","object":"response","status":"failed","error":{"code":"server_error","message":"boom"},"output":[]}"#));
         assert!(looks_like_json_error(r#"{"error":{"message":"insufficient quota"}}"#));
         assert!(looks_like_json_error(r#"{"error":{"message":"bad"},"data":[]}"#));
+    }
+    #[test]
+    fn non_string_response_id_does_not_hide_embedded_errors() {
+        assert!(looks_like_json_error(r#"{"id":123,"error":{"message":"overloaded"}}"#));
     }
     #[test]
     fn build_upstream_url_deduplicates_v1() {

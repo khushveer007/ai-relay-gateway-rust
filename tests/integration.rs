@@ -754,21 +754,44 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
     const BUSY: &str = "The normal concurrency reserve quota for the current line type has been exhausted. Please try again later.";
     let first_followup_hits = Arc::new(AtomicUsize::new(0));
     let stateful_followup_hits = Arc::new(AtomicUsize::new(0));
+    let data_followup_hits = Arc::new(AtomicUsize::new(0));
     let second_key_hits = Arc::new(AtomicUsize::new(0));
     let first_hits = first_followup_hits.clone();
     let stateful_hits = stateful_followup_hits.clone();
+    let data_hits = data_followup_hits.clone();
     let second_hits = second_key_hits.clone();
     let url = spawn_mock_server(Router::new().route(RESPONSES, post(move |headers: HeaderMap, Json(body): Json<Value>| {
         let first = authorization(&headers) == "Bearer first";
         let first_hits = first_hits.clone();
         let stateful_hits = stateful_hits.clone();
+        let data_hits = data_hits.clone();
         let second_hits = second_hits.clone();
         async move {
             let carries_first_context = body["input"].as_array().is_some_and(|items| items.iter().any(|item| item["encrypted_content"] == "opaque-token-1"));
+            let carries_data_context = body["input"].as_array().is_some_and(|items| {
+                items.iter().any(|item| item["type"] == "encrypted_content" && item["data"] == "opaque-data-1")
+            });
             if body["previous_response_id"] == "resp-followup" {
                 if first {
                     if stateful_hits.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
                     else { completed("resp-next", 1) }
+                } else {
+                    second_hits.fetch_add(1, Ordering::SeqCst);
+                    failed(StatusCode::BAD_REQUEST, "encrypted function output content could not be decrypted or decoded")
+                }
+            } else if body["input"] == "seed-data" {
+                if first {
+                    sse(Body::from(concat!(
+                        "event: response.output_item.done\ndata: {\"item\":{\"type\":\"encrypted_content\",\"data\":\"opaque-data-1\"}}\n\n",
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-data-seed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+                    )))
+                } else {
+                    completed("resp-data-wrong-key", 1)
+                }
+            } else if carries_data_context {
+                if first {
+                    if data_hits.fetch_add(1, Ordering::SeqCst) == 0 { rate_limited(BUSY, None) }
+                    else { completed("resp-data-followup", 1) }
                 } else {
                     second_hits.fetch_add(1, Ordering::SeqCst);
                     failed(StatusCode::BAD_REQUEST, "encrypted function output content could not be decrypted or decoded")
@@ -820,6 +843,17 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
     assert_eq!(read_json(stateful, 1024).await["id"], "resp-next");
     assert_eq!(stateful_followup_hits.load(Ordering::SeqCst), 2);
     assert_eq!(second_key_hits.load(Ordering::SeqCst), 0);
+
+    let data_seed = h.relay(&key, RESPONSES, json!({"model":"gpt-6.3-astra","input":"seed-data","stream":true})).await;
+    assert!(read_sse(data_seed, 1024).await.contains("resp-data-seed"));
+    let data_followup = h.relay(&key, RESPONSES, json!({
+        "model":"gpt-6.3-astra",
+        "input":[{"type":"encrypted_content","data":"opaque-data-1"}]
+    })).await;
+    assert_attempts(&data_followup, StatusCode::OK, "2");
+    assert_eq!(read_json(data_followup, 1024).await["id"], "resp-data-followup");
+    assert_eq!(data_followup_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(second_key_hits.load(Ordering::SeqCst), 0, "encrypted data context must remain on its originating API key");
 });
 
 gateway_test!(concurrency_quota_migration_recovers_only_false_exhaustion, h => {

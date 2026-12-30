@@ -380,9 +380,11 @@ impl RuntimeState {
                 }
             } else {
                 let expires_at_ms = entry.expires_at_ms;
+                let expired_affinity = entry.affinity;
                 drop(entry);
-                if self.response_key_affinity.remove_if(&id_hash, |_, current| current.expires_at_ms == expires_at_ms).is_some() {
-                    self.response_key_affinity_order.lock().expect("response affinity order lock").retain(|stored| stored != &id_hash);
+                let mut order = self.response_key_affinity_order.lock().expect("response affinity order lock");
+                if self.response_key_affinity.remove_if(&id_hash, |_, current| current.expires_at_ms == expires_at_ms && current.affinity == expired_affinity).is_some() {
+                    order.retain(|stored| stored != &id_hash);
                 }
             }
         }
@@ -404,6 +406,7 @@ impl RuntimeState {
                 return;
             }
             *current = entry;
+            drop(current);
             order.retain(|stored| stored != &id_hash);
             order.push_back(id_hash);
             return;
@@ -514,8 +517,8 @@ mod tests {
     #[test]
     fn response_key_affinity_is_gateway_scoped_and_expires() {
         let runtime = RuntimeState::new(ConfigSnapshot::default());
-        let context_ids = vec!["id:resp_1".to_string()];
-        runtime.remember_response_key(7, "id:resp_1", 3, 11, 100);
+        let context_ids = vec!["response_id:resp_1".to_string()];
+        runtime.remember_response_key(7, "response_id:resp_1", 3, 11, 100);
         assert_eq!(runtime.response_key_affinity(7, &context_ids, 100), Some(ResponseKeyAffinity { provider_id: 3, key_id: 11 }));
         assert_eq!(runtime.response_key_affinity(8, &context_ids, 100), None);
         assert_eq!(runtime.response_key_affinity(7, &context_ids, 100 + RESPONSE_KEY_AFFINITY_TTL_MS), None);
@@ -523,9 +526,9 @@ mod tests {
     #[test]
     fn encrypted_response_context_takes_precedence_over_item_ids() {
         let runtime = RuntimeState::new(ConfigSnapshot::default());
-        runtime.remember_response_key(7, "id:item_0", 3, 11, 100);
+        runtime.remember_response_key(7, "item_id:item_0", 3, 11, 100);
         runtime.remember_response_key(7, "encrypted_sha256:ciphertext-hash", 3, 12, 100);
-        let context_ids = vec!["encrypted_sha256:ciphertext-hash".to_string(), "id:item_0".to_string()];
+        let context_ids = vec!["encrypted_sha256:ciphertext-hash".to_string(), "item_id:item_0".to_string()];
         assert_eq!(runtime.response_key_affinity(7, &context_ids, 100), Some(ResponseKeyAffinity { provider_id: 3, key_id: 12 }));
     }
     #[test]
