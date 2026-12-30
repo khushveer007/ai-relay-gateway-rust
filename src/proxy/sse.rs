@@ -5,7 +5,7 @@ use crate::domain::pricing::TokenUsage;
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::time::Duration;
 pub const MAX_PEEK_BYTES: usize = 16_384;
 const MAX_USAGE_EVENT_BYTES: usize = 256 * 1024;
@@ -610,11 +610,21 @@ pub(super) struct ResponseContextTap {
     decoder: IncrementalUtf8,
     pending: String,
     discard: bool,
-    seen: HashSet<String>,
+    seen: VecDeque<String>,
 }
 impl ResponseContextTap {
-    fn unseen(&mut self, ids: Vec<String>) -> Vec<String> {
-        ids.into_iter().filter(|id| self.seen.len() < MAX_CONTEXT_IDS && self.seen.insert(id.clone())).collect()
+    fn unseen(&mut self, mut ids: Vec<String>) -> Vec<String> {
+        ids.retain(|id| {
+            if self.seen.contains(id) {
+                return false;
+            }
+            if self.seen.len() == MAX_CONTEXT_IDS {
+                self.seen.pop_front();
+            }
+            self.seen.push_back(id.clone());
+            true
+        });
+        ids
     }
     pub fn feed_sse_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
         if chunk.is_empty() {
@@ -710,6 +720,21 @@ mod tests {
         let mut tap = ResponseContextTap::default();
         assert!(tap.feed_sse_bytes(b"event: response.created\ndata: {\"response\":{\"id\":\"resp-1\"}").is_empty());
         assert_eq!(tap.feed_sse_bytes(b"}\n\n"), ["response_id:resp-1"]);
+    }
+    #[test]
+    fn response_context_tap_keeps_learning_after_its_window_fills() {
+        let mut tap = ResponseContextTap::default();
+        let first = b"data: {\"response\":{\"id\":\"first\"}}\n\n";
+        assert_eq!(tap.feed_sse_bytes(first), ["response_id:first"]);
+        for i in 0..MAX_CONTEXT_IDS / 2 {
+            let event = json!({"item":{"type":"reasoning","id":format!("rs_{i}"),"encrypted_content":format!("opaque-{i}")}});
+            tap.feed_sse_bytes(format!("data: {event}\n\n").as_bytes());
+        }
+        let late = b"data: {\"item\":{\"type\":\"reasoning\",\"id\":\"last\",\"encrypted_content\":\"late\"}}\n\n";
+        assert_eq!(tap.feed_sse_bytes(late), [format!("encrypted_sha256:{}", crate::crypto::sha256_hex("late")), "item_id:last".into()]);
+        assert!(tap.feed_sse_bytes(late).is_empty());
+        assert_eq!(tap.feed_sse_bytes(first), ["response_id:first"]);
+        assert_eq!(tap.seen.len(), MAX_CONTEXT_IDS);
     }
     #[test]
     fn response_context_tap_keeps_delimiter_after_oversized_event() {

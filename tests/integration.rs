@@ -781,10 +781,17 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
                 }
             } else if body["input"] == "seed-data" {
                 if first {
-                    sse(Body::from(concat!(
+                    // Fill the stream's 256-ID window before the only item the client will replay.
+                    let mut stream = String::new();
+                    for i in 0..128 {
+                        let event = json!({"type":"response.output_item.done","item":{"type":"reasoning","id":format!("rs_{i}"),"encrypted_content":format!("opaque-{i}")}});
+                        stream.push_str(&format!("data: {event}\n\n"));
+                    }
+                    stream.push_str(concat!(
                         "event: response.output_item.done\ndata: {\"item\":{\"type\":\"encrypted_content\",\"data\":\"opaque-data-1\"}}\n\n",
                         "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-data-seed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
-                    )))
+                    ));
+                    sse(stream)
                 } else {
                     completed("resp-data-wrong-key", 1)
                 }
@@ -845,7 +852,7 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
     assert_eq!(second_key_hits.load(Ordering::SeqCst), 0);
 
     let data_seed = h.relay(&key, RESPONSES, json!({"model":"gpt-6.3-astra","input":"seed-data","stream":true})).await;
-    assert!(read_sse(data_seed, 1024).await.contains("resp-data-seed"));
+    assert!(read_sse(data_seed, 64 * 1024).await.contains("resp-data-seed"));
     let data_followup = h.relay(&key, RESPONSES, json!({
         "model":"gpt-6.3-astra",
         "input":[{"type":"encrypted_content","data":"opaque-data-1"}]
