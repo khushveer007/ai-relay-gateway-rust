@@ -1,3 +1,4 @@
+use super::affinity::{event_ids, MAX_CONTEXT_IDS};
 use super::formats::ResponseMetadata;
 use crate::db::models::WireFormat;
 use crate::domain::pricing::TokenUsage;
@@ -9,8 +10,6 @@ use std::time::Duration;
 pub const MAX_PEEK_BYTES: usize = 16_384;
 const MAX_USAGE_EVENT_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_USAGE_SCAN_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const MAX_RESPONSE_CONTEXT_IDS: usize = 256;
-pub(super) const MAX_RESPONSE_CONTEXT_ID_LENGTH: usize = 512;
 impl ResponseMetadata {
     pub(super) fn usage(&self, format: WireFormat, size: usize) -> TokenUsage {
         use WireFormat::*;
@@ -601,13 +600,13 @@ impl UsageTap {
     }
 }
 
-// shortcut: ignore encrypted context events above 256 KiB to bound parsing; raise this if upstreams emit larger items.
+// shortcut: skip context events above 256 KiB, raise this if providers send larger encrypted items.
 const MAX_RESPONSE_CONTEXT_EVENT_BYTES: usize = 256 * 1024;
 fn has_response_context_marker(bytes: &[u8]) -> bool {
     [b"\"id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 #[derive(Debug, Default)]
-pub struct ResponseContextTap {
+pub(super) struct ResponseContextTap {
     decoder: IncrementalUtf8,
     pending: String,
     discard: bool,
@@ -615,7 +614,7 @@ pub struct ResponseContextTap {
 }
 impl ResponseContextTap {
     fn unseen(&mut self, ids: Vec<String>) -> Vec<String> {
-        ids.into_iter().filter(|id| self.seen.len() < MAX_RESPONSE_CONTEXT_IDS && self.seen.insert(id.clone())).collect()
+        ids.into_iter().filter(|id| self.seen.len() < MAX_CONTEXT_IDS && self.seen.insert(id.clone())).collect()
     }
     pub fn feed_sse_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
         if chunk.is_empty() {
@@ -672,73 +671,7 @@ fn response_context_from_event(event: &str) -> Vec<String> {
         return Vec::new();
     }
     let data = event.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
-    serde_json::from_str::<Value>(&data).ok().map(|value| response_context_tokens(&value)).unwrap_or_default()
-}
-pub(super) fn response_context_tokens(value: &Value) -> Vec<String> {
-    fn push(tokens: &mut Vec<String>, field: &str, id: &Value) {
-        if let Some(id) = id.as_str().filter(|id| !id.is_empty() && id.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH) {
-            if tokens.len() == MAX_RESPONSE_CONTEXT_IDS {
-                tokens.remove(0);
-            }
-            let namespace = if field == "id" { "item_id" } else { field };
-            tokens.push(format!("{namespace}:{id}"));
-        }
-    }
-    fn push_encrypted_hash(tokens: &mut Vec<String>, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        if tokens.len() == MAX_RESPONSE_CONTEXT_IDS {
-            tokens.remove(0);
-        }
-        tokens.push(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(value)));
-    }
-    fn collect(value: &Value, tokens: &mut Vec<String>) -> bool {
-        match value {
-            Value::Array(values) => {
-                let mut sensitive = false;
-                for value in values {
-                    sensitive |= collect(value, tokens);
-                }
-                sensitive
-            }
-            Value::Object(fields) => {
-                let mut child_sensitive = false;
-                for value in fields.values() {
-                    child_sensitive |= collect(value, tokens);
-                }
-                let encrypted_content = fields.get("encrypted_content").and_then(Value::as_str).filter(|value| !value.is_empty());
-                let encrypted_data = (fields.get("type").and_then(Value::as_str) == Some("encrypted_content"))
-                    .then(|| fields.get("data").and_then(Value::as_str).filter(|value| !value.is_empty()))
-                    .flatten();
-                let sensitive = child_sensitive
-                    || fields.get("type").and_then(Value::as_str).is_some_and(|kind| matches!(kind, "agent_message" | "item_reference"))
-                    || encrypted_content.is_some()
-                    || encrypted_data.is_some();
-                if let Some(data) = encrypted_data {
-                    push_encrypted_hash(tokens, data);
-                }
-                if let Some(encrypted) = encrypted_content {
-                    push_encrypted_hash(tokens, encrypted);
-                }
-                if sensitive {
-                    for field in ["id", "call_id"] {
-                        if let Some(id) = fields.get(field) {
-                            push(tokens, field, id);
-                        }
-                    }
-                }
-                sensitive
-            }
-            _ => false,
-        }
-    }
-    let mut tokens = Vec::new();
-    if let Some(id) = value.pointer("/response/id") {
-        push(&mut tokens, "response_id", id);
-    }
-    collect(value, &mut tokens);
-    tokens
+    event_ids(&data)
 }
 
 fn token_counts(usage: &Map<String, Value>, chat: bool) -> TokenUsage {
@@ -802,17 +735,16 @@ mod tests {
     }
     #[test]
     fn response_and_item_ids_use_distinct_affinity_tokens() {
-        let payload: Value = serde_json::from_str(r#"{"response":{"id":"item_0","output":[{"id":"item_0","type":"agent_message","encrypted_content":"enc-1"}]}}"#).unwrap();
-        let ids = response_context_tokens(&payload);
-        assert!(ids.contains(&"response_id:item_0".to_string()));
+        let ids = event_ids(r#"{"id":"evt_1","response":{"id":"resp_1","output":[{"id":"item_0","type":"agent_message","encrypted_content":"enc-1"}]}}"#);
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&"response_id:resp_1".to_string()));
         assert!(ids.contains(&"item_id:item_0".to_string()));
+        assert!(!ids.contains(&"item_id:resp_1".to_string()));
     }
     #[test]
     fn null_and_empty_encrypted_context_do_not_pin_plain_items() {
-        let payload: Value =
-            serde_json::from_str(r#"{"output":[{"id":"plain-id","type":"reasoning","encrypted_content":null},{"id":"empty-id","type":"encrypted_content","data":""}]}"#)
-                .unwrap();
-        let ids = response_context_tokens(&payload);
+        let ids =
+            event_ids(r#"{"response":{"output":[{"id":"plain-id","type":"reasoning","encrypted_content":null},{"id":"empty-id","type":"encrypted_content","data":""}]}}"#);
         assert!(ids.is_empty());
     }
     #[test]

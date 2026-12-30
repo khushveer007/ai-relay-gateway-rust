@@ -856,6 +856,58 @@ gateway_test!(responses_encrypted_context_stays_on_originating_key_during_rate_l
     assert_eq!(second_key_hits.load(Ordering::SeqCst), 0, "encrypted data context must remain on its originating API key");
 });
 
+gateway_test!(responses_busy_origin_leaves_second_slot_for_independent_requests, h => {
+    let url = spawn_mock_server(Router::new().route(RESPONSES, post(|headers: HeaderMap| async move {
+        completed(if authorization(&headers) == "Bearer first" { "one" } else { "two" }, 1)
+    }))).await;
+    let pid = h.provider("pool", &url, &["first", "second"], ProviderSpec { max_concurrency: 1, ..RESPONSES_PROVIDER }).await;
+    h.attach_to_default_route(&[pid]).await;
+    let key = h.add_gateway_key("pool", None).await;
+    assert_eq!(read_json(h.responses(&key, "start").await, 1024).await["id"], "one");
+    let first = h.state.runtime.key_runtime(&h.state.runtime.config.load().keys_by_provider[&pid][0]);
+    let occupied = first.try_acquire(1).unwrap();
+    let followup = || h.relay(&key, RESPONSES, json!({"model":"gpt-6.3-astra","previous_response_id":"one","input":"next"}));
+    assert_attempts(&followup().await, StatusCode::TOO_MANY_REQUESTS, "0");
+    assert_eq!(read_json(h.responses(&key, "fresh").await, 1024).await["id"], "two");
+    let (resumed, ()) = tokio::join!(biased; followup(), async { drop(occupied) });
+    assert_eq!(read_json(resumed, 1024).await["id"], "one");
+    let _occupied = first.try_acquire(1).unwrap();
+    let (disabled, ()) = tokio::join!(biased; followup(), async {
+        h.update("UPDATE provider_keys SET status='disabled' WHERE provider_id=? AND priority=0", pid).await;
+        h.state.reload_config().await.unwrap();
+    });
+    assert_eq!(disabled.status(), StatusCode::CONFLICT);
+});
+
+gateway_test!(responses_exhausted_origin_stops_only_its_own_continuations, h => {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let calls = hits.clone();
+    let url = spawn_mock_server(Router::new().route(RESPONSES, post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if authorization(&headers) == "Bearer second" {
+                return completed("independent", 1);
+            }
+            if body["input"] == "start" {
+                return Json(json!({"id":"origin","output":[{"data":{"parts":[{"type":"encrypted_content","data":"opaque"}]}}],
+                    "usage":{"input_tokens":1,"output_tokens":1}})).into_response();
+            }
+            failed(StatusCode::PAYMENT_REQUIRED, "insufficient_quota")
+        }
+    }))).await;
+    let pid = h.provider("pool", &url, &["first", "second"], ProviderSpec { max_concurrency: 1, ..RESPONSES_PROVIDER }).await;
+    h.attach_to_default_route(&[pid]).await;
+    let key = h.add_gateway_key("pool", None).await;
+    assert_eq!(read_json(h.responses(&key, "start").await, 1024).await["id"], "origin");
+    let continuation = json!({"model":"gpt-6.3-astra","input":[{"type":"function_call_output","output":[{"data":[{"type":"encrypted_content","data":"opaque"}]}]}]});
+    let exhausted = h.relay(&key, RESPONSES, &continuation).await;
+    assert_attempts(&exhausted, StatusCode::PAYMENT_REQUIRED, "1");
+    let unavailable = h.relay(&key, RESPONSES, &continuation).await;
+    assert_eq!(unavailable.status(), StatusCode::CONFLICT);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(read_json(h.responses(&key, "fresh").await, 1024).await["id"], "independent");
+});
+
 gateway_test!(concurrency_quota_migration_recovers_only_false_exhaustion, h => {
     let pid = h.provider("pool", "https://example.org", &["first", "second", "third", "fourth"], RESPONSES_PROVIDER).await;
     h.update("UPDATE provider_keys SET status='exhausted', status_reason='当前线路类型的普通并发保留额度已用尽，请稍后重试 (request id: example)', next_recheck_at=100 WHERE provider_id=?", pid).await;

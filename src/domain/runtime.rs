@@ -7,9 +7,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
+
+// shortcut: affinity is local to this process, persist it if conversations must survive restarts.
 const RESPONSE_KEY_AFFINITY_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const RESPONSE_KEY_AFFINITY_CAPACITY: usize = 10_000;
-// shortcut: affinity is in-memory for 24 hours and 10,000 IDs; persist it if conversations must survive gateway restarts.
+
 /// Live concurrency-safe runtime state for a single upstream API key. Never held across network I/O; health updates use short synchronous RwLock scopes
 /// and concurrency limits use lock-free atomics.
 #[derive(Debug)]
@@ -522,6 +524,16 @@ mod tests {
         assert_eq!(runtime.response_key_affinity(7, &context_ids, 100), Some(ResponseKeyAffinity { provider_id: 3, key_id: 11 }));
         assert_eq!(runtime.response_key_affinity(8, &context_ids, 100), None);
         assert_eq!(runtime.response_key_affinity(7, &context_ids, 100 + RESPONSE_KEY_AFFINITY_TTL_MS), None);
+    }
+    #[test]
+    fn response_key_affinity_evicts_oldest_and_preserves_a_recent_id() {
+        let runtime = RuntimeState::new(ConfigSnapshot::default());
+        for i in 0..=RESPONSE_KEY_AFFINITY_CAPACITY {
+            runtime.remember_response_key(7, &format!("response_id:{i}"), 3, 11, 100);
+        }
+        assert_eq!(runtime.response_key_affinity.len(), RESPONSE_KEY_AFFINITY_CAPACITY);
+        assert_eq!(runtime.response_key_affinity(7, &["response_id:0".into()], 100), None);
+        assert!(runtime.response_key_affinity(7, &["response_id:1".into()], 100).is_some());
     }
     #[test]
     fn encrypted_response_context_takes_precedence_over_item_ids() {

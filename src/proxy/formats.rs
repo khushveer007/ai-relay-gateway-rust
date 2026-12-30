@@ -302,8 +302,6 @@ fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
 /// Inspect only the envelope. Serde skips message content and image data, including base64 strings.
 #[derive(serde::Deserialize)]
 pub(super) struct ResponseMetadata {
-    #[serde(default, deserialize_with = "optional_string")]
-    pub id: Option<String>,
     error: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "type")]
     kind: Value,
@@ -312,20 +310,6 @@ pub(super) struct ResponseMetadata {
     pub usage: Option<Value>,
     #[serde(default, rename = "response", deserialize_with = "nested_usage")]
     pub nested_usage: Option<Value>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum OptionalStringValue {
-    Text(String),
-    Other(serde::de::IgnoredAny),
-}
-fn optional_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    use serde::Deserialize;
-    Ok(match OptionalStringValue::deserialize(deserializer)? {
-        OptionalStringValue::Text(value) => Some(value),
-        OptionalStringValue::Other(_) => None,
-    })
 }
 
 // Some providers put arbitrary extensions in "response". Only a map can supply nested usage.
