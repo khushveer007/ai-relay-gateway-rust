@@ -302,6 +302,7 @@ fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
 /// Inspect only the envelope. Serde skips message content and image data, including base64 strings.
 #[derive(serde::Deserialize)]
 pub(super) struct ResponseMetadata {
+    pub id: Option<String>,
     error: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "type")]
     kind: Value,

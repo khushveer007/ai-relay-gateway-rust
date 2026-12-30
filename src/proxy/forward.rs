@@ -10,7 +10,7 @@ use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format, disable_request_streaming, error_response, extract_client_tokens, extract_request_model,
     replace_request_model_bytes, translate_request_if_needed, ResponseMetadata,
 };
-use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, UsageTap};
+use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, ResponseContextTap, UsageTap, MAX_RESPONSE_CONTEXT_IDS, MAX_RESPONSE_CONTEXT_ID_LENGTH};
 use crate::security::validate_upstream_url;
 use crate::state::AppState;
 use axum::body::Body;
@@ -33,6 +33,265 @@ const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
 const PENDING_QUEUE_RETRIES: u32 = 2;
 const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
 const PENDING_QUEUE_MAX_DELAY_SECS: u64 = 5;
+
+fn has_response_context_marker(bytes: &[u8]) -> bool {
+    [b"\"previous_response_id\"".as_slice(), b"\"agent_message\"", b"\"encrypted_content\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+}
+#[derive(Default)]
+struct ResponsesAffinityRequest {
+    context_ids: Vec<String>,
+    previous_response_ids: Vec<String>,
+}
+impl ResponsesAffinityRequest {
+    fn push_token(&mut self, token: String) {
+        if self.context_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
+            self.context_ids.remove(0);
+        }
+        self.context_ids.push(token);
+    }
+    fn push_previous_response(&mut self, value: String) {
+        if self.previous_response_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
+            self.previous_response_ids.remove(0);
+        }
+        self.previous_response_ids.push(format!("id:{value}"));
+    }
+    fn context_ids(mut self) -> Vec<String> {
+        self.context_ids.append(&mut self.previous_response_ids);
+        self.context_ids
+    }
+}
+
+#[derive(Default)]
+struct ContextText(Option<String>);
+impl<'de> serde::Deserialize<'de> for ContextText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ContextTextVisitor)
+    }
+}
+struct ContextTextVisitor;
+impl<'de> serde::de::Visitor<'de> for ContextTextVisitor {
+    type Value = ContextText;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a string or another JSON value")
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(ContextText((value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH).then(|| value.to_string())))
+    }
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(ContextText(if value.len() <= MAX_RESPONSE_CONTEXT_ID_LENGTH { Some(value) } else { None }))
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ContextText::default())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ContextText::default())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ContextText::default())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ContextText::default())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ContextText::default())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ContextText::default())
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(ContextText::default())
+    }
+}
+
+#[derive(Default)]
+struct ContextHash(Option<String>);
+impl<'de> serde::Deserialize<'de> for ContextHash {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ContextHashVisitor)
+    }
+}
+struct ContextHashVisitor;
+impl<'de> serde::de::Visitor<'de> for ContextHashVisitor {
+    type Value = ContextHash;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("encrypted content")
+    }
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(ContextHash(Some(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(value)))))
+    }
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(ContextHash(Some(format!("encrypted_sha256:{}", crate::crypto::sha256_hex(&value)))))
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ContextHash::default())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ContextHash::default())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ContextHash::default())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ContextHash::default())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ContextHash::default())
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(ContextHash::default())
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        while map.next_key::<serde::de::IgnoredAny>()?.is_some() {
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(ContextHash::default())
+    }
+}
+
+#[derive(Default)]
+struct ResponseContextItems {
+    context_ids: Vec<String>,
+    sensitive: bool,
+}
+impl ResponseContextItems {
+    fn push_token(&mut self, token: String) {
+        if self.context_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
+            self.context_ids.remove(0);
+        }
+        self.context_ids.push(token);
+    }
+    fn push(&mut self, field: &str, value: String) {
+        if value.len() > MAX_RESPONSE_CONTEXT_ID_LENGTH {
+            return;
+        }
+        self.push_token(format!("{field}:{value}"));
+    }
+}
+impl<'de> serde::Deserialize<'de> for ResponseContextItems {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ResponseContextItemsVisitor)
+    }
+}
+struct ResponseContextItemsVisitor;
+impl<'de> serde::de::Visitor<'de> for ResponseContextItemsVisitor {
+    type Value = ResponseContextItems;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("Responses input or output items")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut ids = Vec::new();
+        let mut nested = ResponseContextItems::default();
+        let mut kind = None;
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "id" | "call_id" => {
+                    if let Some(value) = map.next_value::<ContextText>()?.0 {
+                        ids.push((field, value));
+                    }
+                }
+                "type" => kind = map.next_value::<ContextText>()?.0,
+                "encrypted_content" => {
+                    nested.sensitive = true;
+                    if let Some(hash) = map.next_value::<ContextHash>()?.0 {
+                        nested.push_token(hash);
+                    }
+                }
+                _ => {
+                    let child = map.next_value::<ResponseContextItems>()?;
+                    nested.sensitive |= child.sensitive || field == "encrypted_content";
+                    for id in child.context_ids {
+                        if nested.context_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
+                            nested.context_ids.remove(0);
+                        }
+                        nested.context_ids.push(id);
+                    }
+                }
+            }
+        }
+        let sensitive = nested.sensitive || matches!(kind.as_deref(), Some("agent_message" | "encrypted_content"));
+        if sensitive {
+            for (field, value) in ids {
+                nested.push(&field, value);
+            }
+        }
+        nested.sensitive = sensitive;
+        Ok(nested)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = ResponseContextItems::default();
+        while let Some(child) = seq.next_element::<ResponseContextItems>()? {
+            items.sensitive |= child.sensitive;
+            for id in child.context_ids {
+                if items.context_ids.len() == MAX_RESPONSE_CONTEXT_IDS {
+                    items.context_ids.remove(0);
+                }
+                items.context_ids.push(id);
+            }
+        }
+        Ok(items)
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_string<E: serde::de::Error>(self, _: String) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ResponseContextItems::default())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ResponsesAffinityRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ResponsesAffinityVisitor)
+    }
+}
+struct ResponsesAffinityVisitor;
+impl<'de> serde::de::Visitor<'de> for ResponsesAffinityVisitor {
+    type Value = ResponsesAffinityRequest;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an OpenAI Responses request")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut request = ResponsesAffinityRequest::default();
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "previous_response_id" => {
+                    if let Some(value) = map.next_value::<ContextText>()?.0 {
+                        request.push_previous_response(value);
+                    }
+                }
+                "input" | "output" => {
+                    let items = map.next_value::<ResponseContextItems>()?;
+                    for context_id in items.context_ids {
+                        request.push_token(context_id);
+                    }
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(request)
+    }
+}
 struct FailureInfo {
     status: u16,
     text: String,
@@ -223,6 +482,17 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     } else {
         (None, None)
     };
+    let response_affinity = if format == WireFormat::OpenAiResponses {
+        let context_ids = raw_body
+            .as_ref()
+            .filter(|body| has_response_context_marker(body))
+            .and_then(|body| serde_json::from_slice::<ResponsesAffinityRequest>(body).ok())
+            .map(ResponsesAffinityRequest::context_ids)
+            .unwrap_or_default();
+        state.runtime.response_key_affinity(gk.id, &context_ids, now_ms())
+    } else {
+        None
+    };
     log.model = model.clone();
     let mapped_target = model.as_deref().and_then(|model| resolve_gateway_model(&gk, model));
     let route = resolve_route(&config, &gk, model.as_deref());
@@ -234,7 +504,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         return error_response(format, 503, "No route configured. Create a default route in the dashboard.", "api_error", &[]);
     }
     log.route_id = route.map(|route| route.id);
-    let candidates = if let Some(target) = mapped_target {
+    let mut candidates = if let Some(target) = mapped_target {
         mapped_provider(&config, target, format).into_iter().collect()
     } else {
         route.map(|route| candidate_providers(&config, route, format, model.as_deref())).unwrap_or_default()
@@ -255,6 +525,24 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         log.latency_ms = started_instant.elapsed().as_millis() as i64;
         state.enqueue_log(log);
         return error_response(format, 503, &msg, "api_error", &[]);
+    }
+    if let Some(affinity) = response_affinity {
+        let can_continue = candidates.iter().any(|provider| {
+            provider.id == affinity.provider_id
+                && config
+                    .keys_by_provider
+                    .get(&provider.id)
+                    .is_some_and(|keys| keys.iter().find(|key| key.id == affinity.key_id).is_some_and(|key| state.runtime.key_runtime(key).is_usable(now_ms())))
+        });
+        if !can_continue {
+            let msg = "OpenAI Responses continuation requires its originating provider key. Start a new response if that key is unavailable.";
+            log.status = StatusCode::CONFLICT.as_u16();
+            log.error = Some(msg.to_string());
+            log.latency_ms = started_instant.elapsed().as_millis() as i64;
+            state.enqueue_log(log);
+            return error_response(format, StatusCode::CONFLICT.as_u16(), msg, "invalid_request_error", &[]);
+        }
+        candidates.retain(|provider| provider.id == affinity.provider_id);
     }
     let max_attempts = (config.settings.max_attempts.clamp(1, HARD_ATTEMPT_CAP as i64)) as usize;
     let overall_deadline = started_instant + Duration::from_millis(config.settings.request_timeout_ms.max(5_000) as u64);
@@ -300,6 +588,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             };
             let provider_keys = config.keys_by_provider.get(&provider.id).map(Vec::as_slice).unwrap_or(&[]);
             let mut ordered_keys = state.runtime.select_keys(provider, provider_keys, now);
+            if let Some(affinity) = response_affinity {
+                // Responses continuations may carry encrypted tool items tied to this exact key.
+                ordered_keys.retain(|key| key.id == affinity.key_id);
+            }
             if ordered_keys.is_empty() {
                 continue 'providers;
             }
@@ -408,8 +700,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         }
                         if kr.health().status != KeyStatus::Active {
                             let st = state.clone();
+                            let key_for_patch = key.clone();
                             tokio::spawn(async move {
-                                let _ = st.apply_key_patch(&key, KeyStatePatch::active(), false).await;
+                                let _ = st.apply_key_patch(&key_for_patch, KeyStatePatch::active(), false).await;
                             });
                         }
                         log.upstream_completed = true;
@@ -435,10 +728,36 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                             Reply::Stream { head, rest } => {
                                 log.stream = true;
                                 let slots = (permit, gateway_slot);
-                                let body = stream_response_to_client(provider, head, rest, log, started_instant, config.clone(), target_format, slots, guard);
+                                let body = stream_response_to_client(
+                                    provider,
+                                    head,
+                                    rest,
+                                    log,
+                                    started_instant,
+                                    config.clone(),
+                                    target_format,
+                                    state.runtime.clone(),
+                                    gk.id,
+                                    provider.id,
+                                    key.id,
+                                    slots,
+                                    guard,
+                                );
                                 (body, true)
                             }
                             Reply::Buffered { bytes, metadata, object } => {
+                                if target_format == WireFormat::OpenAiResponses {
+                                    if let Some(response_id) = metadata.as_ref().and_then(|metadata| metadata.id.as_deref()) {
+                                        state.runtime.remember_response_key(gk.id, &format!("id:{response_id}"), provider.id, key.id, now_ms());
+                                    }
+                                    if has_response_context_marker(&bytes) {
+                                        if let Ok(response) = serde_json::from_slice::<ResponsesAffinityRequest>(&bytes) {
+                                            for context_id in response.context_ids() {
+                                                state.runtime.remember_response_key(gk.id, &context_id, provider.id, key.id, now_ms());
+                                            }
+                                        }
+                                    }
+                                }
                                 let usage = metadata.filter(|_| provider.parse_usage).map(|m| m.usage(target_format, bytes.len())).unwrap_or_default();
                                 record_usage(&mut log, &config, target_format, usage, true);
                                 if path == "/v1/messages/count_tokens" {
@@ -591,7 +910,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             }
         }
         // A follow-up can race the previous stream's disconnect. Recheck once before any upstream attempt.
-        if slots_busy && attempts.is_empty() && !waited_for_slot && Instant::now() + BUSY_SLOT_GRACE < overall_deadline {
+        if slots_busy && attempts.is_empty() && (!waited_for_slot || response_affinity.is_some()) && Instant::now() + BUSY_SLOT_GRACE < overall_deadline {
             waited_for_slot = true;
             tokio::time::sleep(BUSY_SLOT_GRACE).await;
             processing_mark = Instant::now();
@@ -771,13 +1090,14 @@ fn record_usage(log: &mut RequestLogEntry, config: &ConfigSnapshot, format: Wire
 #[allow(clippy::too_many_arguments)]
 fn stream_response_to_client<S>(
     provider: &Provider, head: Bytes, mut rest: Option<S>, mut log: RequestLogEntry, started: Instant, config: Arc<ConfigSnapshot>, target_format: WireFormat,
-    slots: (KeyPermit, Option<GatewayConcurrencyGuard>), spend_guard: UnknownSpendGuard,
+    runtime: Arc<RuntimeState>, gateway_key_id: i64, provider_id: i64, key_id: i64, slots: (KeyPermit, Option<GatewayConcurrencyGuard>), spend_guard: UnknownSpendGuard,
 ) -> Body
 where
     S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
 {
     let idle_timeout = Duration::from_millis(provider.stream_idle_timeout_ms.max(config.settings.stream_idle_timeout_ms).clamp(5_000, 600_000) as u64);
     let mut tap = provider.parse_usage.then(|| UsageTap::new(target_format));
+    let mut response_context_tap = (target_format == WireFormat::OpenAiResponses).then(ResponseContextTap::default);
     // A bounded channel applies backpressure. Closing the response body cancels the upstream read without waiting for another chunk or an idle timeout.
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -807,6 +1127,11 @@ where
             } else {
                 break None;
             };
+            if let Some(response_context_tap) = &mut response_context_tap {
+                for context_id in response_context_tap.feed_sse_bytes(&chunk) {
+                    runtime.remember_response_key(gateway_key_id, &context_id, provider_id, key_id, now_ms());
+                }
+            }
             if let Some(tap) = &mut tap {
                 tap.feed_sse_bytes(&chunk);
             }
@@ -815,6 +1140,11 @@ where
             }
         };
         drop(rest);
+        if let Some(response_context_tap) = &mut response_context_tap {
+            for context_id in response_context_tap.finish() {
+                runtime.remember_response_key(gateway_key_id, &context_id, provider_id, key_id, now_ms());
+            }
+        }
         if let Some(mut tap) = tap {
             tap.finish_sse();
             record_usage(&mut log, &config, target_format, tap.usage, tap.has_final_usage);
