@@ -5,13 +5,13 @@ use crate::domain::error_rules::{classify, is_per_request_balance_shortfall, par
 use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, TokenUsage};
 use crate::domain::routing::{candidate_providers, mapped_provider, resolve_gateway_model, resolve_route, target_format};
-use crate::domain::runtime::{acquire_slot, patch_for_action, KeyPermit, RuntimeState};
+use crate::domain::runtime::{acquire_slot, patch_for_action, KeyPermit, ResponseKeyAffinity, RuntimeState};
 use crate::proxy::affinity;
 use crate::proxy::formats::{
     build_client_headers, build_upstream_headers, build_upstream_url, detect_format, disable_request_streaming, error_response, extract_client_tokens, extract_request_model,
-    replace_request_model_bytes, translate_request_if_needed, ResponseMetadata,
+    normalize_responses_encrypted_parts, replace_request_model_bytes, translate_request_if_needed, ResponseMetadata,
 };
-use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, ResponseContextTap, UsageTap};
+use crate::proxy::sse::{peek_sse_stream, synthesize_sse, PeekOutcome, ResponseContextTap, StreamErrorTap, UsageTap};
 use crate::security::validate_upstream_url;
 use crate::state::AppState;
 use axum::body::Body;
@@ -34,6 +34,14 @@ const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
 const PENDING_QUEUE_RETRIES: u32 = 2;
 const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
 const PENDING_QUEUE_MAX_DELAY_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Copy)]
+enum AffinityMode {
+    /// Stateful server-side continuation (`previous_response_id`, `item_reference`): must stay on its originating provider & key.
+    Required(ResponseKeyAffinity),
+    /// Stateless encrypted context (`reasoning.encrypted_content`, `agent_message`): prefer the originating provider & key when idle, without blocking concurrency or failover.
+    Preferred(ResponseKeyAffinity),
+}
 
 struct FailureInfo {
     status: u16,
@@ -205,7 +213,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     };
     let has_body = method != Method::GET && method != Method::HEAD;
     let max_body = state.config.max_proxy_body_bytes;
-    let raw_body: Option<Bytes> = if has_body {
+    let mut raw_body: Option<Bytes> = if has_body {
         match axum::body::to_bytes(req.into_body(), max_body).await {
             Ok(b) => Some(b),
             Err(_) => {
@@ -220,14 +228,25 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         None
     };
     let body_ready_instant = Instant::now();
+    // Normalize malformed plaintext `encrypted_content` parts before extracting byte spans or affinity tokens.
+    if format == WireFormat::OpenAiResponses {
+        if let Some(normalized) = raw_body.as_ref().and_then(normalize_responses_encrypted_parts) {
+            raw_body = Some(normalized);
+        }
+    }
     let (model, model_span) = if let Some(ref bytes) = raw_body {
         extract_request_model(bytes, incoming_headers.get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok()))
     } else {
         (None, None)
     };
     let response_affinity = if format == WireFormat::OpenAiResponses {
-        let context_ids = raw_body.as_deref().map(affinity::request_ids).unwrap_or_default();
-        state.runtime.response_key_affinity(gk.id, &context_ids, now_ms())
+        let ids = raw_body.as_deref().map(affinity::request_ids).unwrap_or_default();
+        let now = now_ms();
+        state
+            .runtime
+            .response_key_affinity(gk.id, &ids.stateful, now)
+            .map(AffinityMode::Required)
+            .or_else(|| state.runtime.response_key_affinity(gk.id, &ids.stateless, now).map(AffinityMode::Preferred))
     } else {
         None
     };
@@ -264,15 +283,25 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         state.enqueue_log(log);
         return error_response(format, 503, &msg, "api_error", &[]);
     }
-    if let Some(affinity) = response_affinity {
-        candidates.retain(|provider| provider.id == affinity.provider_id);
+    match response_affinity {
+        Some(AffinityMode::Required(origin)) => {
+            candidates.retain(|provider| provider.id == origin.provider_id);
+        }
+        Some(AffinityMode::Preferred(origin)) => {
+            if let Some(pos) = candidates.iter().position(|provider| provider.id == origin.provider_id) {
+                if pos > 0 {
+                    candidates[..=pos].rotate_right(1);
+                }
+            }
+        }
+        None => {}
     }
-    // Restrict the pool before rotation so a continuation never advances the round-robin cursor.
+    // Restrict the pool before rotation only for stateful continuations so stateless encrypted context keeps full multi-key concurrency and failover.
     let candidate_keys = |provider_id| {
         let keys = config.keys_by_provider.get(&provider_id).map(Vec::as_slice).unwrap_or_default();
         match response_affinity {
-            Some(origin) => keys.iter().find(|key| key.id == origin.key_id).map(std::slice::from_ref).unwrap_or_default(),
-            None => keys,
+            Some(AffinityMode::Required(origin)) => keys.iter().find(|key| key.id == origin.key_id).map(std::slice::from_ref).unwrap_or_default(),
+            Some(AffinityMode::Preferred(_)) | None => keys,
         }
     };
     let max_attempts = (config.settings.max_attempts.clamp(1, HARD_ATTEMPT_CAP as i64)) as usize;
@@ -321,6 +350,17 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
             let mut ordered_keys = state.runtime.select_keys(provider, candidate_keys(provider.id), now);
             if ordered_keys.is_empty() {
                 continue 'providers;
+            }
+            if round == 0 {
+                if let Some(AffinityMode::Preferred(origin)) = response_affinity {
+                    if origin.provider_id == provider.id {
+                        if let Some(pos) = ordered_keys.iter().position(|k| k.id == origin.key_id) {
+                            if pos > 0 {
+                                ordered_keys[..=pos].rotate_right(1);
+                            }
+                        }
+                    }
+                }
             }
             if round > 0 && provider.key_strategy == KeyStrategy::Sequential && ordered_keys.len() > 1 {
                 let rot = round % ordered_keys.len();
@@ -643,7 +683,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         round += 1;
     }
     // All candidate providers/keys failed or were unavailable.
-    if attempts.is_empty() && response_affinity.is_some() && !slots_busy && circuit_skipped == 0 {
+    if attempts.is_empty() && matches!(response_affinity, Some(AffinityMode::Required(_))) && !slots_busy && circuit_skipped == 0 {
         let msg = "This Responses continuation requires its original provider key. Start a new response if the key is unavailable.";
         log.status = StatusCode::CONFLICT.as_u16();
         log.error = Some(msg.to_string());
@@ -813,6 +853,7 @@ where
     let mut tap = provider.parse_usage.then(|| UsageTap::new(target_format));
     let provider_id = provider.id;
     let mut response_context_tap = (target_format == WireFormat::OpenAiResponses).then(ResponseContextTap::default);
+    let mut error_tap = StreamErrorTap::default();
     // A bounded channel applies backpressure. Closing the response body cancels the upstream read without waiting for another chunk or an idle timeout.
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
@@ -847,6 +888,7 @@ where
                     spend_guard.state.runtime.remember_response_key(spend_guard.gateway_key_id, &context_id, provider_id, key_id, now_ms());
                 }
             }
+            error_tap.feed_sse_bytes(&chunk);
             if let Some(tap) = &mut tap {
                 tap.feed_sse_bytes(&chunk);
             }
@@ -858,6 +900,12 @@ where
         if let Some(response_context_tap) = &mut response_context_tap {
             for context_id in response_context_tap.finish() {
                 spend_guard.state.runtime.remember_response_key(spend_guard.gateway_key_id, &context_id, provider_id, key_id, now_ms());
+            }
+        }
+        error_tap.finish();
+        if let Some(stream_err) = error_tap.error {
+            if log.error.is_none() || log.error.as_deref() == Some("client disconnected") {
+                log.error = Some(stream_err);
             }
         }
         if let Some(mut tap) = tap {
@@ -880,18 +928,23 @@ mod tests {
     use crate::db::{init_pool, ConfigSnapshot};
     use tempfile::TempDir;
     #[test]
-    fn responses_affinity_hashes_encrypted_content_data_in_any_field_order() {
+    fn responses_affinity_separates_stateful_from_stateless_encrypted_context() {
         let expected = format!("encrypted_sha256:{}", sha256_hex("opaque-context"));
         for body in [r#"{"input":[{"type":"encrypted_content","data":"opaque-context"}]}"#, r#"{"input":[{"data":"opaque-context","type":"encrypted_content"}]}"#] {
             let ids = affinity::request_ids(body.as_bytes());
-            assert_eq!(ids.len(), 1);
-            assert_eq!(ids[0], expected);
+            assert!(ids.stateful.is_empty());
+            assert_eq!(ids.stateless, [expected.as_str()]);
         }
+        let stateful = affinity::request_ids(br#"{"previous_response_id":"resp-1","input":[{"type":"item_reference","id":"item-1"}]}"#);
+        assert_eq!(stateful.stateful, ["item_id:item-1", "response_id:resp-1"]);
+        assert!(stateful.stateless.is_empty());
     }
     #[test]
     fn responses_affinity_ignores_empty_and_null_encrypted_context() {
         let body = br#"{"previous_response_id":"","input":[{"type":"reasoning","id":"plain-id","encrypted_content":null},{"type":"encrypted_content","data":""}]}"#;
-        assert!(affinity::request_ids(body).is_empty());
+        let ids = affinity::request_ids(body);
+        assert!(ids.stateful.is_empty());
+        assert!(ids.stateless.is_empty());
     }
     #[test]
     fn buffered_response_affinity_ignores_its_previous_response_id() {

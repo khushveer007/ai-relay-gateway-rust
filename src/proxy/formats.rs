@@ -287,8 +287,12 @@ fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
                 i += 1;
             }
             _ if depth == 0 => {
+                let start = i;
                 while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
                     i += 1;
+                }
+                if i == start {
+                    return None;
                 }
             }
             _ => i += 1,
@@ -297,6 +301,233 @@ fn skip_json_value(b: &[u8], mut i: usize) -> Option<usize> {
             return Some(i);
         }
     }
+}
+
+fn is_unmixed_base64(bytes: &[u8]) -> bool {
+    if bytes.len() % 4 == 1 {
+        return false;
+    }
+    let mut has_std = false;
+    let mut has_url = false;
+    let mut pad = 0usize;
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' if pad == 0 => {}
+            b'+' | b'/' if pad == 0 && !has_url => has_std = true,
+            b'-' | b'_' if pad == 0 && !has_std => has_url = true,
+            b'=' if pad < 2 => pad += 1,
+            _ => return false,
+        }
+    }
+    pad == 0 || bytes.len().is_multiple_of(4)
+}
+
+fn is_plausible_encrypted_blob(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 64 {
+        return false;
+    }
+    if is_unmixed_base64(bytes) {
+        let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+        return ((bytes.len() - pad) * 3) / 4 >= 48;
+    }
+    let mut segments = 0usize;
+    for part in bytes.split(|&b| b == b'.') {
+        if part.is_empty() || !part.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return false;
+        }
+        segments += 1;
+    }
+    matches!(segments, 3 | 5)
+}
+
+fn parse_json_string(b: &[u8], start: usize) -> Option<(String, usize)> {
+    if b.get(start) != Some(&b'"') {
+        return None;
+    }
+    let end = string_end(b, start)?;
+    let decoded = serde_json::from_slice::<String>(&b[start..end]).ok()?;
+    Some((decoded, end))
+}
+
+fn collect_plaintext_encrypted_part_edits(body: &[u8], array_start: usize, array_end: usize, edits: &mut Vec<(usize, usize, &'static [u8])>) {
+    let mut i = array_start + 1;
+    while i < array_end {
+        i = skip_ws(body, i);
+        match body.get(i) {
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b']') | None => break,
+            Some(b'{') => {}
+            Some(_) => {
+                let Some(next) = skip_json_value(body, i) else { break };
+                i = next;
+                continue;
+            }
+        }
+        let Some(obj_end) = skip_json_value(body, i) else { break };
+        let mut cursor = i + 1;
+        let mut type_val_span = None;
+        let mut type_is_encrypted = false;
+        let mut enc_key_span = None;
+        let mut enc_val_span = None;
+        let mut data_key_span = None;
+        let mut data_val_span = None;
+        let mut has_text = false;
+        while cursor < obj_end {
+            cursor = skip_ws(body, cursor);
+            match body.get(cursor) {
+                Some(b',') => {
+                    cursor += 1;
+                    continue;
+                }
+                Some(b'}') | None => break,
+                Some(b'"') => {}
+                Some(_) => break,
+            }
+            let key_start = cursor;
+            let Some(key_end) = string_end(body, key_start) else { break };
+            let field = &body[key_start + 1..key_end - 1];
+            cursor = skip_ws(body, key_end);
+            if body.get(cursor) != Some(&b':') {
+                break;
+            }
+            let val_start = skip_ws(body, cursor + 1);
+            let Some(val_end) = skip_json_value(body, val_start) else { break };
+            match field {
+                b"type" => {
+                    if let Some((kind, _)) = parse_json_string(body, val_start) {
+                        type_is_encrypted = kind == "encrypted_content";
+                        type_val_span = Some((val_start, val_end));
+                    }
+                }
+                b"encrypted_content" if body.get(val_start) == Some(&b'"') => {
+                    enc_key_span = Some((key_start, key_end));
+                    enc_val_span = Some((val_start, val_end));
+                }
+                b"data" if body.get(val_start) == Some(&b'"') => {
+                    data_key_span = Some((key_start, key_end));
+                    data_val_span = Some((val_start, val_end));
+                }
+                b"text" => has_text = true,
+                _ => {}
+            }
+            cursor = val_end;
+        }
+        if type_is_encrypted && !has_text {
+            if let (Some(type_span), Some((key_span, (vs, ve)))) = (type_val_span, enc_key_span.zip(enc_val_span).or_else(|| data_key_span.zip(data_val_span))) {
+                if let Ok(decoded) = serde_json::from_slice::<String>(&body[vs..ve]) {
+                    if !is_plausible_encrypted_blob(&decoded) {
+                        edits.push((type_span.0, type_span.1, b"\"input_text\""));
+                        edits.push((key_span.0, key_span.1, b"\"text\""));
+                    }
+                }
+            }
+        }
+        i = obj_end;
+    }
+}
+
+/// Some upstream relays return plaintext instead of Fernet ciphertext for encrypted multi-agent/tool
+/// arguments, which clients wrap as `{"type":"encrypted_content","encrypted_content":"<plaintext>"}`.
+/// Strict OpenAI Responses backends then fail decryption on every subsequent turn.
+/// Surgically rewrite only non-ciphertext `encrypted_content` parts inside `agent_message`,
+/// `function_call_output`, and `custom_tool_call_output` input items to `input_text`, preserving
+/// valid ciphertext, reasoning items, unknown fields, and byte-exact JSON key ordering.
+pub fn normalize_responses_encrypted_parts(body: &Bytes) -> Option<Bytes> {
+    find_bytes(body, b"\"encrypted_content\"", 0)?;
+    if find_bytes(body, b"\"agent_message\"", 0).is_none()
+        && find_bytes(body, b"\"function_call_output\"", 0).is_none()
+        && find_bytes(body, b"\"custom_tool_call_output\"", 0).is_none()
+    {
+        return None;
+    }
+    let input_start = top_level_value(body, b"input", false)?;
+    if body.get(input_start) != Some(&b'[') {
+        return None;
+    }
+    let input_end = skip_json_value(body, input_start)?;
+    let mut edits = Vec::new();
+    let mut i = input_start + 1;
+    while i < input_end {
+        i = skip_ws(body, i);
+        match body.get(i) {
+            Some(b',') => {
+                i += 1;
+                continue;
+            }
+            Some(b']') | None => break,
+            Some(b'{') => {}
+            Some(_) => {
+                let Some(next) = skip_json_value(body, i) else { break };
+                i = next;
+                continue;
+            }
+        }
+        let Some(item_end) = skip_json_value(body, i) else { break };
+        let mut cursor = i + 1;
+        let mut item_type = None;
+        let mut content_span = None;
+        let mut output_span = None;
+        while cursor < item_end {
+            cursor = skip_ws(body, cursor);
+            match body.get(cursor) {
+                Some(b',') => {
+                    cursor += 1;
+                    continue;
+                }
+                Some(b'}') | None => break,
+                Some(b'"') => {}
+                Some(_) => break,
+            }
+            let Some(key_end) = string_end(body, cursor) else { break };
+            let field = &body[cursor + 1..key_end - 1];
+            cursor = skip_ws(body, key_end);
+            if body.get(cursor) != Some(&b':') {
+                break;
+            }
+            let val_start = skip_ws(body, cursor + 1);
+            let Some(val_end) = skip_json_value(body, val_start) else { break };
+            match field {
+                b"type" => {
+                    if let Some((kind, _)) = parse_json_string(body, val_start) {
+                        item_type = Some(kind);
+                    }
+                }
+                b"content" if body.get(val_start) == Some(&b'[') => content_span = Some((val_start, val_end)),
+                b"output" if body.get(val_start) == Some(&b'[') => output_span = Some((val_start, val_end)),
+                _ => {}
+            }
+            cursor = val_end;
+        }
+        let array_span = match item_type.as_deref() {
+            Some("agent_message") => content_span,
+            Some("function_call_output" | "custom_tool_call_output") => output_span,
+            _ => None,
+        };
+        if let Some((arr_start, arr_end)) = array_span {
+            collect_plaintext_encrypted_part_edits(body, arr_start, arr_end, &mut edits);
+        }
+        i = item_end;
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut out = BytesMut::with_capacity(body.len());
+    let mut pos = 0usize;
+    for (start, end, replacement) in edits {
+        if start < pos || end > body.len() {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..start]);
+        out.extend_from_slice(replacement);
+        pos = end;
+    }
+    out.extend_from_slice(&body[pos..]);
+    Some(out.freeze())
 }
 
 /// Inspect only the envelope. Serde skips message content and image data, including base64 strings.
@@ -514,5 +745,72 @@ mod tests {
         let non_stream = Bytes::from_static(br#"{"model":"gpt-5","stream":false}"#);
         assert!(disable_request_streaming(&non_stream, WireFormat::OpenAiChat).is_none());
         assert!(disable_request_streaming(&chat, WireFormat::OpenAiImageGeneration).is_none());
+    }
+    #[test]
+    fn normalize_responses_encrypted_parts_rewrites_only_plaintext_parts_surgically() {
+        let valid_fernet = format!("gAAAAABr{}", "A".repeat(120));
+        let valid_std_b64 = format!("WkhGUDAx{}+/{}==", "B".repeat(90), "C".repeat(20));
+        let payload = format!(
+            concat!(
+                r#"{{"input":["#,
+                r#"{{"type":"reasoning","id":"rs_1","encrypted_content":"{fernet}"}},"#,
+                r#"{{"type":"reasoning","id":"rs_2","encrypted_content":"{std_b64}"}},"#,
+                r#"{{"type":"agent_message","id":"amsg_bad","author":"/root/sub","extra_meta":{{"k":1}},"content":["#,
+                r#"{{"type":"input_text","text":"Payload:\n"}},"#,
+                r#"{{"type":"encrypted_content","encrypted_content":"Review finding: `summarize()`\nline 2","extra":true}}"#,
+                r#"]}},"#,
+                r#"{{"type":"agent_message","id":"amsg_ok","content":[{{"type":"encrypted_content","encrypted_content":"{fernet}"}}]}},"#,
+                r#"{{"type":"function_call_output","call_id":"call_1","output":[{{"data":"plain output","type":"encrypted_content"}}]}},"#,
+                r#"{{"type":"custom_tool_call_output","call_id":"call_2","output":[{{"type":"encrypted_content","encrypted_content":"short"}}]}},"#,
+                r#"{{"type":"message","role":"user","content":[{{"type":"input_text","text":"literal \"type\":\"encrypted_content\""}}]}}"#,
+                r#"],"model":"gpt-6.3-astra","unknown_top":42}}"#
+            ),
+            fernet = valid_fernet,
+            std_b64 = valid_std_b64,
+        );
+        let raw = Bytes::from(payload);
+        let normalized = normalize_responses_encrypted_parts(&raw).expect("should rewrite plaintext parts");
+        let parsed: Value = serde_json::from_slice(&normalized).unwrap();
+        // Valid reasoning and valid Fernet agent_message are untouched.
+        assert_eq!(parsed["input"][0]["encrypted_content"], valid_fernet);
+        assert_eq!(parsed["input"][1]["encrypted_content"], valid_std_b64);
+        assert_eq!(parsed["input"][3]["content"][0]["type"], "encrypted_content");
+        assert_eq!(parsed["input"][3]["content"][0]["encrypted_content"], valid_fernet);
+        // Plaintext agent_message part becomes input_text while preserving unknown fields & escaping.
+        assert_eq!(parsed["input"][2]["extra_meta"]["k"], 1);
+        assert_eq!(parsed["input"][2]["content"][1]["type"], "input_text");
+        assert_eq!(parsed["input"][2]["content"][1]["text"], "Review finding: `summarize()`\nline 2");
+        assert_eq!(parsed["input"][2]["content"][1]["extra"], true);
+        assert!(parsed["input"][2]["content"][1].get("encrypted_content").is_none());
+        // Plaintext function_call_output (reversed keys + data field) & custom_tool_call_output become input_text.
+        assert_eq!(parsed["input"][4]["output"][0]["type"], "input_text");
+        assert_eq!(parsed["input"][4]["output"][0]["text"], "plain output");
+        assert_eq!(parsed["input"][5]["output"][0]["type"], "input_text");
+        assert_eq!(parsed["input"][5]["output"][0]["text"], "short");
+        // User text and unknown top-level fields remain intact, and model extraction still works after normalization.
+        assert_eq!(parsed["input"][6]["content"][0]["text"], r#"literal "type":"encrypted_content""#);
+        assert_eq!(parsed["unknown_top"], 42);
+        let (model, span) = extract_top_level_model(&normalized);
+        assert_eq!(model.as_deref(), Some("gpt-6.3-astra"));
+        let remapped = replace_model_bytes(&normalized, span, "mapped-model");
+        let remapped_val: Value = serde_json::from_slice(&remapped).unwrap();
+        assert_eq!(remapped_val["model"], "mapped-model");
+        // Requests with only valid ciphertexts return None (zero-copy fast path).
+        let valid_only = Bytes::from(format!(
+            r#"{{"model":"gpt-6.3-astra","input":[{{"type":"agent_message","content":[{{"type":"encrypted_content","encrypted_content":"{valid_fernet}"}}]}}]}}"#
+        ));
+        assert!(normalize_responses_encrypted_parts(&valid_only).is_none());
+    }
+    #[test]
+    fn normalize_responses_encrypted_parts_skips_parts_with_existing_text_and_handles_malformed_json() {
+        let with_text =
+            Bytes::from_static(br#"{"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"plain text","text":"already here"}]}]}"#);
+        assert!(normalize_responses_encrypted_parts(&with_text).is_none());
+        let malformed = Bytes::from_static(br#"{"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":}]}"#);
+        assert!(normalize_responses_encrypted_parts(&malformed).is_none());
+        // Compact JWE tokens (3 or 5 dot-separated base64url segments) are treated as ciphertext and preserved.
+        let jwe = format!("{}.{}.{}.{}.{}", "A".repeat(20), "B".repeat(20), "C".repeat(16), "D".repeat(32), "E".repeat(16));
+        let with_jwe = Bytes::from(format!(r#"{{"input":[{{"type":"agent_message","content":[{{"type":"encrypted_content","encrypted_content":"{jwe}"}}]}}]}}"#));
+        assert!(normalize_responses_encrypted_parts(&with_jwe).is_none());
     }
 }

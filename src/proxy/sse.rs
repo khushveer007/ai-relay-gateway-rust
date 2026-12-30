@@ -121,11 +121,11 @@ fn is_error_header(line: &str) -> bool {
     matches!(line.strip_prefix("event:").map(str::trim), Some("error" | "response.failed"))
 }
 fn is_ping_event(event: &str) -> bool {
-    if event.lines().any(|line| line.strip_prefix("event:").map(str::trim) == Some("ping")) {
+    if event.lines().any(|line| matches!(line.strip_prefix("event:").map(str::trim), Some("ping" | "keepalive"))) {
         return true;
     }
     let data: String = event.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim)).collect::<Vec<_>>().join("\n");
-    serde_json::from_str::<Value>(&data).ok().and_then(|value| value.get("type").and_then(Value::as_str).map(|kind| kind == "ping")) == Some(true)
+    serde_json::from_str::<Value>(&data).ok().and_then(|value| value.get("type").and_then(Value::as_str).map(|kind| matches!(kind, "ping" | "keepalive"))) == Some(true)
 }
 /// Determine whether a parsed SSE event represents an upstream error embedded in HTTP 200.
 pub fn is_error_event(ev: &str) -> bool {
@@ -684,6 +684,119 @@ fn response_context_from_event(event: &str) -> Vec<String> {
     event_ids(&data)
 }
 
+const MAX_STREAM_ERROR_EVENT_BYTES: usize = 256 * 1024;
+fn has_stream_error_marker(bytes: &[u8]) -> bool {
+    [
+        b"response.failed".as_slice(),
+        b"event: error",
+        b"event:error",
+        b"\"type\":\"error\"",
+        b"\"type\": \"error\"",
+        b"\"status\":\"failed\"",
+        b"\"status\": \"failed\"",
+        b"\"error\":{",
+        b"\"error\": {",
+    ]
+    .iter()
+    .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+}
+
+/// Lightweight streaming SSE error tap that captures embedded upstream errors (such as
+/// `event: response.failed` or `event: error`) on committed HTTP 200 streams so request logs
+/// do not silently report them as clean 200 OK completions.
+#[derive(Debug, Default)]
+pub struct StreamErrorTap {
+    pub error: Option<String>,
+    decoder: IncrementalUtf8,
+    pending: String,
+    discard: bool,
+}
+impl StreamErrorTap {
+    pub fn feed_sse_bytes(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let ends_event = chunk.ends_with(b"\n\n") || chunk.ends_with(b"\r\n\r\n");
+        if self.pending.is_empty() && self.decoder.pending.is_empty() && !self.discard && ends_event && !has_stream_error_marker(chunk) {
+            return;
+        }
+        self.pending.push_str(&self.decoder.decode_chunk(chunk));
+        if self.pending.contains('\r') {
+            self.pending = self.pending.replace("\r\n", "\n");
+        }
+        let mut start = 0usize;
+        while let Some(rel) = self.pending[start..].find("\n\n") {
+            let end = start + rel;
+            if !self.discard && end - start <= MAX_STREAM_ERROR_EVENT_BYTES {
+                if let Some(msg) = stream_error_from_event(&self.pending[start..end]) {
+                    self.error = Some(msg);
+                }
+            }
+            start = end + 2;
+            self.discard = false;
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        if self.pending.len() > MAX_STREAM_ERROR_EVENT_BYTES {
+            self.discard = true;
+            let keep = if self.pending.ends_with("\n\r") {
+                "\n\r"
+            } else if self.pending.ends_with('\r') {
+                "\r"
+            } else if self.pending.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            self.pending.clear();
+            self.pending.push_str(keep);
+        }
+    }
+    pub fn finish(&mut self) {
+        self.pending.push_str(&self.decoder.finish());
+        if !self.discard {
+            if let Some(msg) = stream_error_from_event(&self.pending) {
+                self.error = Some(msg);
+            }
+        }
+        self.pending.clear();
+    }
+}
+
+fn stream_error_from_event(event: &str) -> Option<String> {
+    if !has_stream_error_marker(event.as_bytes()) {
+        return None;
+    }
+    let mut event_name = "";
+    let mut data_lines = Vec::new();
+    for line in event.lines() {
+        if let Some(ev) = line.strip_prefix("event:") {
+            event_name = ev.trim();
+        } else if let Some(d) = line.strip_prefix("data:") {
+            data_lines.push(d.trim_start());
+        }
+    }
+    let data = data_lines.join("\n");
+    let trimmed = data.trim();
+    let is_err = matches!(event_name, "error" | "response.failed") || super::formats::looks_like_json_error(trimmed);
+    if !is_err {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok();
+    let payload_type = parsed.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str);
+    let prefix = if event_name == "response.failed" || payload_type == Some("response.failed") { "response.failed" } else { "stream error" };
+    let detail = parsed.as_ref().and_then(|val| {
+        let paths = ["/response/error/message", "/error/message", "/message", "/error/msg", "/msg", "/detail", "/response/error/code", "/error/code"];
+        paths.iter().find_map(|p| val.pointer(p).and_then(Value::as_str)).map(str::trim).filter(|s| !s.is_empty())
+    });
+    let full = match detail {
+        Some(msg) => format!("{prefix}: {msg}"),
+        None => prefix.to_string(),
+    };
+    Some(full.chars().take(300).collect())
+}
+
 fn token_counts(usage: &Map<String, Value>, chat: bool) -> TokenUsage {
     let details = usage.get(if chat { "prompt_tokens_details" } else { "input_tokens_details" }).and_then(|v| v.as_object());
     let input = non_neg_int(usage.get(if chat { "prompt_tokens" } else { "input_tokens" }));
@@ -801,6 +914,37 @@ mod tests {
     fn first_meaningful_event_skips_data_only_ping() {
         let text = "data: {\"type\":\"ping\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\"}\n\n";
         assert_eq!(first_meaningful_event(text).unwrap(), "event: response.failed\ndata: {\"type\":\"response.failed\"}");
+        let keepalive = ":\n\ndata: {\"type\":\"keepalive\"}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n";
+        assert_eq!(first_meaningful_event(keepalive).unwrap(), "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}");
+    }
+    #[test]
+    fn stream_error_tap_captures_response_failed_and_ignores_text_deltas() {
+        let mut tap = StreamErrorTap::default();
+        tap.feed_sse_bytes(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"error\":null}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"mention response.failed and \\\"error\\\":{\\\"message\\\":\\\"fake\\\"}\"}\n\n",
+        );
+        assert!(tap.error.is_none());
+        tap.feed_sse_bytes(
+            b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"Encrypted function output content could not be decrypted or decoded.\"}}}\n\n",
+        );
+        tap.finish();
+        assert_eq!(tap.error.as_deref(), Some("response.failed: Encrypted function output content could not be decrypted or decoded."));
+
+        let mut anth = StreamErrorTap::default();
+        anth.feed_sse_bytes(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n");
+        anth.finish();
+        assert_eq!(anth.error.as_deref(), Some("stream error: Overloaded"));
+
+        // Split CRLF delimiter after an oversized event must still detect a subsequent failure.
+        let mut split = StreamErrorTap::default();
+        let mut oversized = b"data: ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', MAX_STREAM_ERROR_EVENT_BYTES));
+        oversized.extend_from_slice(b"\r\n\r");
+        split.feed_sse_bytes(&oversized);
+        assert!(split.error.is_none());
+        split.feed_sse_bytes(b"\nevent: response.failed\r\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\r\n\r\n");
+        split.finish();
+        assert_eq!(split.error.as_deref(), Some("response.failed: boom"));
     }
     #[test]
     fn usage_tap_extracts_anthropic_streaming_tokens() {
