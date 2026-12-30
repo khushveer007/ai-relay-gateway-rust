@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const HARD_ATTEMPT_CAP: usize = 40;
+const BUSY_SLOT_GRACE: Duration = Duration::from_millis(150);
 const PENDING_QUEUE_MESSAGE: &str = "too many pending requests";
 const PENDING_QUEUE_RETRIES: u32 = 2;
 const PENDING_QUEUE_MAX_BACKOFF_MS: u64 = 2_000;
@@ -265,6 +266,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let mut retry_budget_exhausted = false;
     let mut circuit_skipped = 0usize;
     let mut slots_busy = false;
+    let mut waited_for_slot = false;
     let mut gateway_overhead_ms: i64 = 0;
     let mut processing_mark = body_ready_instant;
     let candidate_count = candidates.len();
@@ -587,6 +589,13 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 }
                 processing_mark = Instant::now();
             }
+        }
+        // A follow-up can race the previous stream's disconnect. Recheck once before any upstream attempt.
+        if slots_busy && attempts.is_empty() && !waited_for_slot && Instant::now() + BUSY_SLOT_GRACE < overall_deadline {
+            waited_for_slot = true;
+            tokio::time::sleep(BUSY_SLOT_GRACE).await;
+            processing_mark = Instant::now();
+            continue 'rounds;
         }
         if !round_made_attempt || attempts.len() >= max_attempts || Instant::now() >= overall_deadline {
             break 'rounds;

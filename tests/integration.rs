@@ -719,6 +719,53 @@ gateway_test!(test_key_rotation_failover_and_client_error_no_retry, h => {
     assert_eq!(after_rejection.spend_total_nano_usd, 8_000);
 });
 
+gateway_test!(concurrency_quota_429_rotates_keys_without_exhausting_them, h => {
+    const BUSY: &str = "当前线路类型的普通并发保留额度已用尽，请稍后重试 (request id: example)";
+    const BUSY_EN: &str = "The normal concurrency reserve quota for the current line type has been exhausted. Please try again later.";
+    let url = spawn_mock_server(Router::new().route(RESPONSES, post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+        let first = authorization(&headers) == "Bearer first";
+        match (first, body["input"].as_str().unwrap()) {
+            (true, "fallback" | "busy") => rate_limited(BUSY, None),
+            (false, "busy") => rate_limited(BUSY_EN, Some("120")),
+            (true, "empty") => rate_limited("insufficient_quota", None),
+            _ => completed(if first { "first" } else { "second" }, 1),
+        }
+    }))).await;
+    h.setting("retry_base_backoff_ms", "20").await;
+    h.setting("max_attempts", "2").await;
+    let pid = h.provider("pool", &url, &["first", "second"], ProviderSpec { max_concurrency: 1, ..RESPONSES_PROVIDER }).await;
+    h.attach_to_default_route(&[pid]).await;
+    let key = h.add_gateway_key("pool", None).await;
+    let fallback = h.responses(&key, "fallback").await;
+    assert_attempts(&fallback, StatusCode::OK, "2");
+    assert_eq!(read_json(fallback, 1024).await["id"], "second");
+    let action: String = sqlx::query_scalar("SELECT json_extract(attempts, '$[0].action') FROM request_logs").fetch_one(&h.state.db).await.unwrap();
+    assert_eq!(action, "RATE_LIMITED");
+    let busy = h.responses(&key, "busy").await;
+    assert_attempts(&busy, StatusCode::TOO_MANY_REQUESTS, "2");
+    assert_eq!(busy.headers()["retry-after"], "120");
+    assert_eq!(h.statuses(pid).await, ["active", "active"]);
+    assert_eq!(read_json(h.responses(&key, "retry").await, 1024).await["id"], "first");
+    assert_eq!(read_json(h.responses(&key, "empty").await, 1024).await["id"], "second");
+    wait_until(10, async || h.statuses(pid).await == ["exhausted", "active"]).await.unwrap();
+});
+
+gateway_test!(concurrency_quota_migration_recovers_only_false_exhaustion, h => {
+    let pid = h.provider("pool", "https://example.org", &["first", "second", "third", "fourth"], RESPONSES_PROVIDER).await;
+    h.update("UPDATE provider_keys SET status='exhausted', status_reason='当前线路类型的普通并发保留额度已用尽，请稍后重试 (request id: example)', next_recheck_at=100 WHERE provider_id=?", pid).await;
+    h.update("UPDATE provider_keys SET status_reason='账户额度已用尽' WHERE provider_id=? AND priority=1", pid).await;
+    h.update("UPDATE provider_keys SET status='invalid' WHERE provider_id=? AND priority=2", pid).await;
+    h.update("UPDATE provider_keys SET status='disabled' WHERE provider_id=? AND priority=3", pid).await;
+    sqlx::raw_sql(include_str!("../migrations/0010_concurrency_quota.sql")).execute(&h.state.db).await.unwrap();
+    assert_eq!(h.statuses(pid).await, ["active", "exhausted", "invalid", "disabled"]);
+    let cleared: bool = sqlx::query_scalar("SELECT status_reason IS NULL AND next_recheck_at IS NULL FROM provider_keys WHERE provider_id=? AND priority=0")
+        .bind(pid).fetch_one(&h.state.db).await.unwrap();
+    assert!(cleared);
+    let rules: i64 = sqlx::query_scalar("SELECT count(*) FROM error_rules WHERE status_codes='429' AND action='RATE_LIMITED' AND priority < 10")
+        .fetch_one(&h.state.db).await.unwrap();
+    assert_eq!(rules, 1);
+});
+
 gateway_test!(test_pending_queue_retries_without_putting_the_key_on_cooldown, h => {
     let (url, hits) = responses_server(|hit| match hit {
         2 | 6 | 8 | 10 => completed_stream(), 7 => rate_limited(PENDING, Some("120")), 9 => rate_limited("Requests per minute exceeded", Some("120")),
@@ -1531,6 +1578,20 @@ gateway_test!(responses_failures_retry_only_before_stream_commit, h => {
     assert_eq!(hits.load(Ordering::SeqCst), 5);
 });
 
+gateway_test!(responses_preserve_output_limits_and_incomplete_events, h => {
+    const INCOMPLETE: &str = "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":4096}}}\n\n";
+    let (url, requests) = recording_provider(|_, _| sse(INCOMPLETE)).await;
+    let (key, _) = h.queue("limits", &url).await;
+    let mut body: Value = serde_json::from_str(RETRY_REQUEST).unwrap();
+    for limit in [None, Some(8192)] {
+        if let Some(n) = limit { body["max_output_tokens"] = json!(n); }
+        let response = h.relay(&key, RESPONSES, &body).await;
+        assert_attempts(&response, StatusCode::OK, "1");
+        assert_eq!(read_sse(response, 1024).await, INCOMPLETE);
+        assert_eq!(requests.lock().await.pop().unwrap().0, body);
+    }
+});
+
 gateway_test!(busy_keys_release_on_disconnect_and_never_report_billing_errors, h => {
     let (url, hits) = responses_server(|_| sse(Body::from_stream(async_stream::stream! {
         yield Ok::<_,std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\"}\n\n"));
@@ -1547,11 +1608,14 @@ gateway_test!(busy_keys_release_on_disconnect_and_never_report_billing_errors, h
     let b = expect_status(send(&other).await, StatusCode::OK);
     assert_attempts(&send(&other).await, StatusCode::TOO_MANY_REQUESTS, "0");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    drop(a);
+    // A follow-up can arrive just before the previous stream releases its slot.
+    let (follow_up, ()) = tokio::join!(biased; send(&other), async { drop(a) });
+    assert_attempts(&follow_up, StatusCode::OK, "1");
+    drop(follow_up);
     let runtimes: Vec<_> = h.state.runtime.config.load().keys_by_provider[&pid].iter().map(|k| h.state.runtime.key_runtime(k)).collect();
     wait_until(10, async || runtimes[0].in_flight.load(Ordering::Acquire) == 0).await.unwrap();
     drop(expect_status(send(&key).await, StatusCode::OK));
     drop(b);
     wait_until(10, async || runtimes.iter().all(|k| k.in_flight.load(Ordering::Acquire) == 0)).await.unwrap();
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
 });
