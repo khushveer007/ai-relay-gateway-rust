@@ -686,19 +686,7 @@ fn response_context_from_event(event: &str) -> Vec<String> {
 
 const MAX_STREAM_ERROR_EVENT_BYTES: usize = 256 * 1024;
 fn has_stream_error_marker(bytes: &[u8]) -> bool {
-    [
-        b"response.failed".as_slice(),
-        b"event: error",
-        b"event:error",
-        b"\"type\":\"error\"",
-        b"\"type\": \"error\"",
-        b"\"status\":\"failed\"",
-        b"\"status\": \"failed\"",
-        b"\"error\":{",
-        b"\"error\": {",
-    ]
-    .iter()
-    .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+    [b"error".as_slice(), b"response.failed", b"\"success\""].iter().any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 
 /// Lightweight streaming SSE error tap that captures embedded upstream errors (such as
@@ -765,9 +753,6 @@ impl StreamErrorTap {
 }
 
 fn stream_error_from_event(event: &str) -> Option<String> {
-    if !has_stream_error_marker(event.as_bytes()) {
-        return None;
-    }
     let mut event_name = "";
     let mut data_lines = Vec::new();
     for line in event.lines() {
@@ -777,10 +762,13 @@ fn stream_error_from_event(event: &str) -> Option<String> {
             data_lines.push(d.trim_start());
         }
     }
+    let is_err_event = matches!(event_name, "error" | "response.failed");
+    if !is_err_event && (data_lines.is_empty() || !has_stream_error_marker(event.as_bytes())) {
+        return None;
+    }
     let data = data_lines.join("\n");
     let trimmed = data.trim();
-    let is_err = matches!(event_name, "error" | "response.failed") || super::formats::looks_like_json_error(trimmed);
-    if !is_err {
+    if !is_err_event && !super::formats::looks_like_json_error(trimmed) {
         return None;
     }
     let parsed = serde_json::from_str::<Value>(trimmed).ok();
@@ -934,6 +922,22 @@ mod tests {
         anth.feed_sse_bytes(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n");
         anth.finish();
         assert_eq!(anth.error.as_deref(), Some("stream error: Overloaded"));
+
+        // Spaced event headers and spaced data-only JSON errors must still be logged.
+        let mut spaced_header = StreamErrorTap::default();
+        spaced_header.feed_sse_bytes(b"event:  error\ndata: {\"message\":\"Overloaded\"}\n\n");
+        spaced_header.finish();
+        assert_eq!(spaced_header.error.as_deref(), Some("stream error: Overloaded"));
+
+        let mut spaced_json = StreamErrorTap::default();
+        spaced_json.feed_sse_bytes(b"data: { \"error\"  : { \"message\" : \"Spaced upstream error\" } }\n\n");
+        spaced_json.finish();
+        assert_eq!(spaced_json.error.as_deref(), Some("stream error: Spaced upstream error"));
+
+        let mut success_false = StreamErrorTap::default();
+        success_false.feed_sse_bytes(b"data: { \"success\" : false , \"msg\" : \"Quota exhausted\" }\n\n");
+        success_false.finish();
+        assert_eq!(success_false.error.as_deref(), Some("stream error: Quota exhausted"));
 
         // Split CRLF delimiter after an oversized event must still detect a subsequent failure.
         let mut split = StreamErrorTap::default();

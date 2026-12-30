@@ -903,6 +903,23 @@ gateway_test!(responses_exhausted_origin_stops_stateful_continuations_and_fails_
     let unavailable = h.relay(&key, RESPONSES, &stateful_cont).await;
     assert_eq!(unavailable.status(), StatusCode::CONFLICT);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    // Stateful continuations whose stored IDs left the affinity cache while an accompanying
+    // stateless token remains cached must still stay Required instead of failing over to another key.
+    let evicted_prev = json!({
+        "model": "gpt-6.3-astra",
+        "previous_response_id": "origin-evicted",
+        "input": [{"type": "reasoning", "id": "rs_origin", "encrypted_content": valid_fernet}]
+    });
+    assert_eq!(h.relay(&key, RESPONSES, &evicted_prev).await.status(), StatusCode::CONFLICT);
+    let evicted_ref = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"type": "item_reference", "id": "item-evicted"},
+            {"type": "reasoning", "id": "rs_origin", "encrypted_content": valid_fernet}
+        ]
+    });
+    assert_eq!(h.relay(&key, RESPONSES, &evicted_ref).await.status(), StatusCode::CONFLICT);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
     // Stateless continuation with encrypted reasoning fails over cleanly to the healthy second key.
     let stateless_cont = json!({"model":"gpt-6.3-astra","store":false,"input":[{"type":"reasoning","id":"rs_origin","encrypted_content":valid_fernet}]});
     let recovered = h.relay(&key, RESPONSES, &stateless_cont).await;

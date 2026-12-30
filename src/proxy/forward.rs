@@ -242,11 +242,8 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let response_affinity = if format == WireFormat::OpenAiResponses {
         let ids = raw_body.as_deref().map(affinity::request_ids).unwrap_or_default();
         let now = now_ms();
-        state
-            .runtime
-            .response_key_affinity(gk.id, &ids.stateful, now)
-            .map(AffinityMode::Required)
-            .or_else(|| state.runtime.response_key_affinity(gk.id, &ids.stateless, now).map(AffinityMode::Preferred))
+        let origin = state.runtime.response_key_affinity(gk.id, &ids.stateful, now).or_else(|| state.runtime.response_key_affinity(gk.id, &ids.stateless, now));
+        origin.map(|origin| if ids.stateful.is_empty() { AffinityMode::Preferred(origin) } else { AffinityMode::Required(origin) })
     } else {
         None
     };
