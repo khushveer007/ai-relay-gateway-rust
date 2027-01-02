@@ -197,6 +197,39 @@ pub fn is_per_request_balance_shortfall(text: &str) -> bool {
     }
     false
 }
+/// Returns `true` when an upstream `4xx` rejection reflects a provider-specific payload,
+/// modality, turn-count, transport, or cross-provider encrypted-context limit rather than
+/// a universally malformed client request.
+///
+/// The gateway never retries the rejecting provider for these responses, but may try
+/// other providers on the route (or retry a temporarily rate-limited originating provider)
+/// before surfacing the `4xx` to the client.
+pub fn is_provider_specific_client_rejection(status: u16, reason: &str, body: &str) -> bool {
+    if matches!(status, 413 | 426) {
+        return true;
+    }
+    static PROVIDER_LIMIT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PROVIDER_LIMIT_RE.get_or_init(|| {
+        RegexBuilder::new(concat!(
+            r"rejects?\s+images?\s+larger\s+than",
+            r#"|\bimage(?:s|\s+size|\s+payload)?\b[^"\n]{0,40}\b(?:too\s+large|exceeds?(?:\s+the)?\s+(?:max(?:imum)?|allowed|size)?\s*(?:size|limit)|larger\s+than|over\s+the\s+limit)\b"#,
+            r"|\b(?:max(?:imum)?|allowed)\s+image\s+(?:size|bytes)\b",
+            r"|does\s+not\s+support\s+(?:image|images|audio|video|file|files|pdf|vision|multimodal)\s+input",
+            r#"|input_(?:image|audio|file)[^"\n]{0,30}(?:not\s+supported|unsupported|暂不支持)"#,
+            r"|暂时不能发图片",
+            r"|conversation\s+has\s+reached\s+\d+\s+model\s+turns",
+            r"|当前会话模型已回复\s*\d+\s*轮",
+            r#"|encrypted[\s_]+(?:(?:function|tool|reasoning|item)[\s_]+)*(?:output[\s_]+)?content[^"\n]{0,60}(?:could\s+not\s+be\s+(?:verified|decrypted|decoded)|(?:verification|decryption)\s+failed|error)"#,
+            r"|\binvalid[\s_]+encrypted[\s_]+content\b",
+        ))
+        .case_insensitive(true)
+        .size_limit(MAX_REGEX_COMPILED_BYTES)
+        .dfa_size_limit(MAX_REGEX_COMPILED_BYTES)
+        .build()
+        .expect("valid provider_limit regex")
+    });
+    re.is_match(truncate_utf8(reason, MAX_MATCH_SAMPLE_BYTES)) || re.is_match(truncate_utf8(body, MAX_MATCH_SAMPLE_BYTES))
+}
 
 #[cfg(test)]
 mod tests {
@@ -274,6 +307,38 @@ mod tests {
             "concurrent 5, estimated 10",
         ] {
             assert!(!is_per_request_balance_shortfall(message), "{message}");
+        }
+    }
+    #[test]
+    fn detects_provider_specific_client_rejections_without_matching_generic_4xx() {
+        for (status, msg) in [
+            (400, r#"model "gpt-6.3-astra" rejects images larger than 1048576 bytes (got 4091413 bytes)"#),
+            (400, "image size exceeds the maximum limit of 1MB"),
+            (400, r#"model "gpt-6.3-astra" does not support audio input"#),
+            (400, "Responses 复合输入类型 input_audio 暂不支持可靠的请求前计费"),
+            (400, "今天暂时不能发图片哦，换成文字描述再发一次就行～"),
+            (400, "This conversation has reached 100 model turns. Run /compact to continue."),
+            (400, "当前会话模型已回复 105 轮，达到上限。"),
+            (400, "Upstream encrypted content error (details redacted)"),
+            (400, "Encrypted function output content could not be decrypted or decoded."),
+            (400, "The encrypted content for item rs_1 could not be verified."),
+            (400, "invalid_encrypted_content"),
+            (413, "Request payload is too large"),
+            (426, "WebSocket upgrade required (Upgrade: websocket)"),
+        ] {
+            assert!(is_provider_specific_client_rejection(status, msg, msg), "{status}: {msg}");
+        }
+        for (status, msg) in [
+            (400, "invalid temperature value"),
+            (400, "bad max_tokens"),
+            (400, "Missing required parameter: 'messages'"),
+            (400, "This model's maximum context length is 128000 tokens"),
+            (400, "Invalid image URL"),
+            (400, "stream_options requires stream=true"),
+            (400, r#"{"error":{"message":"Missing required field 'encrypted_content'","type":"invalid_request_error"}}"#),
+            (404, "previous response not found"),
+        ] {
+            assert!(!is_provider_specific_client_rejection(status, msg, msg), "{status}: {msg}");
         }
     }
 }
