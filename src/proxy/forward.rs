@@ -1,7 +1,7 @@
 use crate::crypto::{decrypt_secret, sha256_hex};
 use crate::db::models::{now_ms, Attempt, ErrorAction, GatewayKey, KeyStatePatch, KeyStatus, KeyStrategy, Provider, RequestLogEntry, WireFormat};
 use crate::db::ConfigSnapshot;
-use crate::domain::error_rules::{classify, is_per_request_balance_shortfall, parse_retry_after, Classification};
+use crate::domain::error_rules::{classify, is_per_request_balance_shortfall, is_provider_specific_client_rejection, parse_retry_after, Classification};
 use crate::domain::model_map::map_model;
 use crate::domain::pricing::{price_usage, resolve_price, TokenUsage};
 use crate::domain::routing::{candidate_providers, mapped_provider, resolve_gateway_model, resolve_route, target_format};
@@ -48,6 +48,40 @@ struct FailureInfo {
     text: String,
     headers: Option<HeaderMap>,
     cls: Classification,
+}
+struct DeferredClientError {
+    provider_id: i64,
+    provider_name: String,
+    key_id: i64,
+    upstream_model: Option<String>,
+    status: u16,
+    reason: String,
+    headers: Option<HeaderMap>,
+    text: String,
+}
+fn finish_client_error(
+    state: &AppState, mut log: RequestLogEntry, err: DeferredClientError, started_instant: Instant, gateway_overhead_ms: i64, attempts: Vec<Attempt>, request_id: String,
+) -> Response {
+    log.provider_id = Some(err.provider_id);
+    log.key_id = Some(err.key_id);
+    log.upstream_model = err.upstream_model;
+    log.status = if err.status > 0 { err.status } else { 400 };
+    log.latency_ms = started_instant.elapsed().as_millis() as i64;
+    log.gateway_overhead_ms = gateway_overhead_ms;
+    log.failovers = attempts.len().saturating_sub(1) as i64;
+    log.error = Some(err.reason);
+    log.attempts = attempts;
+    let extra = [("x-gateway-provider", err.provider_name), ("x-gateway-attempts", log.attempts.len().to_string()), ("x-request-id", request_id)];
+    let client_headers = err.headers.as_ref().map(|h| build_client_headers(h, &extra)).unwrap_or_else(|| {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h
+    });
+    let status_code = StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
+    state.enqueue_log(log);
+    let mut res = (status_code, err.text).into_response();
+    *res.headers_mut() = client_headers;
+    res
 }
 struct PreparedProvider {
     target_format: WireFormat,
@@ -293,6 +327,10 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         }
         None => {}
     }
+    let preferred_origin_idx = match response_affinity {
+        Some(AffinityMode::Preferred(origin)) => candidates.iter().position(|provider| provider.id == origin.provider_id),
+        _ => None,
+    };
     // Restrict the pool before rotation only for stateful continuations so stateless encrypted context keeps full multi-key concurrency and failover.
     let candidate_keys = |provider_id| {
         let keys = config.keys_by_provider.get(&provider_id).map(Vec::as_slice).unwrap_or_default();
@@ -308,6 +346,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     let enforce_retry_budget = config.settings.retry_budget_percent > 0;
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut rate_limit_headers = None;
+    let mut deferred_client_error: Option<DeferredClientError> = None;
     let mut retry_budget_exhausted = false;
     let mut circuit_skipped = 0usize;
     let mut slots_busy = false;
@@ -327,6 +366,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         let mut round_min_delay = Duration::ZERO;
         circuit_skipped = 0;
         slots_busy = false;
+        let mut origin_slots_busy = false;
         'providers: for (provider_idx, provider) in candidates.iter().copied().enumerate() {
             if !provider_retryable[provider_idx] {
                 continue 'providers;
@@ -409,6 +449,9 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 let key_conc_limit = key.max_concurrency.unwrap_or(provider.max_concurrency).max(0) as u32;
                 let Some(permit) = kr.try_acquire(key_conc_limit) else {
                     slots_busy = true;
+                    if preferred_origin_idx == Some(provider_idx) {
+                        origin_slots_busy = true;
+                    }
                     continue;
                 };
                 let mut attempt_record = Attempt {
@@ -538,30 +581,40 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                 let reason = failure.cls.reason;
                 let cooldown_s = failure.cls.cooldown_s;
                 let fail_status = failure.status;
-                rate_limit_headers = None;
                 match action {
                     ErrorAction::ClientError => {
+                        next_round_retryable[provider_idx] = false;
+                        if preferred_origin_idx == Some(provider_idx) {
+                            origin_slots_busy = false;
+                        }
+                        let err = DeferredClientError {
+                            provider_id: provider.id,
+                            provider_name: provider.name.clone(),
+                            key_id: key.id,
+                            upstream_model: upstream_model.clone(),
+                            status: fail_status,
+                            reason,
+                            headers: failure.headers,
+                            text: failure.text,
+                        };
+                        let origin_recheck =
+                            preferred_origin_idx.filter(|&origin_idx| origin_idx != provider_idx && (next_round_retryable[origin_idx] || (round == 0 && origin_slots_busy)));
+                        if let Some(origin_idx) = origin_recheck {
+                            next_round_retryable[origin_idx] = true;
+                        }
+                        let has_other_retryable_provider = next_round_retryable.iter().enumerate().any(|(idx, &retryable)| idx != provider_idx && retryable);
+                        let has_other_provider = has_more_providers || has_other_retryable_provider;
+                        let provider_specific = is_provider_specific_client_rejection(err.status, &err.reason, &err.text);
+                        if origin_recheck.is_some() || (provider_specific && has_other_provider) {
+                            // Never retry this provider for a 4xx, but let another provider (or a
+                            // retryable preferred origin) handle the request before returning 4xx.
+                            deferred_client_error = Some(err);
+                            drop(circuit_permit);
+                            processing_mark = Instant::now();
+                            continue 'providers;
+                        }
                         // Never retry client validation errors; return upstream 4xx directly.
-                        log.provider_id = Some(provider.id);
-                        log.key_id = Some(key.id);
-                        log.upstream_model = upstream_model.clone();
-                        log.status = if fail_status > 0 { fail_status } else { 400 };
-                        log.latency_ms = started_instant.elapsed().as_millis() as i64;
-                        log.gateway_overhead_ms = gateway_overhead_ms;
-                        log.failovers = attempts.len().saturating_sub(1) as i64;
-                        log.error = Some(reason);
-                        log.attempts = attempts;
-                        let extra = [("x-gateway-provider", provider.name.clone()), ("x-gateway-attempts", log.attempts.len().to_string()), ("x-request-id", request_id)];
-                        let client_headers = failure.headers.as_ref().map(|h| build_client_headers(h, &extra)).unwrap_or_else(|| {
-                            let mut h = HeaderMap::new();
-                            h.insert(axum::http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                            h
-                        });
-                        let status_code = StatusCode::from_u16(log.status).unwrap_or(StatusCode::BAD_REQUEST);
-                        state.enqueue_log(log);
-                        let mut res = (status_code, failure.text).into_response();
-                        *res.headers_mut() = client_headers;
-                        return res;
+                        return finish_client_error(&state, log, err, started_instant, gateway_overhead_ms, attempts, request_id);
                     }
                     ErrorAction::RateLimited if is_pending_queue_rejection(fail_status, &reason) => {
                         // The provider rejected admission to its queue. The key remains usable.
@@ -585,12 +638,14 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         // Keep the key active for smaller requests and fail over to any other
                         // keys/providers. If another request is concurrently in flight on this key
                         // (holding temporary pre-deducted balance), retry across rounds until it settles.
+                        rate_limit_headers = None;
                         if kr.in_flight.load(Ordering::Acquire) > 0 {
                             next_round_retryable[provider_idx] = true;
                             round_min_delay = round_min_delay.max(Duration::from_millis(base_backoff_ms));
                         }
                     }
                     ErrorAction::Exhausted | ErrorAction::InvalidKey => {
+                        rate_limit_headers = None;
                         if let Some(patch) = patch_for_action(provider, action, &reason, cooldown_s, fail_status, now_ms()) {
                             // Apply immediately in-memory so concurrent requests skip this key without delay
                             kr.apply_patch(&patch, now_ms(), false);
@@ -624,6 +679,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
                         }
                     }
                     ErrorAction::UpstreamError => {
+                        rate_limit_headers = None;
                         if let Some(cp) = circuit_permit.take() {
                             cp.record_upstream_failure(provider.cb_failure_threshold.max(0) as u32, provider.cb_cooldown_s, &reason, now_ms());
                         }
@@ -680,6 +736,11 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
         round += 1;
     }
     // All candidate providers/keys failed or were unavailable.
+    if !retry_budget_exhausted && !attempts.is_empty() && attempts.iter().all(|a| a.action == ErrorAction::ClientError.as_str()) {
+        if let Some(err) = deferred_client_error {
+            return finish_client_error(&state, log, err, started_instant, gateway_overhead_ms, attempts, request_id);
+        }
+    }
     if attempts.is_empty() && matches!(response_affinity, Some(AffinityMode::Required(_))) && !slots_busy && circuit_skipped == 0 {
         let msg = "This Responses continuation requires its original provider key. Start a new response if the key is unavailable.";
         log.status = StatusCode::CONFLICT.as_u16();
@@ -699,7 +760,7 @@ pub async fn handle_proxy(State(state): State<AppState>, req: Request<Body>) -> 
     } else {
         attempts.iter().map(|a| format!("{}/{}: {}", a.provider, a.key, a.action)).collect::<Vec<_>>().join(", ")
     };
-    let actions = || attempts.iter().map(|a| a.action.as_str());
+    let actions = || attempts.iter().map(|a| a.action.as_str()).filter(|&a| a != ErrorAction::ClientError.as_str());
     let (status, err_type) = if retry_budget_exhausted {
         (503, "retry_budget_exhausted")
     } else if attempts.is_empty() && slots_busy {

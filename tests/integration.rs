@@ -1896,3 +1896,223 @@ gateway_test!(busy_keys_release_on_disconnect_and_never_report_billing_errors, h
     wait_until(10, async || runtimes.iter().all(|k| k.in_flight.load(Ordering::Acquire) == 0)).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 4);
 });
+
+gateway_test!(preferred_origin_retries_after_fallback_400_and_image_limit_fails_over, h => {
+    const BUSY: &str = "当前线路类型的普通并发保留额度已用尽，请稍后重试 (request id: example)";
+    const IMG_LIMIT: &str = r#"model "gpt-6.3-astra" rejects images larger than 1048576 bytes (got 4091413 bytes)"#;
+    let valid_fernet = format!("gAAAAABr{}", "M".repeat(120));
+    let fernet_for_zx = valid_fernet.clone();
+
+    let omniai_hits = Arc::new(AtomicUsize::new(0));
+    let omniai_hits_srv = omniai_hits.clone();
+    let slot_hit = Arc::new(tokio::sync::Notify::new());
+    let slot_hit_srv = slot_hit.clone();
+    let slot_freed = Arc::new(tokio::sync::Notify::new());
+    let slot_freed_srv = slot_freed.clone();
+    let omniai_url = spawn_mock_server(Router::new().route(RESPONSES, post(move |Json(body): Json<Value>| {
+        let hits = omniai_hits_srv.clone();
+        let slot_hit = slot_hit_srv.clone();
+        let slot_freed = slot_freed_srv.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let s = body.to_string();
+            if s.contains("init-503") {
+                return failed(StatusCode::SERVICE_UNAVAILABLE, "Service temporarily unavailable");
+            }
+            if s.contains("slot-freed-large-image") {
+                slot_hit.notify_one();
+                slot_freed.notified().await;
+                return failed(StatusCode::BAD_REQUEST, IMG_LIMIT);
+            }
+            if s.contains("large-image") {
+                return failed(StatusCode::BAD_REQUEST, IMG_LIMIT);
+            }
+            if s.contains("fallback-arbitrary-400") {
+                return failed(StatusCode::BAD_REQUEST, "fallback provider rejected request");
+            }
+            completed("resp-from-omniai", 1)
+        }
+    }))).await;
+
+    let zx_hits = Arc::new(AtomicUsize::new(0));
+    let zx_hits_srv = zx_hits.clone();
+    let zx_cont_hits = Arc::new(AtomicUsize::new(0));
+    let zx_cont_srv = zx_cont_hits.clone();
+    let zx_arb_hits = Arc::new(AtomicUsize::new(0));
+    let zx_arb_srv = zx_arb_hits.clone();
+    let zx_url = spawn_mock_server(Router::new().route(RESPONSES, post(move |Json(body): Json<Value>| {
+        let hits = zx_hits_srv.clone();
+        let cont_hits = zx_cont_srv.clone();
+        let arb_hits = zx_arb_srv.clone();
+        let fernet = fernet_for_zx.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let s = body.to_string();
+            if s.contains("init-503") {
+                return sse(Body::from(format!(concat!(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-zx-init\"}}}}\n\n",
+                    "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"item\":{{\"id\":\"rs_zx\",\"type\":\"reasoning\",\"encrypted_content\":\"{}\"}}}}\n\n",
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-zx-init\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}\n\n"
+                ), fernet)));
+            }
+            if s.contains("always-429") {
+                return rate_limited(BUSY, Some("1"));
+            }
+            if s.contains("cont-large-image") {
+                return if cont_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    rate_limited(BUSY, None)
+                } else {
+                    completed("resp-zx-recovered", 1)
+                };
+            }
+            if s.contains("fallback-arbitrary-400") {
+                return if arb_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    rate_limited(BUSY, None)
+                } else {
+                    completed("resp-zx-after-arbitrary-400", 1)
+                };
+            }
+            completed("resp-zx-ok", 1)
+        }
+    }))).await;
+
+    h.setting("retry_base_backoff_ms", "20").await;
+    h.setting("max_attempts", "4").await;
+    let p_omniai = h.provider("omniai", &omniai_url, &["omni-k1", "omni-k2"], RESPONSES_PROVIDER).await;
+    let p_zx = h.provider("12zx-2", &zx_url, &["zx-k1"], ProviderSpec { max_concurrency: 1, ..RESPONSES_PROVIDER }).await;
+    h.attach_to_default_route(&[p_omniai, p_zx]).await;
+    let key = h.add_gateway_key("route-omni", None).await;
+
+    // 1. Seed Preferred affinity on 12zx-2 (omniai returns 503, failover succeeds on 12zx-2).
+    let init = h.relay(&key, RESPONSES, json!({"model": "gpt-6.3-astra", "input": "init-503", "stream": true})).await;
+    assert_attempts(&init, StatusCode::OK, "2");
+    assert_eq!(init.headers()["x-gateway-provider"], "12zx-2");
+    assert!(read_sse(init, 4096).await.contains("resp-zx-init"));
+
+    // 2. Exact incident replay: 12zx-2 hits transient 429 -> failover omniai rejects 4MB image with 400
+    //    -> relay skips omniai (never tries omni-k2 or round 1) and retries 12zx-2 -> 200 OK.
+    omniai_hits.store(0, Ordering::SeqCst);
+    zx_hits.store(0, Ordering::SeqCst);
+    let cont = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_zx", "encrypted_content": valid_fernet},
+            {"type": "message", "role": "user", "content": "cont-large-image"}
+        ]
+    })).await;
+    assert_attempts(&cont, StatusCode::OK, "3");
+    assert_eq!(cont.headers()["x-gateway-provider"], "12zx-2");
+    assert_eq!(read_json(cont, 1024).await["id"], "resp-zx-recovered");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zx_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Even an arbitrary non-image 400 on a non-origin fallback provider retries the preferred origin.
+    omniai_hits.store(0, Ordering::SeqCst);
+    zx_hits.store(0, Ordering::SeqCst);
+    let arb = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_zx", "encrypted_content": valid_fernet},
+            {"type": "message", "role": "user", "content": "fallback-arbitrary-400"}
+        ]
+    })).await;
+    assert_attempts(&arb, StatusCode::OK, "3");
+    assert_eq!(arb.headers()["x-gateway-provider"], "12zx-2");
+    assert_eq!(read_json(arb, 1024).await["id"], "resp-zx-after-arbitrary-400");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zx_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Turn 1 without affinity (omniai is position 0): image size 400 fails over once to 12zx-2 without retrying omniai keys.
+    omniai_hits.store(0, Ordering::SeqCst);
+    zx_hits.store(0, Ordering::SeqCst);
+    let first_turn = h.relay(&key, RESPONSES, json!({"model": "gpt-6.3-astra", "input": "turn1-large-image"})).await;
+    assert_attempts(&first_turn, StatusCode::OK, "2");
+    assert_eq!(first_turn.headers()["x-gateway-provider"], "12zx-2");
+    assert_eq!(read_json(first_turn, 1024).await["id"], "resp-zx-ok");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zx_hits.load(Ordering::SeqCst), 1);
+
+    // 5. If preferred origin stays 429 across all retries after omniai rejected the image, return 429 (not 502) with Retry-After.
+    omniai_hits.store(0, Ordering::SeqCst);
+    zx_hits.store(0, Ordering::SeqCst);
+    let still_busy = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_zx", "encrypted_content": valid_fernet},
+            {"type": "message", "role": "user", "content": "always-429-large-image"}
+        ]
+    })).await;
+    assert_attempts(&still_busy, StatusCode::TOO_MANY_REQUESTS, "4");
+    assert_eq!(still_busy.headers()["retry-after"], "1");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zx_hits.load(Ordering::SeqCst), 3);
+
+    // 6. If preferred origin's slot is busy in round 0 and fallback rejects with 400, origin gets one retry once free;
+    //    if still busy in round 1, return fallback's upstream 400 cleanly.
+    let zx_rt = h.state.runtime.key_runtime(&h.state.runtime.config.load().keys_by_provider[&p_zx][0]);
+    let occupied = zx_rt.try_acquire(1).unwrap();
+    omniai_hits.store(0, Ordering::SeqCst);
+    let still_occupied = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_zx", "encrypted_content": valid_fernet},
+            {"type": "message", "role": "user", "content": "slot-busy-large-image"}
+        ]
+    })).await;
+    assert_attempts(&still_occupied, StatusCode::BAD_REQUEST, "1");
+    assert_eq!(still_occupied.headers()["x-gateway-provider"], "omniai");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    drop(occupied);
+
+    // 6b. When the busy preferred origin frees up right after the fallback's 400, round 1 succeeds on 12zx-2.
+    let occupied_briefly = zx_rt.try_acquire(1).unwrap();
+    omniai_hits.store(0, Ordering::SeqCst);
+    zx_hits.store(0, Ordering::SeqCst);
+    let slot_req = h.relay(&key, RESPONSES, json!({
+        "model": "gpt-6.3-astra",
+        "store": false,
+        "input": [
+            {"type": "reasoning", "id": "rs_zx", "encrypted_content": valid_fernet},
+            {"type": "message", "role": "user", "content": "slot-freed-large-image"}
+        ]
+    }));
+    let (slot_recovered, ()) = tokio::join!(slot_req, async {
+        slot_hit.notified().await;
+        drop(occupied_briefly);
+        slot_freed.notify_one();
+    });
+    assert_attempts(&slot_recovered, StatusCode::OK, "2");
+    assert_eq!(slot_recovered.headers()["x-gateway-provider"], "12zx-2");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(zx_hits.load(Ordering::SeqCst), 1);
+
+    // 7. Single-provider route (and all-providers-reject route) return the upstream 400 directly without retrying any provider.
+    let p_strict = h.provider("strict-2", &omniai_url, &["strict-k1"], RESPONSES_PROVIDER).await;
+    h.attach_to_default_route(&[p_omniai]).await;
+    omniai_hits.store(0, Ordering::SeqCst);
+    let single = h.relay(&key, RESPONSES, json!({"model": "gpt-6.3-astra", "input": "single-large-image"})).await;
+    assert_attempts(&single, StatusCode::BAD_REQUEST, "1");
+    assert_eq!(single.headers()["x-gateway-provider"], "omniai");
+    assert!(read_json(single, 1024).await["error"]["message"].as_str().unwrap().contains("1048576"));
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+
+    h.attach_to_default_route(&[p_omniai, p_strict]).await;
+    omniai_hits.store(0, Ordering::SeqCst);
+    let both_reject = h.relay(&key, RESPONSES, json!({"model": "gpt-6.3-astra", "input": "both-large-image"})).await;
+    assert_attempts(&both_reject, StatusCode::BAD_REQUEST, "2");
+    assert_eq!(both_reject.headers()["x-gateway-provider"], "strict-2");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 2);
+
+    // 8. When fallback provider has no usable keys, return omniai's upstream 400 directly (not 502).
+    h.update("UPDATE provider_keys SET status='disabled' WHERE provider_id=?", p_strict).await;
+    h.state.reload_config().await.unwrap();
+    omniai_hits.store(0, Ordering::SeqCst);
+    let no_fallback_keys = h.relay(&key, RESPONSES, json!({"model": "gpt-6.3-astra", "input": "no-keys-large-image"})).await;
+    assert_attempts(&no_fallback_keys, StatusCode::BAD_REQUEST, "1");
+    assert_eq!(no_fallback_keys.headers()["x-gateway-provider"], "omniai");
+    assert_eq!(omniai_hits.load(Ordering::SeqCst), 1);
+});

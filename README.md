@@ -236,7 +236,7 @@ Every failed upstream request—and every HTTP `200` JSON or SSE stream containi
 | `INVALID_KEY` | Permanently marks key `invalid` (protected from auto-reactivation) | Immediately rotates to the **next healthy key** (or next provider) |
 | `RATE_LIMITED` | Leaves key `active` (no key cooldown) | Immediately rotates to the **next healthy key** (or next provider), then retries short-lived `429` responses across rounds up to `max_attempts` |
 | `UPSTREAM_ERROR` | Key is **not** penalized; records provider failure telemetry (optional circuit breaker off by default) | Tries the **next provider** in the route first, then retries transient upstream failures across rounds with jittered backoff up to `max_attempts` |
-| `CLIENT_ERROR` | Key is **not** penalized | Returns the upstream `4xx` response directly to client (**never retried**) |
+| `CLIENT_ERROR` | Key is **not** penalized | Returns the upstream `4xx` response directly to client (**never retried** on the rejecting provider; provider-specific payload/media/turn-limit `4xx` responses and non-origin fallback `4xx` responses while a preferred Responses origin is still retryable can fail over to another provider before returning `4xx`) |
 
 Each active provider key has its own concurrency limit. Two keys limited to one request each allow two simultaneous requests through the relay. The provider may still share capacity across keys. If all eligible slots are busy before the first attempt, the relay waits 150 ms and checks once more within the request deadline. If they remain busy, it returns HTTP `429` with zero upstream attempts.
 
